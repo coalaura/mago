@@ -1,0 +1,140 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"debug/pe"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type vendorCase struct {
+	regs [4]uint32
+	want string
+}
+
+type cliCase struct {
+	command   string
+	mode      string
+	temporary bool
+	fail      bool
+}
+
+func TestEmbeddedFirmware(t *testing.T) {
+	marker := asset("common/EFI/OC/ACPI/OVM.aml")
+	if !validTable(Table{Name: "SSDT", Size: len(marker), Data: marker}) {
+		t.Fatal("invalid ACPI marker")
+	}
+
+	applications := []string{"standard/" + gopFile, "gop/" + gopFile, "probe/EFI/OVM/PROBE.EFI"}
+
+	for _, name := range applications {
+		image, err := pe.NewFile(bytes.NewReader(asset(name)))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		header, ok := image.OptionalHeader.(*pe.OptionalHeader64)
+		if !ok || image.Machine != pe.IMAGE_FILE_MACHINE_AMD64 || header.Subsystem != pe.IMAGE_SUBSYSTEM_EFI_APPLICATION {
+			t.Fatalf("expected x64 EFI application: %s", name)
+		}
+	}
+
+	checksums := map[string]string{
+		"MSVM.fd": "cca295e79513a289623c197f12dfd7819ffec089472a94320b05b0e2110761a9",
+		"boot/EFI/OC/Kexts/MacHyperVSupportMonterey.kext/Contents/MacOS/MacHyperVSupportMonterey": "52fa54aa832f8005efd4301a773127b4478c742cfd749c99fac9acca4d798997",
+	}
+
+	for path, want := range checksums {
+		got := digest(asset(path))
+		if got != want {
+			t.Errorf("%s checksum %s, expected %s", path, got, want)
+		}
+	}
+}
+
+func TestVendorSelection(t *testing.T) {
+	tests := map[string]vendorCase{
+		"GenuineIntel": {[4]uint32{0, 0x756e6547, 0x6c65746e, 0x49656e69}, "intel"},
+		"AuthenticAMD": {[4]uint32{0, 0x68747541, 0x444d4163, 0x69746e65}, "amd-experimental"},
+	}
+
+	for vendor, test := range tests {
+		var capture Capture
+
+		capture.CPUID = map[string][4]uint32{
+			"00000000": test.regs,
+			"00000001": {0, 0, 1 << 20, 0},
+			"00000007": {0, 1 << 5, 0, 0},
+		}
+
+		err := capture.identify()
+
+		if err != nil || capture.Vendor != vendor || capture.Candidate != test.want {
+			t.Fatalf("%s: %+v %v", vendor, capture.Report, err)
+		}
+
+		delete(capture.CPUID, "00000001")
+
+		if capture.identify() == nil {
+			t.Fatal("missing feature leaf accepted")
+		}
+	}
+}
+
+func TestRejectTruncatedProbe(t *testing.T) {
+	var capture Capture
+
+	if capture.decode([]byte("OVM-PROBE 1\nGOP 00000002\n")) == nil {
+		t.Fatal("incomplete probe accepted")
+	}
+
+	_, err := enabledAPICs(append(bytes.Repeat([]byte{0}, 44), 0, 8, 1))
+	if err == nil {
+		t.Fatal("truncated MADT accepted")
+	}
+}
+
+func TestCLI(t *testing.T) {
+	tests := []cliCase{
+		{"start tahoe", "native", false, false},
+		{"start tahoe --headless --temporary", "headless", true, false},
+		{"start --temporary tahoe --vnc", "vnc", true, false},
+		{"run tahoe --cpus 6 -- sh -c exit", "headless", true, false},
+		{"run tahoe --script build.sh", "headless", true, false},
+		{"create tahoe --accept-license --xcode-clt", "windowless", false, false},
+		{"create tahoe --accept-license --watch --resolution 1920x1080", "watch", false, false},
+		{"start tahoe --watch", "", false, true},
+		{"provision tahoe --xcode-clt", "headless", false, false},
+		{"start tahoe --vnc --headless", "", false, true},
+		{"run tahoe", "", false, true},
+		{"run tahoe --script build.sh -- cmd", "", false, true},
+		{"create tahoe", "", false, true},
+		{"stop tahoe --timeout 0", "", false, true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.command, func(t *testing.T) {
+			var parsed options
+
+			err := cliRun(strings.Fields("mago "+test.command), func(_ context.Context, opts options) error {
+				parsed = opts
+
+				return nil
+			})
+
+			if test.fail {
+				if err == nil {
+					t.Fatal("invalid command accepted")
+				}
+
+				return
+			}
+
+			if err != nil || parsed.mode != test.mode || parsed.temporary != test.temporary || filepath.Base(parsed.dir) != "tahoe" {
+				t.Fatalf("unexpected command: %+v %v", parsed, err)
+			}
+		})
+	}
+}

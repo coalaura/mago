@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Fetch pinned firmware, test and build
+    uses: ./.github/workflows/ci.yml
+
+  sign:
+    name: Sign ${{ matrix.os }} amd64
+    needs: checks
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [linux, windows]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-mago-${{ matrix.os }}-amd64
+          path: dist
+
+      - name: Sign release
+        id: sign
+        uses: coalaura/sign@v1
+        with:
+          path: dist/mago-${{ matrix.os }}-amd64${{ matrix.os == 'windows' && '.exe' || '' }}
+          key: ${{ secrets.COALAURA_PFX }}
+          passphrase: ${{ secrets.COALAURA_PFX_PASSWORD }}
+          chain: |
+            https://wiese2.org/pki/issuing.pem
+            https://wiese2.org/pki/root.pem
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mago-${{ matrix.os }}-amd64
+          path: ${{ steps.sign.outputs.path }}
+          if-no-files-found: error
+
+  release:
+    name: Publish signed binaries
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: THIRD_PARTY_NOTICES.txt
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mago-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          cp ../THIRD_PARTY_NOTICES.txt .
+          sha256sum -b mago-* THIRD_PARTY_NOTICES.txt > SHA256SUMS
+
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/mago-*
+            dist/SHA256SUMS
+            dist/THIRD_PARTY_NOTICES.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true

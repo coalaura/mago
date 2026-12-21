@@ -1,0 +1,191 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"howett.net/plist"
+)
+
+func testConfig() config {
+	return config{Version: 1, OS: "tahoe", CPUs: 6, Disk: 128, Memory: 12, Resolution: "1920x1080", User: "mago", ID: uuid(), Guard: uuid()}
+}
+
+func TestFirmwareProfiles(t *testing.T) {
+	vendors := []string{"AuthenticAMD", "GenuineIntel"}
+	headlessModes := []bool{false, true}
+	cpuCounts := []int{1, 2, 6, 12, 16, 32}
+
+	for _, vendor := range vendors {
+		for _, headless := range headlessModes {
+			for _, cpus := range cpuCounts {
+				spec := testConfig()
+				spec.CPUs = cpus
+
+				data, err := firmwareProfile(spec, vendor, headless, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var profile dict
+
+				_, err = plist.Unmarshal(data, &profile)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				patch := profile["ACPI"].(dict)["Patch"].([]any)[0].(dict)
+				if len(patch["Find"].([]byte)) != len(patch["Replace"].([]byte)) || !bytes.Equal(patch["Find"].([]byte), cpuTerms(cpus)) {
+					t.Fatal("DSDT patch mismatch")
+				}
+
+				if bytes.Contains(data, []byte("HVPLUG.aml")) != (headless && vendor == "AuthenticAMD") {
+					t.Fatal("wrong CPU plugin")
+				}
+
+				if bytes.Contains(data, []byte("OvmMce.kext")) != (vendor == "AuthenticAMD") {
+					t.Fatal("wrong MCE profile")
+				}
+			}
+		}
+	}
+}
+
+func TestFirmwareAssets(t *testing.T) {
+	spec := testConfig()
+
+	modes := []string{"probe", "windowless", "headless", "native", "vnc"}
+
+	for _, mode := range modes {
+		work := t.TempDir()
+		vendor := "AuthenticAMD"
+
+		if mode == "probe" {
+			vendor = ""
+		}
+
+		err := stageEFI(t.Context(), work, spec, vendor, mode, mode == "windowless")
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+	}
+}
+
+func TestGuardAndReceipt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "target.img")
+	id := uuid()
+	content := map[string][]byte{"STATUS.BIN": bytes.Repeat([]byte{7}, 512), "SomeLongDirectory/file.data": []byte("file")}
+
+	offset, err := volume(t.Context(), path, "MAGONEW", id, 80*gib, content)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer file.Close()
+
+	value, err := storeID(file, id)
+	if value != "" || err != nil {
+		t.Fatalf("bad GPT guard %s %v", value, err)
+	}
+
+	_, err = storeID(file, uuid())
+	if err == nil {
+		t.Fatal("incorrect guard accepted")
+	}
+
+	data, err := readAt(file, offset, 512)
+	if err != nil || !bytes.Equal(data, content["STATUS.BIN"]) {
+		t.Fatal("receipt mismatch")
+	}
+
+	_, err = file.WriteAt([]byte{0}, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = storeID(file, id)
+	if err == nil {
+		t.Fatal("damaged partition checksum accepted")
+	}
+}
+
+func TestHFSAlignment(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "recovery")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer file.Close()
+
+	data := make([]byte, 16<<20+1024)
+
+	header := data[1024:1536]
+	copy(header, "H+\x00\x04")
+	binary.BigEndian.PutUint32(header[40:], 4096)
+	binary.BigEndian.PutUint32(header[44:], 4096)
+	binary.BigEndian.PutUint64(header[112:], 512)
+	binary.BigEndian.PutUint32(header[128:], 1)
+	binary.BigEndian.PutUint32(header[132:], 1)
+
+	copy(data[len(data)-1024:], header)
+
+	_, err = file.WriteAt(data, partitionStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = alignVolume(file, int64(len(data)))
+	if err == nil {
+		t.Fatal("free tail block accepted")
+	}
+
+	_, err = file.WriteAt([]byte{1}, partitionStart+4096+511)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	size, err := alignVolume(file, int64(len(data)))
+	if err != nil || size != 16<<20 {
+		t.Fatalf("align: %d %v", size, err)
+	}
+}
+
+func TestGuestLayout(t *testing.T) {
+	raw := []byte("OVM-GOP applied 1920x1080\ninitialize_screen: b=F8000000, w=00000780, h=00000438, r=00001E00, d=00000001\nAdding framebuffer memory 0xF8000000 length 0x7E9000 to PCI bridge\n")
+
+	good, _ := displayMode(raw, "1920x1080")
+	if !good {
+		t.Fatal("confirmed boot rejected")
+	}
+
+	good, _ = displayMode(bytes.ReplaceAll(raw, []byte("0x7E9000"), []byte("0x1000")), "1920x1080")
+	if good {
+		t.Fatal("invalid bridge size accepted")
+	}
+}
+
+func TestBootOptions(t *testing.T) {
+	temporaryModes := []bool{false, true}
+
+	for _, temporary := range temporaryModes {
+		args := attach(bootArguments("MSVM.fd", testConfig(), "windowless", 0), "disk.img", temporary, 0, true)
+
+		line := strings.Join(args, " ")
+		if strings.Contains(line, "--vnc") || strings.Contains(line, "--ovm-window ") || !strings.Contains(line, "--ovm-windowless") || strings.Contains(line, "hostfwd") {
+			t.Fatalf("unexpected installer devices %s", line)
+		}
+
+		if strings.Contains(line, "memdiff:file:disk.img") != temporary {
+			t.Fatal("wrong disk disposition")
+		}
+	}
+}

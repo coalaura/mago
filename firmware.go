@@ -1,0 +1,276 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"howett.net/plist"
+)
+
+const (
+	graphicsDefault = "1024x768"
+	gopFile         = "EFI/BOOT/BOOTX64.EFI"
+	configPath      = "EFI/OC/config.plist"
+)
+
+type dict = map[string]any
+
+func cpuTerms(count int) []byte {
+	var result []byte
+
+	for cpu := 1; cpu <= count; cpu++ {
+		uid := []byte{10, byte(cpu)}
+
+		if cpu == 1 {
+			uid = []byte{1}
+		}
+
+		device := []byte(fmt.Sprintf("P%03d\x08_HID\x0dACPI0007\x00\x08_UID", cpu))
+		device = append(device, uid...)
+		device = append(device, "\x14\x09_STA\x00\xa4\x0a\x0f"...)
+
+		cond := append([]byte{0x92, 0x94}, uid...)
+		cond = append(cond, "PCNT\x5b\x82"...)
+		cond = append(cond, byte(len(device)+1))
+		cond = append(cond, device...)
+
+		result = append(result, 160, byte(len(cond)+1))
+		result = append(result, cond...)
+	}
+
+	return result
+}
+
+func processorScope(count int) []byte {
+	body := []byte("\\_SB_")
+
+	for cpu := 1; cpu <= count; cpu++ {
+		body = append(body, fmt.Sprintf("\x5b\x83\x0bP%03d", cpu)...)
+		body = append(body, byte(cpu), 0, 0, 0, 0, 0)
+	}
+
+	size := len(body) + 1
+	if size < 64 {
+		return append([]byte{16, byte(size)}, body...)
+	}
+
+	size++
+
+	return append([]byte{16, 64 | byte(size&15), byte(size >> 4)}, body...)
+}
+
+func firmwareProfile(spec config, vendor string, headless, recovery bool) ([]byte, error) {
+	data := asset("boot/" + configPath)
+	if digest(data) != "1505ce3731304f8a1a5c3090ef36ce24467a0268afbd84fb7f9ccb3a450fa3ee" {
+		return nil, errors.New("bad OpenCore template")
+	}
+
+	var profile dict
+
+	_, err := plist.Unmarshal(data, &profile)
+	if err != nil {
+		return nil, err
+	}
+
+	acpi := profile["ACPI"].(dict)
+	patch := acpi["Patch"].([]any)[0].(dict)
+
+	terms := cpuTerms(spec.CPUs)
+	scope := processorScope(spec.CPUs)
+
+	patch["Find"] = terms
+	patch["Replace"] = append(scope, bytes.Repeat([]byte{0xa3}, len(terms)-len(scope))...)
+	profile["PlatformInfo"].(dict)["Generic"].(dict)["SystemUUID"] = spec.ID
+
+	kernel := profile["Kernel"].(dict)
+	emulate := kernel["Emulate"].(dict)
+	patches := kernel["Patch"].([]any)
+
+	switch vendor {
+	case "AuthenticAMD":
+		registers := make([]byte, 16)
+		registers[6] = byte(spec.CPUs)
+
+		if spec.CPUs > 1 {
+			registers[15] = 16
+		}
+
+		emulate["Cpuid1Data"] = registers
+
+		for _, item := range patches {
+			entry := item.(dict)
+			if strings.Contains(entry["Comment"].(string), "Force cpuid_cores_per_package") {
+				entry["Replace"] = little.AppendUint32([]byte{0xba}, uint32(spec.CPUs))
+			}
+		}
+
+		if headless {
+			acpi["Add"] = append(acpi["Add"].([]any), dict{"Comment": "Hyper-V CPU plugin type 2", "Enabled": true, "Path": "HVPLUG.aml"})
+		}
+	case "GenuineIntel":
+		kernel["Patch"] = slices.DeleteFunc(patches, func(item any) bool {
+			return item.(dict)["Comment"] != "OVM single-bank RTC"
+		})
+
+		kernel["Add"] = slices.DeleteFunc(kernel["Add"].([]any), func(item any) bool {
+			return item.(dict)["BundlePath"] == "OvmMce.kext"
+		})
+
+		emulate["Cpuid1Mask"] = make([]byte, 16)
+		emulate["Cpuid1Data"] = make([]byte, 16)
+		emulate["MinKernel"] = ""
+		emulate["MaxKernel"] = ""
+	default:
+		return nil, errors.New("unsupported guest CPU")
+	}
+
+	uefi := profile["UEFI"].(dict)
+
+	if headless {
+		output := uefi["Output"].(dict)
+		output["ProvideConsoleGop"] = false
+		output["TextRenderer"] = "SystemText"
+
+		settings := profile["NVRAM"].(dict)["Add"].(dict)["7C436110-AB2A-4BBB-A880-FE41995C9F82"].(dict)
+		settings["boot-args"] = settings["boot-args"].(string) + " -hvgfxoff -hvgfxboff -hvkbdoff -hvmouseoff"
+	}
+
+	if recovery {
+		misc := profile["Misc"].(dict)
+		misc["Security"].(dict)["ScanPolicy"] = 513
+		misc["Boot"].(dict)["HideAuxiliary"] = false
+		misc["Boot"].(dict)["Timeout"] = 1
+		uefi["APFS"].(dict)["EnableJumpstart"] = false
+	}
+
+	return plist.MarshalIndent(profile, plist.XMLFormat, "\t")
+}
+
+func efiFiles(spec config, vendor, mode string, recovery bool) (map[string][]byte, error) {
+	bundle, err := bootFiles()
+	if err != nil {
+		return nil, err
+	}
+
+	files := make(map[string][]byte)
+
+	include := func(prefix string) {
+		for name, data := range bundle {
+			path, ok := strings.CutPrefix(name, prefix)
+			if ok {
+				files[path] = data
+			}
+		}
+	}
+
+	include("common/")
+
+	if vendor == "" {
+		include("probe/")
+
+		return files, nil
+	}
+
+	include("boot/")
+
+	headless := mode == "headless"
+
+	files[configPath], err = firmwareProfile(spec, vendor, headless, recovery)
+	if err != nil {
+		return nil, err
+	}
+
+	if vendor == "AuthenticAMD" {
+		include("amd/")
+
+		if headless {
+			include("amd-headless/")
+		}
+	}
+
+	if headless || mode == "vnc" || spec.Resolution == graphicsDefault {
+		include("standard/")
+	} else {
+		include("gop/")
+
+		width, height := dimensions(spec.Resolution)
+		files["EFI/OVM/MODE.BIN"] = little.AppendUint32(little.AppendUint32(nil, uint32(width)), uint32(height))
+	}
+
+	return files, nil
+}
+
+func stageEFI(ctx context.Context, directory string, spec config, vendor, mode string, recovery bool) error {
+	files, err := efiFiles(spec, vendor, mode, recovery)
+	if err != nil {
+		return err
+	}
+
+	if (mode == "native" || mode == "watch") && files["EFI/OVM/MODE.BIN"] != nil {
+		err = writeFile(filepath.Join(directory, "ovm-resolution"), []byte(spec.Resolution))
+		if err != nil {
+			return err
+		}
+	}
+
+	_, err = volume(ctx, filepath.Join(directory, "probe.img"), "EFI", uuid(), 0, files)
+	return err
+}
+
+func validateProbe(raw []byte, cpus int, headless bool) (string, error) {
+	var capture Capture
+
+	err := capture.decode(raw)
+	if err != nil {
+		return "", err
+	}
+
+	smt := capture.CPUID["0000000b"]
+	ext := capture.CPUID["8000001e"]
+
+	if !capture.OpenCoreMarker || capture.EnabledAPICs != cpus || capture.DSDT_Template_SHA256 != muDSDTTemplate || capture.BlockIO == 0 || slices.Contains(capture.Tables, "MCFG") || headless != (capture.GOP == 0) {
+		return "", errors.New("unexpected Mu firmware profile")
+	}
+
+	if (smt[2]>>8)&255 != 1 || smt[1]&65535 != 1 || capture.Vendor == "AuthenticAMD" && (ext[1]>>8)&255 != 0 {
+		return "", errors.New("guest SMT must be disabled")
+	}
+
+	if capture.Candidate != "amd-experimental" && capture.Candidate != "intel" {
+		return "", errors.New("guest requires AVX2 and SSE4.2")
+	}
+
+	fixed, _ := hex.DecodeString("010c00000000c0fe00000000020a0009090000000d00040601000001")
+
+	for index := range cpus {
+		fixed = little.AppendUint32(append(fixed, 0, 8, byte(index+1), byte(index)), 1)
+	}
+
+	for _, table := range capture.tables {
+		if table.Name == "APIC" && (len(table.Data) < 44 || !bytes.Equal(table.Data[44:], fixed)) {
+			return "", errors.New("unexpected LAPIC layout")
+		}
+
+		if table.Name == "DSDT" && (len(table.Data) != 123586 || !bytes.HasPrefix(table.Data[0x4cc2:], cpuTerms(cpus))) {
+			return "", errors.New("unexpected DSDT CPU declarations")
+		}
+	}
+
+	return capture.Vendor, nil
+}
+
+func dimensions(resolution string) (int, int) {
+	left, right, _ := strings.Cut(resolution, "x")
+
+	width, _ := strconv.Atoi(left)
+	height, _ := strconv.Atoi(right)
+
+	return width, height
+}

@@ -1,0 +1,334 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/go-filesystems/hfsplus"
+	"howett.net/plist"
+)
+
+type recoveryJobSpec struct {
+	ProgramArguments []string
+	Label            string
+	RunAtLoad        bool
+}
+
+// Use real on-disk formats with a tiny synthetic app and Recovery volume.
+// Neither Apple's downloads nor a privileged runner are required.
+func compressed(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	compressor := zlib.NewWriter(&buf)
+
+	_, err := compressor.Write(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = compressor.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+func fakeRecovery(t *testing.T) []byte {
+	t.Helper()
+
+	file := filepath.Join(t.TempDir(), "system.hfs")
+
+	volume, err := hfsplus.Format(file, 16<<20, hfsplus.FormatConfig{Label: "Test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	directories := []string{"/System", "/System/Library", "/System/Library/CoreServices", daemonDir}
+
+	for _, dir := range directories {
+		err = volume.MkDir(dir, 0755)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = volume.WriteFile("/System/Library/CoreServices/boot.efi", []byte("fixture"), 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = volume.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	packed := compressed(t, data)
+
+	blocks := make([]byte, 204+2*40)
+	copy(blocks, "mish")
+	big.PutUint64(blocks[16:], uint64(len(data)/512))
+	big.PutUint32(blocks[200:], 2)
+	big.PutUint32(blocks[204:], 0x80000005)
+	big.PutUint64(blocks[220:], uint64(len(data)/512))
+	big.PutUint64(blocks[236:], uint64(len(packed)))
+	big.PutUint32(blocks[244:], 0xffffffff)
+
+	catalog, err := plist.Marshal(dict{"resource-fork": dict{"blkx": []dict{{"Name": "Apple_HFS", "Data": blocks}}}}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	footer := make([]byte, 512)
+	copy(footer, "koly")
+	big.PutUint64(footer[32:], uint64(len(packed)))
+	big.PutUint64(footer[216:], uint64(len(packed)))
+	big.PutUint64(footer[224:], uint64(len(catalog)))
+
+	return append(append(packed, catalog...), footer...)
+}
+
+func odc(name, content string, mode int) []byte {
+	return fmt.Appendf(nil, "070707%012o%06o%024o%011o%06o%011o%s\x00%s", 0, mode, 0, 0, len(name)+1, len(content), name, content)
+}
+
+func fakeInstaller(t *testing.T) []byte {
+	t.Helper()
+
+	payload := odc("./Applications/"+app+"/", "", 0040755)
+	payload = append(payload, odc("./Applications/"+app+"/Contents/Info.plist", "fixture", 0100644)...)
+	payload = append(payload, odc("./Applications/"+program, "installer", 0100755)...)
+
+	// Exercise a last entry that needs 40 bytes of padding.
+	payload = append(payload, odc("./Applications/"+app+"/Contents/version.plist", strings.Repeat("x", 472), 0100644)...)
+	payload = append(payload, odc("TRAILER!!!", "", 0)...)
+
+	raw := fmt.Appendf(nil, "<xar><toc><file><file><name>Payload</name><data><offset>0</offset><length>%d</length></data></file></file></toc></xar>", len(payload))
+	toc := compressed(t, raw)
+
+	header := make([]byte, 28)
+	copy(header, "xar!")
+	big.PutUint16(header[4:], 28)
+	big.PutUint16(header[6:], 1)
+	big.PutUint64(header[8:], uint64(len(toc)))
+	big.PutUint64(header[16:], uint64(len(raw)))
+
+	footer := make([]byte, 512)
+	copy(footer, "koly")
+
+	return append(append(append(header, toc...), payload...), footer...)
+}
+
+func TestPrivateMedia(t *testing.T) {
+	vm := newMachine(options{dir: t.TempDir(), action: "create", license: true})
+	vm.cache = t.TempDir()
+
+	err := secureDir(vm.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = vm.initialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = vm.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recovery := fakeRecovery(t)
+	input := filepath.Join(vm.cache, "BaseSystem.dmg")
+
+	writeFixture(t, input, recovery)
+	writeFixture(t, filepath.Join(vm.cache, installerName), fakeInstaller(t))
+
+	phases := []string{"recovery", "restage", "configure"}
+
+	for _, phase := range phases {
+		vm.work = t.TempDir()
+		vm.state.Phase = phase
+
+		store := ""
+
+		if phase != "recovery" {
+			store = uuid()
+			vm.state.Volume = uuid()
+		}
+
+		if phase == "restage" {
+			vm.state.Phase = "recovery"
+		}
+
+		job, err := vm.recoveryTools(context.Background(), store)
+		if err != nil {
+			t.Fatalf("%s: %v", phase, err)
+		}
+
+		if job.offset < partitionStart || len(job.nonce) != 32 {
+			t.Fatal("missing receipt")
+		}
+
+		file, err := os.Open(filepath.Join(vm.work, "recovery.img"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		size := int64(16 << 20)
+
+		volume, err := hfsplus.Open(io.NewSectionReader(file, partitionStart, size), size)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		daemon, err := volume.ReadFile(daemonPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var jobSpec recoveryJobSpec
+
+		_, err = plist.Unmarshal(daemon, &jobSpec)
+		if err != nil || !jobSpec.RunAtLoad || jobSpec.Label != "local.mago.recovery" || !slices.Equal(jobSpec.ProgramArguments, []string{"/bin/sh", "/mago-recovery.sh"}) {
+			t.Fatalf("unexpected Recovery job: %+v %v", jobSpec, err)
+		}
+
+		data, err := volume.ReadFile(scriptPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		volume.Close()
+		file.Close()
+
+		if !bytes.HasPrefix(data, []byte("#!/bin/sh\n")) || !bytes.Contains(data, []byte("\nannounce LAUNCHD\n")) || bytes.Contains(data, []byte("&#xA;")) {
+			t.Fatal("missing literal Recovery script line breaks")
+		}
+
+		if runtime.GOOS == "linux" {
+			// Validate the final assembled script without running guest operations.
+			check := exec.Command("/bin/sh", "-n")
+			check.Stdin = bytes.NewReader(data)
+
+			out, err := check.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s script syntax: %v: %s", phase, err, out)
+			}
+		}
+
+		placeholders := regexp.MustCompile("@[A-Z]+@")
+		if placeholders.Match(data) || !bytes.Contains(data, []byte(job.nonce)) {
+			t.Fatalf("unrendered job %s: %q", phase, placeholders.Find(data))
+		}
+
+		if bytes.Contains(data, []byte("diskutil eraseDisk")) != (phase == "recovery") {
+			t.Fatal("unsafe format request")
+		}
+
+		if bytes.Contains(data, []byte("startosinstall")) == (phase == "configure") {
+			t.Fatal("wrong task")
+		}
+	}
+
+	err = verifyFile(t.Context(), input, digest(recovery))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAppArchive(t *testing.T) {
+	fixture := fakeInstaller(t)
+	name := filepath.Join(t.TempDir(), "fixture.pkg")
+
+	writeFixture(t, name, fixture)
+
+	file, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer file.Close()
+
+	payload, err := installerPayload(file, int64(len(fixture)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := appArchive(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(data)%512 != 0 || !bytes.HasSuffix(data, make([]byte, 1024+40)) {
+		t.Fatalf("incomplete APP.TAR padding or footer (%d bytes)", len(data))
+	}
+
+	reader := tar.NewReader(bytes.NewReader(data))
+
+	var (
+		executable bool
+		version    bool
+	)
+
+	for {
+		entry, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		switch entry.Name {
+		case program:
+			executable = entry.Mode == 0755 && string(body) == "installer"
+		case app + "/Contents/version.plist":
+			version = string(body) == strings.Repeat("x", 472)
+		}
+	}
+
+	if !executable || !version {
+		t.Fatal("incomplete installer app")
+	}
+
+	bad := append(odc("foo/../outside", "bad", 0100644), payload...)
+
+	_, err = appArchive(bad)
+	if err == nil {
+		t.Fatal("traversal accepted")
+	}
+
+	raw := []byte("070707")
+
+	_, err = readCPIO(raw)
+	if err == nil {
+		t.Fatal("truncation accepted")
+	}
+}

@@ -1,0 +1,625 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -905,6 +905,16 @@
+ checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
+ dependencies = [
+  "crossbeam-utils",
++]
++
++[[package]]
++name = "console_error_panic_hook"
++version = "0.1.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
++dependencies = [
++ "cfg-if",
++ "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -4209,6 +4219,18 @@
+ ]
+ 
+ [[package]]
++name = "instant"
++version = "0.1.13"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
++dependencies = [
++ "cfg-if",
++ "js-sys",
++ "wasm-bindgen",
++ "web-sys",
++]
++
++[[package]]
+ name = "intel_vtd"
+ version = "0.0.0"
+ dependencies = [
+@@ -4477,6 +4499,7 @@
+ dependencies = [
+  "bitflags 2.13.2",
+  "libc",
++ "redox_syscall",
+ ]
+ 
+ [[package]]
+@@ -5020,6 +5043,29 @@
+ checksum = "e1ee66a4b64c74f4ef288bcbb9192ad9c3feaad75193129ac8509af543894fd8"
+ dependencies = [
+  "libmimalloc-sys",
++]
++
++[[package]]
++name = "minifb"
++version = "0.28.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d1a093126f2ed9012fc0b146934c97eb0273e54983680a8bf5309b6b4a365b32"
++dependencies = [
++ "cc",
++ "console_error_panic_hook",
++ "futures",
++ "instant",
++ "js-sys",
++ "libc",
++ "orbclient",
++ "raw-window-handle",
++ "serde",
++ "serde_derive",
++ "wasm-bindgen",
++ "wasm-bindgen-futures",
++ "web-sys",
++ "winapi",
++ "x11-dl",
+ ]
+ 
+ [[package]]
+@@ -6314,6 +6360,7 @@
+  "mesh_process",
+  "mesh_rpc",
+  "mesh_worker",
++ "minifb",
+  "net_backend_resources",
+  "net_tap",
+  "netvsp_resources",
+@@ -6585,6 +6632,17 @@
+ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+ 
+ [[package]]
++name = "orbclient"
++version = "0.3.55"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5df339f526ea9a60e371768d50efc2f2508c7203290731565d1f7a6f71d21747"
++dependencies = [
++ "libc",
++ "libredox",
++ "sdl2",
++]
++
++[[package]]
+ name = "otel_tracing"
+ version = "0.0.0"
+ dependencies = [
+@@ -7536,6 +7594,12 @@
+ checksum = "7cc2191ec1fd850e3ede4cf09ccfd40a33df561111f73e96e1b7c3f9eee31328"
+ 
+ [[package]]
++name = "raw-window-handle"
++version = "0.6.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
++
++[[package]]
+ name = "rayon"
+ version = "1.11.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -7914,6 +7978,29 @@
+  "mesh",
+  "storage_string",
+  "vm_resource",
++]
++
++[[package]]
++name = "sdl2"
++version = "0.38.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4db1d240858317779637c181e89447d56cb10b32d3cc058458a3832b6595f958"
++dependencies = [
++ "bitflags 1.3.2",
++ "lazy_static",
++ "libc",
++ "sdl2-sys",
++]
++
++[[package]]
++name = "sdl2-sys"
++version = "0.38.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7bde51d5e086579801b2a2b08c1983ec7c5db9f16ffdba3c609b084b5ef1477c"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "version-compare",
+ ]
+ 
+ [[package]]
+@@ -10037,6 +10124,12 @@
+ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+ 
+ [[package]]
++name = "version-compare"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "579a42fc0b8e0c63b76519a339be31bed574929511fa53c1a3acae26eb258f29"
++
++[[package]]
+ name = "vfio-bindings"
+ version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -11958,8 +12051,20 @@
+  "cfg-if",
+  "once_cell",
+  "rustversion",
++ "serde",
++ "serde_json",
+  "wasm-bindgen-macro",
+  "wasm-bindgen-shared",
++]
++
++[[package]]
++name = "wasm-bindgen-futures"
++version = "0.4.78"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ef4c5d3d2cdf5c54f4231181768f5510842e350db025faf1f7163b1030ed928"
++dependencies = [
++ "js-sys",
++ "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -12053,6 +12158,16 @@
+ dependencies = [
+  "thiserror 2.0.16",
+  "vmcore",
++]
++
++[[package]]
++name = "web-sys"
++version = "0.3.105"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9fbddc4a036f00ec4f18c83445bd3115cb306a91da554919a099d9222fe4a7f8"
++dependencies = [
++ "js-sys",
++ "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -12672,6 +12787,17 @@
+ checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
+ dependencies = [
+  "tap",
++]
++
++[[package]]
++name = "x11-dl"
++version = "2.21.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "38735924fedd5314a6e548792904ed8c6de6636285cb9fec04d5b1db85c1516f"
++dependencies = [
++ "libc",
++ "once_cell",
++ "pkg-config",
+ ]
+ 
+ [[package]]
+--- a/openvmm/openvmm/Cargo.toml
++++ b/openvmm/openvmm/Cargo.toml
+@@ -2,6 +2,7 @@
+ # Licensed under the MIT License.
+ 
+ [package]
++build = false
+ name = "openvmm"
+ version.workspace = true
+ publish = false
+@@ -57,3 +58,6 @@
+ 
+ [lints]
+ workspace = true
++
++[lib]
++crate-type = ["staticlib"]
+--- a/openvmm/openvmm_entry/Cargo.toml
++++ b/openvmm/openvmm_entry/Cargo.toml
+@@ -14,6 +14,7 @@
+ ttrpc = []
+ 
+ [dependencies]
++minifb = { version = "=0.28.0", default-features = false, features = ["x11"] }
+ chipset_resources.workspace = true
+ chipset_device_worker_defs.workspace = true
+ crypto.workspace = true
+--- a/openvmm/openvmm_entry/src/cli_args.rs
++++ b/openvmm/openvmm_entry/src/cli_args.rs
+@@ -669,6 +669,30 @@
+     /// expose a graphics device
+     #[clap(long)]
+     pub gfx: bool,
++
++    /// Keep synthetic graphics for the guest without a window or a VNC server
++    #[clap(long, requires("gfx"), conflicts_with_all = ["ovm_window", "ovm_monitor", "vnc"])]
++    pub ovm_windowless: bool,
++
++    /// Show the guest framebuffer in a resizable local window without VNC
++    #[clap(long, requires("gfx"), conflicts_with("ovm_monitor"))]
++    pub ovm_window: bool,
++
++    /// Display only. Never connect this window to guest input.
++    #[clap(long, requires("ovm_window"))]
++    pub ovm_watch: bool,
++
++    /// Observe the framebuffer alongside the usual VNC worker
++    #[clap(long, requires("gfx"))]
++    pub ovm_monitor: bool,
++
++    /// Run the standalone display test without creating a VM
++    #[clap(long)]
++    pub ovm_display_test: bool,
++
++    /// Check mode and cursor delivery without opening a window
++    #[clap(long)]
++    pub ovm_display_check: bool,
+ 
+     /// support a graphics device in vtl2
+     #[clap(long, requires("vtl2"), conflicts_with("gfx"))]
+--- a/openvmm/openvmm_entry/src/lib.rs
++++ b/openvmm/openvmm_entry/src/lib.rs
+@@ -8,6 +8,7 @@
+ #![forbid(unsafe_code)]
+ 
+ mod cli_args;
++mod ovm_display;
+ mod crash_dump;
+ mod kvp;
+ mod meshworker;
+@@ -1301,9 +1302,15 @@
+ 
+     let framebuffer = if opt.gfx || opt.vtl2_gfx || opt.vnc.vnc || opt.pcat {
+         let vram = alloc_shared_memory(FRAMEBUFFER_SIZE, "vram")?;
+-        let (fb, fba) =
++        let (mut fb, mut fba) =
+             framebuffer::framebuffer(vram, FRAMEBUFFER_SIZE, 0).context("creating framebuffer")?;
+-        resources.framebuffer_access = Some(fba);
++
++        if opt.ovm_window || opt.ovm_monitor {
++            fb.ovm_cursors(&mut fba);
++        }
++        // The guest owns the framebuffer. Drop the unused observer so
++        // format updates cannot accumulate while no host is reading them.
++        resources.framebuffer_access = (!opt.ovm_windowless).then_some(fba);
+         Some(fb)
+     } else {
+         None
+@@ -1794,14 +1801,14 @@
+     if opt.gfx {
+         // Channel for the video device to report dirty rectangles to the VNC worker.
+         let (dirt_send, dirt_recv) = mesh::channel();
+-        resources.dirty_rect_recv = Some(dirt_recv);
++        resources.dirty_rect_recv = (!opt.ovm_monitor && !opt.ovm_windowless).then_some(dirt_recv);
+ 
+         vmbus_devices.extend([
+             (
+                 DeviceVtl::Vtl0,
+                 SynthVideoHandle {
+                     framebuffer: SharedFramebufferHandle.into_resource(),
+-                    dirt_send: Some(dirt_send),
++                    dirt_send: (!opt.ovm_monitor && !opt.ovm_windowless).then_some(dirt_send),
+                 }
+                 .into_resource(),
+             ),
+@@ -2854,7 +2861,12 @@
+     // not return). Any worker host setup errors are return and bubbled up.
+     meshworker::run_vmm_mesh_host()?;
+ 
++
+     let opt = cli_args::parse_options();
++    if opt.ovm_display_check || opt.ovm_display_test {
++        ovm_display::demo(opt.ovm_display_test, opt.ovm_watch)?;
++        return Ok(0);
++    }
+     opt.validate_vm_options()?;
+ 
+     // Print the version number. This comes after argument parsing to not interfere
+@@ -2964,8 +2976,30 @@
+     let mesh = mesh_slot.as_ref().unwrap();
+     let (mut vm_config, mut resources) = vm_config_from_command_line(driver, mesh, &opt).await?;
+ 
++
++    let _ovm_display = if opt.ovm_window {
++        if opt.vnc.vnc {
++            bail!("--ovm-window cannot be used with --vnc");
++        }
++        let access = resources.framebuffer_access.take().context("missing display")?;
++        let output = if opt.ovm_watch {
++            ovm_display::Output::Watch
++        } else {
++            ovm_display::Output::Interactive(vm_config.input.sender())
++        };
++        Some(ovm_display::start(
++            access, output, resources.dirty_rect_recv.take(), || {},
++        )?)
++    } else if opt.ovm_monitor {
++        let (access, relay) = resources.framebuffer_access.as_mut()
++            .context("missing display")?.ovm_mirror()?;
++        Some(ovm_display::start(access, ovm_display::Output::Monitor, None, relay)?)
++    } else {
++        None
++    };
++
+     let mut vnc_worker = None;
+-    if opt.gfx || opt.vnc.vnc {
++    if !opt.ovm_window && !opt.ovm_windowless && (opt.gfx || opt.vnc.vnc) {
+         // Parse the listen address. Try as a full SocketAddr (host:port) first;
+         // fall back to a bare IP, using the configured port.
+         let addr: std::net::SocketAddr = if let Ok(sa) =
+--- a/vm/devices/framebuffer/src/lib.rs
++++ b/vm/devices/framebuffer/src/lib.rs
+@@ -20,6 +20,9 @@
+ //! from that of the synthetic video VMBus channel.
+ 
+ #![forbid(unsafe_code)]
++
++pub mod ovm_pixels;
++mod ovm_bridge;
+ 
+ use anyhow::Context;
+ use chipset_device::ChipsetDevice;
+@@ -87,11 +90,15 @@
+     let (send, recv) = mesh::channel();
+ 
+     let fb = Framebuffer {
++        ovm_shape: None,
++        ovm_position: None,
+         vram: vram.try_clone()?,
+         len,
+         format_send: send,
+     };
+     let access = FramebufferAccess {
++        ovm_shape: None,
++        ovm_position: None,
+         vram,
+         len,
+         format_recv: recv,
+@@ -103,6 +110,8 @@
+ /// The video framebuffer to be provided to the device.
+ #[derive(Debug, MeshPayload)]
+ pub struct Framebuffer {
++    ovm_shape: Option<mesh::CellUpdater<Vec<u8>>>,
++    ovm_position: Option<mesh::CellUpdater<Vec<u8>>>,
+     vram: Mappable,
+     len: usize,
+     format_send: mesh::Sender<FramebufferFormat>,
+@@ -123,6 +132,8 @@
+ /// An accessor for the framebuffer. Can be sent cross-process via mesh.
+ #[derive(Debug, MeshPayload)]
+ pub struct FramebufferAccess {
++    ovm_shape: Option<mesh::Cell<Vec<u8>>>,
++    ovm_position: Option<mesh::Cell<Vec<u8>>>,
+     vram: Mappable,
+     len: usize,
+     format_recv: mesh::Receiver<FramebufferFormat>,
+@@ -130,11 +141,31 @@
+ }
+ 
+ impl FramebufferAccess {
++
++    /// Create an independent observer. Call the pump while both readers exist.
++    pub fn ovm_mirror(&mut self) -> io::Result<(Self, Box<dyn FnMut() + Send>)> {
++        let vram = self.vram.try_clone()?;
++        let (to_vnc, vnc) = mesh::channel();
++        let (to_meter, meter) = mesh::channel();
++        let mut source = std::mem::replace(&mut self.format_recv, vnc);
++        let pump = move || {
++            while let Ok(format) = source.try_recv() {
++                to_vnc.send(format);
++                to_meter.send(format);
++            }
++        };
++        Ok((Self { vram, len: self.len, format_recv: meter, offset: self.offset,
++                   ovm_position: None, ovm_shape: None }, Box::new(pump)))
++    }
+     /// Maps the framebuffer view.
+     pub fn view(self) -> io::Result<View> {
+         let mapping = SparseMapping::new(self.len)?;
+         mapping.map_file(0, self.len, &self.vram, self.offset, false)?;
+         Ok(View {
++            ovm_shape: self.ovm_shape,
++            ovm_position: self.ovm_position,
++            ovm_cursor: ovm_pixels::Cursor::default(),
++            ovm_reported: false,
+             mapping,
+             format_recv: self.format_recv,
+             format: None,
+@@ -148,6 +179,10 @@
+ /// A mapped view of the framebuffer.
+ #[derive(Debug)]
+ pub struct View {
++    ovm_shape: Option<mesh::Cell<Vec<u8>>>,
++    ovm_position: Option<mesh::Cell<Vec<u8>>>,
++    ovm_cursor: ovm_pixels::Cursor,
++    ovm_reported: bool,
+     mapping: SparseMapping,
+     format_recv: mesh::Receiver<FramebufferFormat>,
+     format: Option<FramebufferFormat>,
+@@ -159,13 +194,25 @@
+ impl View {
+     /// Reads a line within the framebuffer.
+     pub fn read_line(&mut self, line: u16, data: &mut [u8]) {
++        self.ovm_raw_line(line, data);
++        self.ovm_cursor.paint(line, data);
++    }
++
++    /// The meter must observe the raw scanout, excluding the host cursor plane.
++    pub fn ovm_raw_line(&mut self, line: u16, data: &mut [u8]) {
+         if let Some(format) = &self.format {
+             if let Some(offset) = (line as usize)
+                 .checked_mul(format.bytes_per_line)
+                 .and_then(|x| x.checked_add(format.offset))
+             {
+                 let len = std::cmp::min(data.len(), format.width * 4);
+-                let _ = self.mapping.read_at(offset, &mut data[..len]);
++                if usize::from(line) >= format.height
++                    || self.mapping.read_at(offset, &mut data[..len]).is_err()
++                {
++                    data.fill(0);
++                } else {
++                    data[len..].fill(0);
++                }
+                 return;
+             }
+         }
+@@ -174,12 +221,20 @@
+ 
+     /// Returns the current resolution.
+     pub fn resolution(&mut self) -> (u16, u16) {
++        self.ovm_refresh();
+         // Get any framebuffer updates.
+         //
+         // FUTURE-use a channel/port type that throws away all but the last
+         // message to avoid possible high memory use.
+         while let Ok(format) = self.format_recv.try_recv() {
+-            self.format = Some(format);
++            if format == ovm_bridge::BLANK {
++                self.format = None;
++            } else if ovm_pixels::raster(format.width, format.height,
++                format.bytes_per_line, format.offset, self.len) {
++                self.format = Some(format);
++            } else {
++                eprintln!("OVM-DIRECT ignored invalid framebuffer layout {format:?}");
++            }
+         }
+         if let Some(format) = &self.format {
+             (format.width as u16, format.height as u16)
+@@ -197,6 +252,8 @@
+         }
+         send.bridge(self.format_recv);
+         FramebufferAccess {
++            ovm_shape: self.ovm_shape,
++            ovm_position: self.ovm_position,
+             vram: self.vram,
+             len: self.len,
+             format_recv: recv,
+@@ -479,6 +536,18 @@
+ // so the video device doesn't have to be aware of the underlying implementation.
+ #[async_trait::async_trait]
+ impl FramebufferControl for FramebufferLocalControl {
++    fn ovm_pointer(&mut self, shape: bool, data: &[u8]) {
++        if let Some(fb) = self.inner.lock().framebuffer.as_mut() {
++            fb.ovm_publish(shape, data);
++        }
++    }
++
++    async fn ovm_situation(&mut self, active: u8, depth: u8, format: FramebufferFormat) {
++        if let Some(next) = ovm_bridge::situation(active, depth, format, self.len()) {
++            self.set_format(next);
++        }
++    }
++
+     async fn map(&mut self, gpa: u64) {
+         self.map(gpa, None);
+     }
+--- a/vm/devices/uidevices/src/video/mod.rs
++++ b/vm/devices/uidevices/src/video/mod.rs
+@@ -74,7 +74,7 @@
+         x: i32,
+         y: i32,
+     },
+-    PointerShape,
++    PointerShape(Vec<u8>),
+     Dirt(Vec<protocol::Rectangle>),
+     BiosInfo,
+     SupportedResolutions {
+@@ -128,7 +128,7 @@
+         }
+         protocol::MESSAGE_POINTER_SHAPE => {
+             //let message = protocol::PointerShapeMessage::from_bytes(buf).map_err(|_| Error::InvalidPacket)?; // TODO: zerocopy: map_err (https://github.com/microsoft/openvmm/issues/759)
+-            Request::PointerShape
++            Request::PointerShape(buf.to_vec())
+         }
+         protocol::MESSAGE_DIRT => {
+             let (message, buf) = Ref::<_, protocol::DirtMessage>::from_prefix(buf)
+@@ -509,7 +509,7 @@
+                             situation,
+                         } => {
+                             framebuffer
+-                                .set_format(FramebufferFormat {
++                                .ovm_situation(situation.active, situation.depth_bits, FramebufferFormat {
+                                     width: u32::from(situation.width_pixels) as usize,
+                                     height: u32::from(situation.height_pixels) as usize,
+                                     bytes_per_line: u32::from(situation.pitch_bytes) as usize,
+@@ -520,9 +520,13 @@
+                             *substate = ActiveState::SendSituationUpdateAck { user_context };
+                         }
+                         Request::PointerPosition { is_visible, x, y } => {
+-                            let _ = (is_visible, x, y);
++                            let mut pos = [0u8; 9];
++                            pos[0] = u8::from(is_visible);
++                            pos[1..5].copy_from_slice(&x.to_le_bytes());
++                            pos[5..].copy_from_slice(&y.to_le_bytes());
++                            framebuffer.ovm_pointer(false, &pos);
+                         }
+-                        Request::PointerShape => {}
++                        Request::PointerShape(bytes) => framebuffer.ovm_pointer(true, &bytes),
+                         Request::Dirt(rects) => {
+                             if let Some(send) = dirt_send {
+                                 let dirty: Vec<DirtyRect> = rects
+--- a/vm/devices/video_core/src/lib.rs
++++ b/vm/devices/video_core/src/lib.rs
+@@ -74,6 +74,14 @@
+ /// the video device needs to wait for a response from the host to send an ack to the guest.
+ #[async_trait::async_trait]
+ pub trait FramebufferControl: Send {
++    /// Optional host pointer plane, with complete shape or visibility plus image origin.
++    fn ovm_pointer(&mut self, _shape: bool, _data: &[u8]) {}
++
++    /// Keep the wire flags separate from the actual geometry. Non-lab controls
++    /// continue to use the upstream format update behavior.
++    async fn ovm_situation(&mut self, _active: u8, _depth: u8, format: FramebufferFormat) {
++        self.set_format(format).await;
++    }
+     /// Maps the framebuffer to the guest at the specified GPA.
+     async fn map(&mut self, gpa: u64);
+     /// Unmaps the framebuffer from the guest.
+--- a/openvmm/openvmm_entry/src/repl.rs
++++ b/openvmm/openvmm_entry/src/repl.rs
+@@ -523,28 +523,8 @@
+                 openvmm_inspect_req: Arc::new(inspect_completion_engine_send),
+             }));
+ 
+-            let history_file = {
+-                const HISTORY_FILE: &str = ".openvmm_history";
+-
+-                let history_folder = None
+-                    .or_else(dirs::state_dir)
+-                    .or_else(dirs::data_local_dir)
+-                    .map(|path| path.join("openvmm"));
+-
+-                if let Some(history_folder) = history_folder {
+-                    if let Err(err) = std::fs::create_dir_all(&history_folder) {
+-                        tracing::warn!(
+-                            error = &err as &dyn std::error::Error,
+-                            "could not create directory: {}",
+-                            history_folder.display()
+-                        )
+-                    }
+-
+-                    Some(history_folder.join(HISTORY_FILE))
+-                } else {
+-                    None
+-                }
+-            };
++            // mago owns stdin. No interactive history outside the machine directory.
++            let history_file: Option<std::path::PathBuf> = None;
+ 
+             if let Some(history_file) = &history_file {
+                 tracing::info!("restoring history from {}", history_file.display());

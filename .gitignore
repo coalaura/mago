@@ -1,0 +1,16 @@
+/.build/
+/assets/boot.zip
+/assets/boot.tmp
+/native/efi/*.efi
+/native/efi/*.EFI
+/dist/
+/native/lib/
+/link_linux.go
+/link_windows.go
+/mago
+/mago.exe
+.mago/
+__pycache__/
+*.o
+*.img
+*.test

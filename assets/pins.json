@@ -1,0 +1,26 @@
+{
+  "mu-msvm-26.0.62-x64-legacy.tar.gz": {
+    "url": "https://github.com/microsoft/mu_msvm/releases/download/v26.0.62/firmware-RELEASE-X64-CLANGPDB-legacy.tar.gz",
+    "digest": "c03a6bfb113255b8bbd48ba187bfb3d686d0140c2bb99e720fa501efcc2f305f"
+  },
+  "MacHyperVSupport-debug.zip": {
+    "url": "https://github.com/acidanthera/MacHyperVSupport/releases/download/1.0.0/MacHyperVSupport-1.0.0-DEBUG.zip",
+    "digest": "5a54ff45c505523aec6dabc103f2ca1d340193a5e67d578c74d3529b3d95c455"
+  },
+  "debug.zip": {
+    "url": "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-DEBUG.zip",
+    "digest": "3f5f42b85703cf2c08e8dcd9245a52fb4326c9f4ef335c75b49f516cbbe131c6"
+  },
+  "oc.zip": {
+    "url": "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip",
+    "digest": "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b"
+  },
+  "Lilu.zip": {
+    "url": "https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-RELEASE.zip",
+    "digest": "53967d7dcfaab01023a33df2e969a89522f13d6654a6a56ac4711b62dabf3ab8"
+  },
+  "VirtualSMC.zip": {
+    "url": "https://github.com/acidanthera/VirtualSMC/releases/download/1.3.8/VirtualSMC-1.3.8-RELEASE.zip",
+    "digest": "2e29a8aaf91b4eb0bcdf5913ed17e70f5cf76531122acd4132eff7813a54de8b"
+  }
+}

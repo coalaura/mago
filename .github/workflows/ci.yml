@@ -1,0 +1,190 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      guest:
+        description: Run disposable Tahoe checks on a trusted WHP runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Prepare pinned boot files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      checksum: ${{ steps.pack.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compile EFI loaders and fetch pinned firmware
+        id: pack
+        run: |
+          make -C native/efi test
+          python3 tools/pack.py --download
+          python3 tools/pack.py --check
+          echo "checksum=$(sha256sum assets/boot.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: boot-bundle
+          path: assets/boot.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    needs: firmware
+    name: Go tests on ${{ matrix.host }}
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: boot-bundle
+          path: assets
+
+      - name: Verify the shared boot bundle
+        shell: bash
+        env:
+          CHECKSUM: ${{ needs.firmware.outputs.checksum }}
+        run: echo "$CHECKSUM  assets/boot.zip" | sha256sum -c -
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - run: go mod verify
+      - run: go test -count=1 -timeout=3m ./...
+      - if: runner.os == 'Linux'
+        name: Check races, formatting and scripts
+        run: |
+          go test -race -count=1 -timeout=3m ./...
+          test -z "$(gofmt -l *.go)"
+          sudo apt-get update
+          sudo apt-get install -y zsh
+          for script in guest/*.sh; do bash -n "$script"; done
+          for script in tools/*.zsh; do zsh -n "$script"; done
+
+  build:
+    needs: firmware
+    name: Build ${{ matrix.os }} amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+    env:
+      TARGET: ${{ matrix.os }}
+      RUSTUP_TOOLCHAIN: 1.97.0
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: boot-bundle
+          path: assets
+
+      - name: Verify the shared boot bundle
+        shell: bash
+        env:
+          CHECKSUM: ${{ needs.firmware.outputs.checksum }}
+        run: echo "$CHECKSUM  assets/boot.zip" | sha256sum -c -
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install build tools
+        run: |
+          packages=(build-essential pkg-config clang libclang-dev libx11-dev libssl-dev protobuf-compiler libprotobuf-dev patch)
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [[ "$TARGET" == windows ]]; then
+            packages+=(g++-mingw-w64-x86-64-posix)
+            rustup target add x86_64-pc-windows-gnu --toolchain "$RUSTUP_TOOLCHAIN"
+          else
+            packages+=(xvfb xauth xdotool)
+          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+      - name: Test pixels and cursor
+        run: |
+          rustc --edition 2024 --test native/ovm_pixels.rs -o "$RUNNER_TEMP/pixels"
+          "$RUNNER_TEMP/pixels"
+
+      - name: Build standalone executable
+        run: python3 native/build.py "$TARGET"
+
+      - name: Exercise embedded Linux engine
+        if: matrix.os == 'linux'
+        run: |
+          exe=dist/mago-linux-amd64
+          "$exe" --help
+          MAGO_VMM_PROCESS=1 "$exe" --single-process --ovm-display-check
+          bash tools/test-watch.sh "$exe"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$GITHUB_REF_NAME" = "v$("$exe" --version | awk '{print $NF}')"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-mago-${{ matrix.os }}-amd64
+          path: dist/mago-*
+          if-no-files-found: error
+
+  windows:
+    name: Exercise embedded Windows engine
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-mago-windows-amd64
+      - run: .\mago-windows-amd64.exe --help
+      - run: .\mago-windows-amd64.exe --single-process --ovm-display-check
+        env:
+          MAGO_VMM_PROCESS: "1"
+
+  guest:
+    name: Tahoe lifecycle
+    if: github.event_name == 'workflow_dispatch' && inputs.guest && github.ref_name == github.event.repository.default_branch
+    needs: [test, windows]
+    runs-on: [self-hosted, Windows, X64, mago-whp]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-mago-windows-amd64
+          path: dist
+      - name: Check SSH, stop, overlay isolation and job exit status
+        shell: pwsh
+        env:
+          MAGO_TEST_VM: ${{ vars.MAGO_TEST_VM }}
+        run: ./tools/test-guest.ps1 -VM $env:MAGO_TEST_VM

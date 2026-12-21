@@ -1,0 +1,365 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/coalaura/plain/minimal"
+	"github.com/urfave/cli/v3"
+	"golang.org/x/term"
+)
+
+const version = "0.3.3"
+
+type options struct {
+	action, dir, mode, source, output, script   string
+	args                                        []string
+	temporary, license, clt, stdin, force, json bool
+	cpus, memory, disk                          int
+	user, resolution                            string
+	timeout                                     time.Duration
+}
+
+type exitCode int
+
+var (
+	log        = minimal.New(minimal.ToStdErr())
+	verbose    bool
+	quiet      bool
+	interrupts = make(chan os.Signal, 2)
+)
+
+func (code exitCode) Error() string {
+	return fmt.Sprintf("exit %d", code)
+}
+
+func main() {
+	if os.Getenv("MAGO_VMM_PROCESS") == "1" && len(os.Args) > 1 && os.Args[1] == "--single-process" {
+		os.Unsetenv("MAGO_VMM_PROCESS")
+
+		nativeMain()
+
+		os.Exit(1)
+	}
+
+	err := cliRun(os.Args, execute)
+
+	code, ok := errors.AsType[exitCode](err)
+	if ok {
+		os.Exit(int(code))
+	}
+
+	if err != nil {
+		log.Errorln(err)
+
+		if errors.Is(err, context.Canceled) {
+			os.Exit(130)
+		}
+
+		os.Exit(1)
+	}
+}
+
+func cliRun(argv []string, run func(context.Context, options) error) error {
+	var tail []string
+
+	sep := slices.Index(argv, "--")
+	if sep >= 0 {
+		tail = argv[sep+1:]
+		argv = argv[:sep]
+	}
+
+	command := &cli.Command{
+		Name:            "mago",
+		Usage:           "Run a local macOS Tahoe virtual machine",
+		Version:         version,
+		HideHelpCommand: true,
+		Flags: []cli.Flag{
+			&cli.BoolFlag{
+				Name:    "verbose",
+				Aliases: []string{"v"},
+				Usage:   "Show additional diagnostic events",
+			},
+			&cli.BoolFlag{
+				Name:    "quiet",
+				Aliases: []string{"q"},
+				Usage:   "Suppress progress messages",
+			},
+		},
+	}
+
+	add := func(name, usage string, flags ...cli.Flag) {
+		argUsage := "[directory]"
+
+		if name == "run" {
+			argUsage += " -- program [args...]"
+		}
+
+		if name == "ssh" {
+			argUsage += " [command]"
+		}
+
+		child := &cli.Command{
+			Name:      name,
+			Usage:     usage,
+			ArgsUsage: argUsage,
+			Flags:     flags,
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				quiet = cmd.Bool("quiet")
+				verbose = cmd.Bool("verbose")
+
+				progress.live = interactive() && os.Getenv("TERM") != "dumb" && os.Getenv("CI") == ""
+
+				defer progress.clear()
+
+				log = minimal.New(minimal.WithTarget(progressOutput()), minimal.WithErrorTarget(progress))
+
+				opts, err := parse(cmd, tail)
+				if err != nil {
+					return err
+				}
+
+				return run(ctx, opts)
+			},
+		}
+
+		command.Commands = append(command.Commands, child)
+	}
+
+	cpus := func() cli.Flag {
+		return &cli.IntFlag{
+			Name:        "cpus",
+			HideDefault: true,
+			Usage:       "Virtual processors (1-32)",
+		}
+	}
+
+	memory := func() cli.Flag {
+		return &cli.IntFlag{
+			Name:        "memory",
+			HideDefault: true,
+			Usage:       "Guest memory in GiB (8-128)",
+		}
+	}
+
+	screen := func() cli.Flag {
+		return &cli.StringFlag{
+			Name:  "resolution",
+			Usage: "Desktop size, e.g. 1920x1080",
+		}
+	}
+
+	tools := func() cli.Flag {
+		return &cli.BoolFlag{
+			Name:  "xcode-clt",
+			Usage: "Install and verify Apple Command Line Tools",
+		}
+	}
+
+	password := func() cli.Flag {
+		return &cli.BoolFlag{
+			Name:  "password-stdin",
+			Usage: "Read the macOS password from standard input",
+		}
+	}
+
+	script := func() cli.Flag {
+		return &cli.StringFlag{
+			Name:  "script",
+			Usage: "Run a local Bash script in the guest",
+		}
+	}
+
+	timeout := func(seconds int) cli.Flag {
+		return &cli.IntFlag{
+			Name:  "timeout",
+			Usage: "Deadline in seconds",
+			Value: seconds,
+		}
+	}
+
+	add("create", "Install and verify a new VM", cpus(), memory(), screen(), tools(), password(), &cli.BoolFlag{
+		Name:  "watch",
+		Usage: "Show installation in a view-only window",
+	}, &cli.IntFlag{
+		Name:        "disk",
+		HideDefault: true,
+		Usage:       "Sparse disk capacity in GiB (80-1024)",
+	}, &cli.StringFlag{
+		Name:  "user",
+		Usage: "Guest account name",
+	}, &cli.BoolFlag{
+		Name:     "accept-license",
+		Usage:    "Accept Apple's macOS license for this installation",
+		Required: true,
+	})
+
+	add("provision", "Install tools or run a persistent setup script", tools(), password(), script())
+
+	add("start", "Boot in the foreground", cpus(), memory(), screen(), &cli.BoolFlag{
+		Name:  "headless",
+		Usage: "Run without a display",
+	}, &cli.BoolFlag{
+		Name:  "vnc",
+		Usage: "Listen on loopback for VNC",
+	}, &cli.BoolFlag{
+		Name:  "temporary",
+		Usage: "Discard guest writes on shutdown",
+	})
+
+	add("stop", "Shut down and wait for the VM", timeout(120), &cli.BoolFlag{
+		Name:  "force",
+		Usage: "Force power off, potentially losing data",
+	})
+
+	add("status", "Show machine configuration and runtime state", &cli.BoolFlag{
+		Name:  "json",
+		Usage: "Print machine-readable JSON",
+	})
+
+	add("wait", "Wait for authenticated SSH readiness", timeout(600))
+	add("ssh", "Open a guest shell or run a remote command")
+
+	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), &cli.StringFlag{
+		Name:  "source",
+		Usage: "Copy a host directory into the guest workspace",
+	}, &cli.StringFlag{
+		Name:  "artifacts",
+		Usage: "Collect the artifacts directory into a new .tar file",
+	})
+
+	return command.Run(context.Background(), argv)
+}
+
+func parse(cmd *cli.Command, tail []string) (options, error) {
+	args := cmd.Args().Slice()
+	directory := "."
+
+	if len(args) > 0 {
+		directory = args[0]
+		args = args[1:]
+	}
+
+	if cmd.Name == "ssh" {
+		tail = append(args, tail...)
+	} else if len(args) != 0 || (cmd.Name != "run" && len(tail) != 0) {
+		return options{}, errors.New("expected one VM directory")
+	}
+
+	path, err := filepath.Abs(directory)
+	if err != nil {
+		return options{}, err
+	}
+
+	opts := options{
+		action:     cmd.Name,
+		dir:        filepath.Clean(path),
+		mode:       "native",
+		args:       tail,
+		cpus:       cmd.Int("cpus"),
+		memory:     cmd.Int("memory"),
+		disk:       cmd.Int("disk"),
+		user:       cmd.String("user"),
+		resolution: cmd.String("resolution"),
+		source:     cmd.String("source"),
+		output:     cmd.String("artifacts"),
+		script:     cmd.String("script"),
+		clt:        cmd.Bool("xcode-clt"),
+		stdin:      cmd.Bool("password-stdin"),
+		license:    cmd.Bool("accept-license"),
+		temporary:  cmd.Bool("temporary") || cmd.Name == "run",
+		force:      cmd.Bool("force"),
+		json:       cmd.Bool("json"),
+		timeout:    time.Duration(cmd.Int("timeout")) * time.Second,
+	}
+
+	if strings.ContainsAny(path, ",;\r\n\"%") {
+		return opts, errors.New("unsupported character in VM directory")
+	}
+
+	if cmd.Bool("headless") || cmd.Name == "run" || cmd.Name == "provision" {
+		opts.mode = "headless"
+	}
+
+	if cmd.Bool("vnc") {
+		if opts.mode == "headless" {
+			return opts, errors.New("--headless and --vnc are exclusive")
+		}
+
+		opts.mode = "vnc"
+	}
+
+	if opts.mode != "native" && opts.resolution != "" {
+		return opts, errors.New("--resolution requires a native display")
+	}
+
+	if cmd.Name == "create" {
+		opts.mode = "windowless"
+
+		if cmd.Bool("watch") {
+			opts.mode = "watch"
+		}
+	}
+
+	if cmd.Name == "run" && (len(tail) > 0) == (opts.script != "") {
+		return opts, errors.New("supply either --script FILE or -- PROGRAM [ARGS]")
+	}
+
+	if cmd.Name == "provision" && !opts.clt && opts.script == "" {
+		return opts, errors.New("choose --script or --xcode-clt")
+	}
+
+	if cmd.IsSet("timeout") && (opts.timeout < time.Second || opts.timeout > 7*24*time.Hour) {
+		return opts, errors.New("timeout must be 1-604800 seconds")
+	}
+
+	positiveFlags := []string{"cpus", "memory", "disk"}
+
+	for _, key := range positiveFlags {
+		if cmd.IsSet(key) && cmd.Int(key) <= 0 {
+			return opts, fmt.Errorf("--%s must be positive", key)
+		}
+	}
+
+	return opts, nil
+}
+
+func execute(ctx context.Context, opts options) error {
+	vm := newMachine(opts)
+
+	if opts.action == "status" || opts.action == "ssh" || opts.action == "wait" || opts.action == "stop" {
+		return vm.client(ctx)
+	}
+
+	if !nativeAvailable {
+		return errors.New("this development build has no embedded OpenVMM, run the native build first")
+	}
+
+	_, err := bootFiles()
+	if err != nil {
+		return fmt.Errorf("verify embedded firmware: %w", err)
+	}
+
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(interrupts)
+
+	return vm.own(ctx)
+}
+
+func interactive() bool {
+	return !quiet && term.IsTerminal(int(os.Stderr.Fd()))
+}
+
+func debug(format string, args ...any) {
+	if verbose {
+		log.Subln(fmt.Sprintf(format, args...))
+	}
+}

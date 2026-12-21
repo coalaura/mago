@@ -1,0 +1,616 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type login struct {
+	client *ssh.Client
+	err    error
+}
+
+type monitor struct {
+	recovery                              recoveryProgress
+	vm                                    *machine
+	spec                                  config
+	phase                                 string
+	receipt                               receipt
+	began, timeChanged, nextTry, stopping time.Time
+	stage, seen                           string
+	serialSize                            int64
+	connected                             bool
+	confirmed                             bool
+	warned                                bool
+	result                                error
+}
+
+var (
+	console          = regexp.MustCompile(`Console is at 0x[0-9a-fA-F]+ \((\d+)x(\d+), bpp: (\d+), bytes/row: (\d+)\)`)
+	screen           = regexp.MustCompile(`initialize_screen: b=([[:xdigit:]]+), w=([[:xdigit:]]+), h=([[:xdigit:]]+), r=([[:xdigit:]]+)`)
+	bridge           = regexp.MustCompile(`Adding framebuffer memory 0x([[:xdigit:]]+) length 0x([[:xdigit:]]+) to PCI bridge`)
+	controller       = regexp.MustCompile(`Allocated data for CPU (\d+)\b`)
+	secondary        = regexp.MustCompile(`(?i)Started\s+cpu\s+(\d+)\b`)
+	acknowledgements = regexp.MustCompile(`OVM EOM from=(\d+) to=(\d+) on=(\d+)\b`)
+	labels           = map[string]string{
+		"LAUNCHD":    "Starting Recovery services",
+		"RECOVERY":   "Recovery is ready",
+		"GUARDED":    "Verified target disk",
+		"FORMATTING": "Formatting the new disk",
+		"FORMATTED":  "Created APFS volume",
+		"REUSED":     "Reusing the existing APFS volume",
+		"STAGING":    "Preparing the installer",
+		"EXTRACTING": "Extracting the installer app",
+		"COPYING":    "Copying SharedSupport",
+		"CHECKSUM":   "Checking installer integrity",
+		"INSTALLER":  "Running the Apple installer",
+		"VERSION":    "Checking the installed system",
+		"ACCOUNT":    "Configuring the guest account",
+		"CONFIGURED": "Account and SSH configured",
+	}
+)
+
+func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *engine, phase string, receipt receipt, spec config) (evidence, error) {
+	defer progress.clear()
+
+	session := &monitor{
+		vm:          vm,
+		spec:        spec,
+		phase:       phase,
+		receipt:     receipt,
+		began:       time.Now(),
+		timeChanged: time.Now(),
+		stage:       "Booting macOS",
+	}
+
+	tick := time.NewTicker(400 * time.Millisecond)
+	defer tick.Stop()
+
+	attempts := make(chan login)
+	finished := make(chan error, 1)
+
+	lifetime, end := context.WithCancel(context.Background())
+	defer end()
+
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	nextReport := session.began.Add(reportInterval())
+
+	var (
+		pending       bool
+		running       bool
+		stopRequested bool
+		shutdown      <-chan error
+		client        *ssh.Client
+	)
+
+	defer func() {
+		if client != nil {
+			client.Close()
+		}
+	}()
+
+	interrupt := ctx.Done()
+
+	for {
+		select {
+		case <-hard:
+			child.kill()
+
+			return evidence{}, errors.New("forced power off, no checkpoint advanced")
+		case <-interrupt:
+			interrupt = nil
+			stopRequested = true
+			nextReport = time.Now().Add(reportInterval())
+
+			if vm.live.Port == 0 {
+				log.Subln("Stopping at the next safe installer reboot or power off")
+			} else {
+				log.Subln("Requesting guest shutdown")
+			}
+		case status := <-child.finished:
+			cancel()
+
+			if running {
+				select {
+				case result := <-finished:
+					session.result = result
+				case <-time.After(5 * time.Second):
+					session.result = errors.New("guest stopped during job")
+				}
+			}
+
+			proof, err := session.final(status)
+			if err != nil {
+				return evidence{}, err
+			}
+
+			if phase == "ready" {
+				log.Successln("Stopped " + filepath.Base(vm.dir))
+			}
+
+			return proof, session.result
+		case attempt := <-attempts:
+			pending = false
+
+			if attempt.err != nil {
+				debug("Waiting for SSH: %v", attempt.err)
+
+				session.nextTry = time.Now().Add(time.Second)
+
+				continue
+			}
+
+			client = attempt.client
+
+			if stopRequested {
+				continue
+			}
+
+			session.connected = true
+
+			vm.live.Ready = vm.action == "start"
+
+			err := vm.publish()
+			if err != nil {
+				session.result = err
+				stopRequested = true
+
+				continue
+			}
+
+			log.Successln(fmt.Sprintf("SSH ready in %s on 127.0.0.1:%d", time.Since(session.began).Round(100*time.Millisecond), vm.live.Port))
+
+			if vm.action == "start" {
+				log.Subln("Press Ctrl+C to shut down")
+
+				client.Close()
+				client = nil
+
+				continue
+			}
+
+			running = true
+
+			switch vm.action {
+			case "create":
+				session.stage = "Verifying guest configuration"
+			case "run":
+				session.stage = "Running job"
+			case "provision":
+				session.stage = "Provisioning software"
+			}
+
+			go func(connection *ssh.Client) {
+				timeout := vm.timeout
+				if timeout <= 0 {
+					timeout = time.Hour
+				}
+
+				operation, done := context.WithTimeout(jobCtx, timeout)
+				defer done()
+
+				if phase == "ready" {
+					finished <- vm.job(operation, connection)
+
+					return
+				}
+
+				err := vm.verifyGuest(operation, connection, phase)
+				if err == nil && vm.state.Tools {
+					err = vm.ensureTools(operation, connection, phase == "verify")
+				}
+
+				finished <- err
+			}(client)
+		case result := <-finished:
+			running = false
+			session.result = result
+			stopRequested = true
+
+			if client != nil {
+				client.Close()
+				client = nil
+			}
+		case err := <-shutdown:
+			shutdown = nil
+
+			if err != nil {
+				debug("SSH shutdown returned %v", err)
+			}
+		case now := <-tick.C:
+			elapsed := now.Sub(session.began)
+
+			if !session.connected || vm.action != "start" || stopRequested {
+				session.observe()
+			}
+
+			err := session.checkRecovery(now)
+			if err != nil {
+				child.kill()
+
+				return evidence{}, err
+			}
+
+			// Do not redraw over a user command's stdout or stderr.
+			streaming := running && vm.action != "create" && progress.live
+			if !streaming && !now.Before(nextReport) && (vm.action != "start" || !session.connected || stopRequested) {
+				nextReport = now.Add(reportInterval())
+				label := session.stage
+
+				if stopRequested && vm.live.Port == 0 {
+					label = "Waiting for a safe installer restart"
+				} else if stopRequested {
+					label = "Waiting for shutdown"
+				} else if phase == "install" {
+					label = "Installing macOS"
+				}
+
+				status := fmt.Sprintf("%s (%s elapsed)", label, elapsed.Round(time.Second))
+
+				if !session.connected && now.Sub(session.timeChanged) >= 30*time.Second {
+					status += fmt.Sprintf(", no new serial output for %s", now.Sub(session.timeChanged).Round(time.Second))
+				}
+
+				updateProgress(status)
+			}
+
+			if session.stopping.IsZero() && stopRequested && vm.live.Port != 0 && !running {
+				session.stopping = now
+				nextReport = now.Add(reportInterval())
+				session.stage = "Waiting for shutdown"
+
+				log.Subln(session.stage)
+
+				vm.live.Ready = false
+				vm.publish()
+			}
+
+			if !session.stopping.IsZero() && now.Sub(session.stopping) > 90*time.Second {
+				if vm.temporary {
+					child.kill()
+
+					return evidence{}, errors.New("shutdown deadline expired, discarded temporary overlay")
+				}
+
+				if !session.warned {
+					log.Warnln("Guest has not powered off. Waiting to protect persistent writes. Use stop --force to terminate.")
+					session.warned = true
+
+				}
+			}
+
+			if vm.live.Port != 0 && !running && !pending && shutdown == nil && !now.Before(session.nextTry) && (!session.connected || stopRequested) {
+				if client != nil && stopRequested {
+					result := make(chan error, 1)
+					shutdown = result
+
+					go vm.shutdown(lifetime, client, result)
+
+					client = nil
+					session.nextTry = now.Add(20 * time.Second)
+				} else {
+					pending = true
+
+					go func() {
+						connection, err := vm.connect(lifetime, phase == "verify")
+
+						select {
+						case attempts <- login{connection, err}:
+						case <-lifetime.Done():
+							if connection != nil {
+								connection.Close()
+							}
+						}
+					}()
+				}
+			}
+
+			if !session.connected && vm.live.Port != 0 && elapsed > 10*time.Minute && !stopRequested {
+				session.result = errors.New("SSH readiness timeout")
+				stopRequested = true
+
+				log.Warnln("SSH readiness timeout, attempting shutdown")
+			}
+
+			if vm.live.Port == 0 && elapsed > 2*time.Hour && !session.warned {
+				log.Warnln("Installation exceeded two hours. Check the serial log before forcing a shutdown.")
+
+				session.warned = true
+			}
+		}
+	}
+}
+
+func (vm *machine) shutdown(ctx context.Context, client *ssh.Client, result chan<- error) {
+	defer client.Close()
+
+	deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	result <- remote(deadline, client, "sudo -n /sbin/shutdown -h now", nil, io.Discard, io.Discard)
+}
+
+func (session *monitor) observe() {
+	vm := session.vm
+	path := filepath.Join(vm.work, "serial.log")
+
+	info, err := os.Stat(path)
+	if err != nil || info.Size() == session.serialSize {
+		return
+	}
+
+	session.serialSize = info.Size()
+	session.timeChanged = time.Now()
+
+	raw := tailFile(path, 2<<20)
+
+	if !session.confirmed && (vm.live.Mode == "native" || vm.live.Mode == "watch") && session.spec.Resolution != graphicsDefault {
+		match, mismatch := displayMode(raw, session.spec.Resolution)
+		if match || mismatch {
+			value := session.spec.Resolution
+
+			if mismatch {
+				value = "device"
+				log.Warnln("Firmware display mode differs from the requested size")
+			}
+
+			session.confirmed = writeFile(filepath.Join(vm.work, "ovm-scanout"), []byte(value)) == nil
+		}
+	}
+
+	if session.receipt.nonce != "" {
+		if session.recovery.exited.IsZero() {
+			match := recoveryExit.FindSubmatch(raw)
+			if match != nil {
+				session.recovery.exited = session.timeChanged
+				session.recovery.reason = string(match[1])
+			}
+		}
+
+		prefix := "MAGO1 " + session.receipt.nonce + " "
+
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			_, value, ok := strings.Cut(line, prefix)
+			if !ok {
+				continue
+			}
+
+			tag := strings.TrimSpace(value)
+
+			volumeID, hasVolume := strings.CutPrefix(tag, "VOLUMEID ")
+			if hasVolume && vm.state.Volume == "" && validID(volumeID) {
+				vm.state.Volume = volumeID
+
+				err = saveJSON(vm.statePath, vm.state)
+				if err != nil {
+					session.result = err
+				}
+			}
+
+			if strings.Contains(session.seen, "|"+tag+"|") {
+				continue
+			}
+
+			session.seen += "|" + tag + "|"
+			session.recovery.lastMarker = session.timeChanged
+			session.recovery.warned = false
+
+			if tag == "INSTALLER" && !vm.state.Handoff {
+				vm.state.Handoff = true
+
+				err = saveJSON(vm.statePath, vm.state)
+				if err != nil {
+					session.result = err
+				}
+			}
+
+			message, ok := labels[tag]
+			if ok {
+				session.stage = message
+
+				log.Subln(message)
+			} else if strings.HasPrefix(tag, "FAILED") || tag == "DUPLICATE" {
+				if session.recovery.failure == nil {
+					// The guest's failure trap requests shutdown. Report the reason
+					// once at exit, keeping the first, most specific failure.
+					session.recovery.failure = recoveryFailure(tag, raw)
+					session.stage = "Waiting for Recovery to power off after an error"
+
+					log.Subln(session.stage)
+				}
+			} else {
+				debug("Recovery %s", tag)
+			}
+		}
+	}
+
+	if !session.connected && session.stopping.IsZero() && vm.live.Port != 0 && session.stage == "Booting macOS" && bytes.Contains(raw, []byte("mount-complete volume Macintosh HD - Data,")) {
+		session.stage = "Waiting for SSH"
+
+		log.Subln(session.stage)
+	}
+}
+
+func (session *monitor) final(status error) (evidence, error) {
+	vm := session.vm
+	work := vm.work
+
+	session.observe()
+
+	raw := tailFile(filepath.Join(work, "serial.log"), 64<<20)
+	host := tailFile(filepath.Join(work, "openvmm.log"), 4<<20)
+
+	text := string(raw)
+	proof := evidence{verified: session.connected && session.result == nil}
+
+	var exit *exec.ExitError
+
+	proof.reset = errors.As(status, &exit) && exit.ExitCode() == 3 && bytes.Contains(host, []byte("guest halted reason=Reset"))
+	proof.powerOff = status == nil && bytes.Contains(host, []byte("guest halted reason=PowerOff"))
+	proof.unmounted = strings.Contains(text, "vfs_unmountall(system) end") && strings.Contains(text, "numMountedAPFSVolumes 0")
+
+	mounted := strings.Contains(text, "mount-complete volume Macintosh HD - Data,")
+
+	proof.lastInstaller = mounted && strings.Contains(text, "Should boot from 0. Macintosh HD (") && strings.Contains(text, "authenticate_root_with_chunklist: root image authenticated") && strings.Contains(text, "com.apple.recoveryosd: Aqua session established.")
+	proof.display, _ = displayMode(raw, session.spec.Resolution)
+	proof.hardware = mounted && strings.Contains(text, "Initialized Hyper-V Synthetic Storage") && strings.Contains(text, "Initialized Hyper-V Synthetic Networking") && cpuProof(raw, session.spec.CPUs)
+
+	if session.receipt.nonce != "" {
+		if session.recovery.failure != nil {
+			return proof, session.recovery.failure
+		}
+
+		file, err := os.Open(filepath.Join(work, "tools.img"))
+		if err != nil {
+			return proof, err
+		}
+
+		defer file.Close()
+
+		record, err := readAt(file, session.receipt.offset, 512)
+		if err != nil {
+			return proof, err
+		}
+
+		fields := strings.Fields(strings.SplitN(string(record), "\n", 2)[0])
+		if len(fields) != 3 || fields[0] != "MAGO1" || fields[1] != session.receipt.nonce {
+			if session.result != nil {
+				return proof, session.result
+			}
+
+			return proof, errors.New("missing Recovery receipt")
+		}
+
+		proof.marker = fields[2]
+		if strings.HasPrefix(proof.marker, "FAILED") {
+			return proof, recoveryFailure(proof.marker, raw)
+		}
+	}
+
+	if strings.Contains(text, "panic(cpu ") {
+		return proof, errors.New("guest kernel panic")
+	}
+
+	for _, row := range acknowledgements.FindAllSubmatch(raw, -1) {
+		if integer(row[2]) != integer(row[3]) || max(integer(row[1]), integer(row[2])) >= session.spec.CPUs {
+			return proof, errors.New("wrong Hyper-V EOM writer")
+		}
+	}
+
+	if !proof.reset && !proof.powerOff {
+		return proof, fmt.Errorf("unconfirmed guest exit (%v)", status)
+	}
+
+	if session.phase == "ready" || session.phase == "verify" || session.phase == "confirm" {
+		if !proof.powerOff || !proof.unmounted {
+			return proof, errors.New("missing guest power off or APFS unmount")
+		}
+
+		if vm.action != "start" && !session.connected {
+			return proof, errors.New("guest stopped before authentication")
+		}
+	}
+
+	return proof, nil
+}
+
+func integer(text []byte) int {
+	value, _ := strconv.Atoi(string(text))
+	return value
+}
+
+func hexadecimal(text []byte) uint64 {
+	value, _ := strconv.ParseUint(string(text), 16, 64)
+	return value
+}
+
+func tailFile(path string, limit int64) []byte {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil
+	}
+
+	data, _ := readAt(file, max(0, info.Size()-limit), min(limit, info.Size()))
+	return data
+}
+
+func cpuProof(raw []byte, cpus int) bool {
+	if cpus > 1 && !bytes.Contains(raw, fmt.Appendf(nil, "HTT: %d cores per package; %d logical cpus per package", cpus, cpus)) {
+		return false
+	}
+
+	ids := map[int]bool{}
+
+	for _, row := range controller.FindAllSubmatch(raw, -1) {
+		index := integer(row[1])
+		if index >= cpus {
+			return false
+		}
+
+		ids[index] = true
+	}
+
+	for _, row := range secondary.FindAllSubmatch(raw, -1) {
+		index := integer(row[1])
+		if index == 0 || index >= cpus {
+			return false
+		}
+	}
+
+	return len(ids) == cpus
+}
+
+func displayMode(raw []byte, requested string) (bool, bool) {
+	width, height := dimensions(requested)
+
+	rows := console.FindAllSubmatch(raw, -1)
+	if len(rows) > 0 {
+		row := rows[len(rows)-1]
+		good := integer(row[1]) == width && integer(row[2]) == height && integer(row[3]) == 32 && integer(row[4]) == 4*width
+		return good, !good
+	}
+
+	if bytes.Contains(raw, []byte("OVM-GOP fallback")) {
+		return false, true
+	}
+
+	if requested != graphicsDefault && !bytes.Contains(raw, []byte("OVM-GOP applied "+requested)) {
+		return false, false
+	}
+
+	layout := screen.FindSubmatch(raw)
+	region := bridge.FindSubmatch(raw)
+
+	if layout != nil && (hexadecimal(layout[1]) == 0 || hexadecimal(layout[1])%4096 != 0 || hexadecimal(layout[2]) != uint64(width) || hexadecimal(layout[3]) != uint64(height) || hexadecimal(layout[4]) != uint64(4*width)) {
+		return false, false
+	}
+
+	if region != nil {
+		base := hexadecimal(region[1])
+		ok := base != 0 && base%4096 == 0 && hexadecimal(region[2]) == uint64(4*width*height) && (layout == nil || base == hexadecimal(layout[1]))
+		return ok, false
+	}
+
+	return layout != nil && bytes.Contains(raw, []byte("Initialized Hyper-V Synthetic")), false
+}

@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.efi binary
+*.EFI binary
+*.PLS binary
+*.PNG binary
+*.aml binary
+*.plist -text
+*.patch -text
