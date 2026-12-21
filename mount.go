@@ -130,7 +130,7 @@ func (vm *machine) mountGuest(ctx context.Context, client *ssh.Client) error {
 
 	err := remote(ctx, client, command.String(), strings.NewReader(vm.password+"\n"), io.Discard, progress)
 	if err != nil {
-		return fmt.Errorf("VirtioFS mount failed (%v), check the guest password and device availability", err)
+		return fmt.Errorf("VirtioFS setup failed (%v)", err)
 	}
 
 	return nil

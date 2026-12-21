@@ -17,7 +17,10 @@ pending=
 cleanup() {
     if [ -n "$pending" ]; then rmdir "$pending" 2>/dev/null || true; fi
     for target in $mounted; do
-        umount "$target" && rmdir "$target" || true
+        # macOS can remove the directory as part of unmounting /Volumes.
+        if umount "$target" && [ -d "$target" ]; then
+            rmdir "$target" || true
+        fi
     done
 }
 trap cleanup EXIT
@@ -33,8 +36,8 @@ while [ "$#" -gt 0 ]; do
         *) fail 'Invalid VirtioFS tag' ;;
     esac
     case "$mode" in
-        ro) flag=-r ;;
-        rw) flag= ;;
+        ro) flag=-r; access=read-only ;;
+        rw) flag=; access=read-write ;;
         *) fail 'Invalid VirtioFS access mode' ;;
     esac
 
@@ -55,15 +58,32 @@ while [ "$#" -gt 0 ]; do
     mounted="$target $mounted"
     pending=
 
-    # Check the mounted filesystem itself before releasing the job.
+    # Tahoe reports AppleVirtIOFS. Match the filesystem and flags only
+    # in the option list for this exact mount point.
     mount | awk -v path="$target" -v mode="$mode" '
-        index($0, " on " path " (") {
-            ro = ($0 ~ /, read-only[,)]/)
-            if ($0 ~ /\(virtiofs[,)]/ && ro == (mode == "ro")) found = 1
-            else print $0 > "/dev/stderr"
+        BEGIN { marker = " on " path " (" }
+        {
+            start = index($0, marker)
+            if (!start) next
+
+            matches++
+            options = substr($0, start + length(marker))
+            if (!sub(/\)$/, "", options)) next
+
+            count = split(options, flags, /,[[:space:]]*/)
+            filesystem = tolower(flags[1])
+            readOnly = 0
+
+            for (field = 2; field <= count; field++) {
+                if (flags[field] == "read-only") readOnly = 1
+            }
+
+            virtio = filesystem == "applevirtiofs" || filesystem == "virtiofs"
+            valid = virtio && readOnly == (mode == "ro")
+            if (!valid) print $0 > "/dev/stderr"
         }
-        END { exit !found }
-    ' || fail "Expected a $mode VirtioFS mount at $target"
+        END { exit !(matches == 1 && valid) }
+    ' || fail "Expected a $access VirtioFS mount at $target"
 done
 
 trap - EXIT HUP INT TERM

@@ -11,6 +11,20 @@ import (
 	"testing"
 )
 
+const (
+	tahoeSourceMount = "virtio-fs on ./mago-src (AppleVirtIOFS, nodev, nosuid, read-only)"
+	tahoeOutputMount = "virtio-fs on ./mago-out (AppleVirtIOFS, nodev, nosuid)"
+	unmountSource    = "./mago-src\n"
+	unmountBoth      = "./mago-out\n" + unmountSource
+)
+
+type guestMountCase struct {
+	name         string
+	source       string
+	output       string
+	wantRollback string
+}
+
 func TestMountCLI(t *testing.T) {
 	actions := []string{"start", "run"}
 
@@ -166,47 +180,110 @@ func TestGuestMountScript(t *testing.T) {
 		t.Skip("requires a POSIX shell and awk")
 	}
 
-	dir := t.TempDir()
+	tests := []guestMountCase{
+		{
+			name:   "Tahoe",
+			source: tahoeSourceMount,
+			output: tahoeOutputMount,
+		},
+		{
+			name:   "generic",
+			source: "src on ./mago-src (virtiofs, local, read-only)",
+			output: "out on ./mago-out (virtiofs, local)",
+		},
+		{
+			name:         "writable input",
+			source:       "virtio-fs on ./mago-src (AppleVirtIOFS, nodev, nosuid)",
+			output:       tahoeOutputMount,
+			wantRollback: unmountSource,
+		},
+		{
+			name:         "read-only output",
+			source:       tahoeSourceMount,
+			output:       "virtio-fs on ./mago-out (AppleVirtIOFS, read-only, nodev)",
+			wantRollback: unmountBoth,
+		},
+		{
+			name:         "wrong filesystem",
+			source:       "virtio-fs on ./mago-src (apfs, read-only)",
+			output:       tahoeOutputMount,
+			wantRollback: unmountSource,
+		},
+		{
+			name:         "wrong target",
+			source:       "virtio-fs on ./mago-src2 (AppleVirtIOFS, read-only)",
+			output:       tahoeOutputMount,
+			wantRollback: unmountSource,
+		},
+		{
+			name:         "ambiguous target",
+			source:       tahoeSourceMount + "\n" + tahoeSourceMount,
+			output:       tahoeOutputMount,
+			wantRollback: unmountSource,
+		},
+		{
+			name:         "truncated output",
+			source:       tahoeSourceMount,
+			output:       "virtio-fs on ./mago-out (AppleVirtIOFS, nodev",
+			wantRollback: unmountBoth,
+		},
+		{
+			name:         "second mount failed",
+			source:       tahoeSourceMount,
+			wantRollback: unmountSource,
+		},
+	}
 
 	stubs := map[string]string{
 		"mount_virtiofs": `
 case "$*" in
-    "-r -u 501 -g 20 mago-src ./mago-src") echo "src on ./mago-src (virtiofs, local, read-only)" ;;
-    "-u 501 -g 20 mago-out ./mago-out") echo "out on ./mago-out (virtiofs, local)" ;;
+    "-r -u 501 -g 20 mago-src ./mago-src") echo "$SRC" ;;
+    "-u 501 -g 20 mago-out ./mago-out") [ -n "$OUT" ] || exit 1; echo "$OUT" ;;
     *) exit 1 ;;
 esac >>table`,
-		"mount":  "cat table",
-		"umount": `echo "$1" >>removed`,
+		"mount": "cat table",
+		// Exercise both macOS removing the mount point and leaving it behind.
+		"umount": `echo "$1" >>removed
+if [ "$1" = ./mago-src ]; then rmdir "$1"; fi`,
 	}
 
-	for name, body := range stubs {
-		err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0700)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	redirect := strings.NewReplacer("/Volumes/", "./", "/sbin/mount_virtiofs", "./mount_virtiofs", "PATH=/usr/bin", "PATH=.:/usr/bin")
+	script := redirect.Replace(string(asset("guest/mount.sh")))
 
-	script := strings.NewReplacer("/Volumes/", "./", "/sbin/mount_virtiofs", "./mount_virtiofs", "PATH=/usr/bin", "PATH=.:/usr/bin").Replace(string(asset("guest/mount.sh")))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
 
-	run := func(mode string) error {
-		cmd := exec.Command("/bin/sh", "-c", script, "mago", "ro", "mago-src", mode, "mago-out")
-		cmd.Dir = dir
-		cmd.Env = []string{"SUDO_UID=501", "SUDO_GID=20"}
+			for name, body := range stubs {
+				err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0700)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 
-		return cmd.Run()
-	}
+			cmd := exec.Command("/bin/sh", "-c", script, "mago", "ro", "mago-src", "rw", "mago-out")
+			cmd.Dir = dir
+			cmd.Env = []string{"SUDO_UID=501", "SUDO_GID=20", "SRC=" + test.source, "OUT=" + test.output}
 
-	if run("ro") == nil || exists(filepath.Join(dir, "mago-src")) || exists(filepath.Join(dir, "mago-out")) {
-		t.Fatal("failed second mount did not roll back")
-	}
+			removed := filepath.Join(dir, "removed")
+			logs, err := cmd.CombinedOutput()
 
-	data, err := os.ReadFile(filepath.Join(dir, "removed"))
-	if err != nil || string(data) != "./mago-src\n" {
-		t.Fatalf("unexpected rollback: %q, %v", data, err)
-	}
+			if test.wantRollback == "" {
+				if err != nil || exists(removed) {
+					t.Fatalf("expected both mounts to remain active: %v, %s", err, logs)
+				}
 
-	err = run("rw")
-	if err != nil {
-		t.Fatal(err)
+				return
+			}
+
+			if err == nil || exists(filepath.Join(dir, "mago-src")) || exists(filepath.Join(dir, "mago-out")) || strings.Contains(string(logs), "rmdir:") {
+				t.Fatalf("expected a clean rollback: %v, %s", err, logs)
+			}
+
+			data, err := os.ReadFile(removed)
+			if err != nil || string(data) != test.wantRollback {
+				t.Fatalf("unexpected rollback: %q, %v, %s", data, err, logs)
+			}
+		})
 	}
 }
