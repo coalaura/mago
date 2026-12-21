@@ -219,19 +219,23 @@ func TestResumableDownload(t *testing.T) {
 // Only the guest command responses and hypervisor exit are simulated.
 func TestJobLifecycle(t *testing.T) {
 	t.Run("snapshot", func(t *testing.T) {
-		testJob(t, false, false)
+		testJob(t, false, "")
 	})
 
 	t.Run("snapshot and shares", func(t *testing.T) {
-		testJob(t, true, false)
+		testJob(t, true, "")
 	})
 
 	t.Run("mount failure shuts down without a job", func(t *testing.T) {
-		testJob(t, true, true)
+		testJob(t, true, "setup")
+	})
+
+	t.Run("access denial shuts down without a job", func(t *testing.T) {
+		testJob(t, true, "access")
 	})
 }
 
-func testJob(t *testing.T, withMounts, failMount bool) {
+func testJob(t *testing.T, withMounts bool, failure string) {
 	vm := newMachine(options{dir: t.TempDir(), action: "run", temporary: true, args: []string{"sh", "-c", "exit 37"}})
 	vm.spec = testConfig()
 	vm.work = t.TempDir()
@@ -306,7 +310,7 @@ func testJob(t *testing.T, withMounts, failMount bool) {
 	password := vm.password
 
 	go func() {
-		served <- serveTestGuest(listener, policy, vm.spec, child.finished, password, failMount)
+		served <- serveTestGuest(listener, policy, vm.spec, child.finished, password, failure)
 	}()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -344,9 +348,13 @@ func testJob(t *testing.T, withMounts, failMount bool) {
 		t.Fatal(serveErr)
 	}
 
-	if failMount {
+	if failure != "" {
 		if err == nil || !strings.Contains(err.Error(), "VirtioFS") || exists(vm.output) {
 			t.Fatalf("expected mount failure before job: %v", err)
+		}
+
+		if failure == "access" && (!strings.Contains(err.Error(), "Network Volumes") || !strings.Contains(err.Error(), "--source")) {
+			t.Fatalf("missing unattended alternative: %v", err)
 		}
 
 		return
@@ -362,9 +370,10 @@ func testJob(t *testing.T, withMounts, failMount bool) {
 	}
 }
 
-func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config, finished chan<- error, password string, failMount bool) error {
+func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config, finished chan<- error, password, failure string) error {
 	identity := "cat /Library/Mago/identity && id -un"
 	setup := "sudo -k -S -p '' -- /bin/sh -c " + quote(string(asset("guest/mount.sh"))) + " mago ro 'mago-src' rw 'mago-out'"
+	access := "/bin/sh -c " + quote(string(asset("guest/mount-check.sh"))) + " mago '/Volumes/mago-src' '/Volumes/mago-out'"
 	upload := "/usr/bin/tar -xf - -C " + workspace
 	job := "cd " + workspace + " && export CI=true && exec 'sh' '-c' 'exit 37'"
 	collect := "COPYFILE_DISABLE=1 /usr/bin/tar -cf - -C " + artifacts + " ."
@@ -373,9 +382,13 @@ func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config
 
 	if password != "" {
 		commands = append(commands, setup)
+
+		if failure != "setup" {
+			commands = append(commands, access)
+		}
 	}
 
-	if !failMount {
+	if failure == "" {
 		commands = append(commands, "umask 077 && mkdir /Users/Shared/mago && mkdir "+workspace+" "+artifacts, upload, job, collect)
 	}
 
@@ -427,8 +440,17 @@ func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config
 					return errors.New("expected sudo password on stdin")
 				}
 
-				if failMount {
+				if failure == "setup" {
 					status = 1
+				}
+			case access:
+				data, err := io.ReadAll(stream)
+				if err != nil || len(data) != 0 {
+					return errors.New("unexpected input to unprivileged mount check")
+				}
+
+				if failure == "access" {
+					status = 77
 				}
 			case upload:
 				header, err := tar.NewReader(stream).Next()

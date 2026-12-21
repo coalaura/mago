@@ -97,6 +97,8 @@ mago stop tahoe
 
 ## Live host directories
 
+**For unattended jobs on Tahoe, use [workspace snapshots](#disposable-ci-jobs).** macOS can classify VirtioFS shares as network volumes and deny SSH access even after a successful mount. Mago checks directory listings as the SSH user before reporting readiness. If access fails, it shuts down without running the job, changing privacy settings or silently copying the share.
+
 Both `start` and `run` accept repeated VirtioFS shares. Use existing directories and quote the whole `name=path` argument if it contains spaces.
 
 ```sh
@@ -122,6 +124,13 @@ mago run tahoe --source ./project --artifacts ./results.tar -- /bin/bash ci.sh
 ```
 
 `run` boots a stopped VM with an in-memory disk overlay, runs the command with `CI=true` and exits with the guest command's exit code. Use `--script build.sh` instead of `-- program [args...]` to run a local Bash script.
+
+With `--source`, the guest can edit its private copy. Write outputs to `../artifacts` to bring them back over SSH. Choose a new archive name for each run.
+
+```sh
+mago run tahoe --source ./input --artifacts ./results.tar -- /bin/sh -c 'cat hello.txt && echo Success > ../artifacts/result.txt'
+tar -xOf ./results.tar ./result.txt
+```
 
 | Guest path | Purpose |
 | --- | --- |

@@ -16,7 +16,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const maxMountArgSize = len(" ro 'mago-'") + 24
+const (
+	maxMountArgSize   = len(" ro 'mago-'") + 24
+	maxTargetArgSize  = len(" '/Volumes/mago-'") + 24
+	mountAccessDenied = exitCode(77)
+)
 
 type mount struct {
 	Name     string `json:"name"`
@@ -131,6 +135,36 @@ func (vm *machine) mountGuest(ctx context.Context, client *ssh.Client) error {
 	err := remote(ctx, client, command.String(), strings.NewReader(vm.password+"\n"), io.Discard, progress)
 	if err != nil {
 		return fmt.Errorf("VirtioFS setup failed (%v)", err)
+	}
+
+	return vm.checkMountAccess(ctx, client)
+}
+
+// Check each share as the SSH user who will run the job, without sudo or its stdin.
+func (vm *machine) checkMountAccess(ctx context.Context, client *ssh.Client) error {
+	var command strings.Builder
+
+	prefix := "/bin/sh -c "
+	script := quote(string(asset("guest/mount-check.sh")))
+
+	command.Grow(len(prefix) + len(script) + len(" mago") + len(vm.mounts)*maxTargetArgSize)
+
+	command.WriteString(prefix)
+	command.WriteString(script)
+	command.WriteString(" mago")
+
+	for _, share := range vm.mounts {
+		command.WriteByte(' ')
+		command.WriteString(quote(share.target()))
+	}
+
+	err := remote(ctx, client, command.String(), nil, io.Discard, progress)
+	if errors.Is(err, mountAccessDenied) {
+		return errors.New("VirtioFS mounted but macOS denied directory access over SSH. Check Network Volumes access or use mago run with --source and --artifacts")
+	}
+
+	if err != nil {
+		return fmt.Errorf("VirtioFS access check failed for %s (%v)", vm.spec.User, err)
 	}
 
 	return nil

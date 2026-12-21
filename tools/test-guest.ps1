@@ -27,6 +27,17 @@ $owner = $null
 try {
     [IO.Directory]::CreateDirectory($src) | Out-Null
     [IO.Directory]::CreateDirectory($out) | Out-Null
+
+    # Exercise unattended transfer independently of guest Network Volumes access.
+    $archive = Join-Path $root 'results.tar'
+    Set-Content -LiteralPath "$src/hello.txt" -Value 'from-host' -Encoding ascii
+    & $Binary run $VM --source $src --artifacts $archive -- /bin/sh -c 'grep -q from-host hello.txt && echo changed > hello.txt && echo Success > ../artifacts/result.txt'
+    if ($LASTEXITCODE -ne 0) { throw "Snapshot job failed ($LASTEXITCODE)" }
+    $result = & tar.exe -xOf $archive ./result.txt
+    if ($LASTEXITCODE -ne 0 -or $result -ne 'Success' -or (Get-Content -LiteralPath "$src/hello.txt" -Raw).Trim() -ne 'from-host') {
+        throw 'Expected an isolated source and a returned artifact'
+    }
+
     $boot = @('start', ('"' + $VM + '"'), '--temporary', '--headless',
         '--mount', ('"src=' + $src + '"'), '--mount-rw', ('"out=' + $out + '"'))
     $owner = Start-Process -FilePath $Binary -ArgumentList $boot -NoNewWindow -PassThru

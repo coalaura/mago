@@ -25,6 +25,12 @@ type guestMountCase struct {
 	wantRollback string
 }
 
+type mountAccessCase struct {
+	name     string
+	denied   string
+	wantCode int
+}
+
 func TestMountCLI(t *testing.T) {
 	actions := []string{"start", "run"}
 
@@ -283,6 +289,68 @@ if [ "$1" = ./mago-src ]; then rmdir "$1"; fi`,
 			data, err := os.ReadFile(removed)
 			if err != nil || string(data) != test.wantRollback {
 				t.Fatalf("unexpected rollback: %q, %v, %s", data, err, logs)
+			}
+		})
+	}
+}
+
+func TestGuestMountAccess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires a POSIX shell")
+	}
+
+	// Simulate Tahoe's successful stat but denied readdir on either share.
+	list := `#!/bin/sh
+echo "$2" >>checked
+echo private-name
+case "$DENY:$2" in
+	src:src|out:out|both:*) echo "ls: $2: Operation not permitted" >&2; exit 1 ;;
+	warn:src) echo "ls: $2: Operation not permitted" >&2 ;;
+	io:out) echo "ls: $2: Input/output error" >&2; exit 1 ;;
+esac
+`
+	script := strings.ReplaceAll(string(asset("guest/mount-check.sh")), "/bin/ls", "./list")
+
+	tests := []mountAccessCase{
+		{name: "both readable", wantCode: 0},
+		{name: "source denied", denied: "src", wantCode: 77},
+		{name: "output denied", denied: "out", wantCode: 77},
+		{name: "both denied", denied: "both", wantCode: 77},
+		{name: "denial with successful exit", denied: "warn", wantCode: 77},
+		{name: "input/output error", denied: "io", wantCode: 1},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			err := os.WriteFile(filepath.Join(dir, "list"), []byte(list), 0700)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command("/bin/sh", "-c", script, "mago", "src", "out")
+			cmd.Dir = dir
+			cmd.Env = []string{"DENY=" + test.denied}
+
+			logs, err := cmd.CombinedOutput()
+
+			if cmd.ProcessState == nil {
+				t.Fatal(err)
+			}
+
+			code := cmd.ProcessState.ExitCode()
+			if code != test.wantCode {
+				t.Fatalf("exit code %d, want %d: %v, %s", code, test.wantCode, err, logs)
+			}
+
+			if strings.Contains(string(logs), "private-name") {
+				t.Fatalf("directory entry leaked in logs: %s", logs)
+			}
+
+			data, err := os.ReadFile(filepath.Join(dir, "checked"))
+			if err != nil || string(data) != "src\nout\n" {
+				t.Fatalf("missing checks: %q, %v", data, err)
 			}
 		})
 	}
