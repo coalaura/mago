@@ -1,4 +1,8 @@
-# mago
+<picture>
+	<source media="(prefers-color-scheme: dark)" srcset=".github/banner.svg">
+	<source media="(prefers-color-scheme: light)" srcset=".github/banner-light.svg">
+	<img alt="mago - a Mac Pro emerging from a magician's hat" src=".github/banner-light.svg">
+</picture>
 
 Run macOS Tahoe (26.7.4) in a local virtual machine, either as an interactive desktop or as a disposable headless build runner.
 
