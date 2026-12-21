@@ -68,7 +68,8 @@ try {
     $owner = [Diagnostics.Process]::Start($boot)
 
     try {
-        Invoke-MagoCheck wait $VM --timeout 600
+        # Let mago start own the progress line while the commands share a terminal.
+        Invoke-MagoCheck wait $VM --timeout 600 --quiet
 
         $state = Get-MagoState
         if ($state.active.pid -ne $owner.Id -or !$state.active.temporary -or !$state.active.ready) {
@@ -92,7 +93,7 @@ try {
         }
     } finally {
         if (!$owner.HasExited -and (Get-MagoState).active.pid -eq $owner.Id) {
-            Invoke-MagoCheck stop $VM
+            Invoke-MagoCheck stop $VM --quiet
         }
     }
 
