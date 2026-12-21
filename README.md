@@ -1,100 +1,128 @@
 # mago
 
-Run macOS Tahoe in a local VM, as a desktop or a disposable build machine.
+Run macOS Tahoe (26.7.4) in a local virtual machine, either as an interactive desktop or as a disposable headless build runner.
 
-**v0.3.3** includes [OpenVMM](https://github.com/microsoft/openvmm/tree/ea38b80128a452a59406815d2c9ae8f880e263b8) and the boot files in one executable. Download the amd64 binary for your host, rename it to `mago.exe` or `mago` and put it on your PATH.
+Each release ships as a single standalone executable with [OpenVMM](https://github.com/microsoft/openvmm/tree/ea38b80128a452a59406815d2c9ae8f880e263b8) and all required boot files embedded. Starting an existing VM requires no firmware downloads.
+
+## Requirements
 
 | Host | Requirements |
 | --- | --- |
 | Windows x64 | Windows Hypervisor Platform enabled, local NTFS storage |
 | Linux x64 (experimental) | Read/write access to `/dev/kvm`, glibc, X11 for desktop mode and `--watch` |
 
-Use a CPU with SSE4.2 and AVX2. Allow space for the installer, its working copy and the expanding disk. Only install macOS where you have permission to do so.
+- An x86-64 CPU with SSE4.2 and AVX2 support.
+- Enough free disk space for Apple's installer, its working copy and the expanding guest disk.
+- Permission to install and run macOS on the host machine.
 
-## First boot
+## Installation
 
-```powershell
+Download the amd64 binary for your platform from [GitHub Releases](https://github.com/coalaura/mago/releases/latest):
+
+- **Windows:** `mago-windows-amd64.exe` -> rename to `mago.exe` and place it on your `PATH`.
+- **Linux:** `mago-linux-amd64` -> rename to `mago`, mark it executable and place it on your `PATH`.
+
+Release checksums are published in `SHA256SUMS` alongside `THIRD_PARTY_NOTICES.txt`.
+
+## Quick start
+
+```sh
 mago create tahoe --accept-license
 mago start tahoe
 ```
 
-`create` downloads and verifies Apple's installer and Recovery image. It installs Tahoe 26.7.4 without a guest window by default, creates a local administrator, verifies two boots and powers off. Add `--xcode-clt` for Apple's Command Line Tools.
+`create` downloads and verifies Apple's installer and Recovery image, installs macOS Tahoe 26.7.4 without a guest window by default, creates a local administrator account, verifies two boots and powers off.
 
-Use `create --watch` to see the installer. The window ignores keyboard, mouse and scroll input. You can resize or close it while setup continues. A new window opens at each reboot.
+- Add `--xcode-clt` to install and verify Apple's Command Line Tools during setup.
+- Add `--watch` to observe installation in a view-only window. The window ignores keyboard, mouse and scroll input, and can be resized or closed while setup continues; a new window opens at each reboot.
+- **Save the generated password** printed at completion. Mago hides it in `--quiet` mode and when output is redirected. For unattended setup, pipe a password into `mago create --password-stdin`. SSH uses its own generated key.
 
-**Save the generated password** shown at completion. Mago hides it in quiet mode and redirected logs. For automation, pipe a password to `create --password-stdin`. SSH uses its own key.
-
-Starting an existing VM requires no firmware downloads. Progress updates in place on an interactive terminal. CI and redirected stderr get occasional status lines. Use `--quiet` to hide progress.
+Progress updates in place on an interactive terminal, while CI and redirected stderr receive periodic status lines. Pass `-q` / `--quiet` to suppress progress output, or `-v` / `--verbose` for additional diagnostic events.
 
 ## Commands
 
-Each VM is a directory. Use a relative or absolute path, or omit it inside the VM directory.
+Each VM lives in its own directory. Pass a relative or absolute path, or omit the directory argument when running from inside the VM directory.
 
-| Command | What it does |
+| Command | Description |
 | --- | --- |
-| `mago create tahoe --accept-license` | Install in a new or empty directory, or resume a recorded installation. |
-| `mago start tahoe` | Open the desktop. Changes persist by default. |
-| `mago wait tahoe` | Wait for authenticated SSH. |
-| `mago ssh tahoe` | Open a shell or run a quoted command. |
-| `mago status tahoe` | Show configuration and session details. Add `--json` for scripts. |
-| `mago stop tahoe` | Request shutdown and wait for exit. |
+| `mago create tahoe --accept-license` | Install macOS in a new or empty directory, or resume a recorded installation. |
+| `mago start tahoe` | Boot the VM in the foreground with a desktop window. Changes persist by default. |
+| `mago wait tahoe` | Wait until authenticated SSH is ready. |
+| `mago ssh tahoe [command]` | Open an interactive shell or execute a quoted command. |
+| `mago status tahoe` | Show VM configuration and runtime state. Add `--json` for scripts. |
+| `mago stop tahoe` | Request a clean shutdown and wait for the VM to exit. |
 | `mago provision tahoe --xcode-clt` | Install tools persistently. Use `--script setup.sh` for custom setup. |
-| `mago run tahoe -- program` | Run a disposable headless job and return its exit code. |
+| `mago run tahoe -- program [args...]` | Run a disposable headless job and return its exit code. |
 
-`start` stays in the foreground. Ctrl+C requests shutdown. During installation it waits for a safe reboot or power-off. A second interrupt or `stop --force` can lose data. Closing the window leaves the VM running.
+`start` stays in the foreground. Pressing `Ctrl+C` requests a clean shutdown (during installation it waits for a safe reboot or power-off). Sending a second interrupt or running `mago stop --force` can lose data. Closing the desktop window leaves the VM running.
 
-### Desktop and SSH
+## Desktop, configuration and SSH
 
-```powershell
+### Configuration and boot modes
+
+```sh
 mago start tahoe --cpus 6 --memory 12 --resolution 1920x1080
 ```
 
-Defaults are 4 CPUs, 8 GiB RAM, a 128 GiB sparse disk, a 1280x800 desktop and user `mago`. Start flags apply to one boot. Edit `mago.json` while stopped to change defaults. Set `--user` and `--disk` at creation.
+| Setting | Default | Allowed values |
+| --- | --- | --- |
+| `--cpus` | `4` | `1`-`32` |
+| `--memory` | `8` GiB | `8`-`128` GiB |
+| `--disk` | `128` GiB (sparse) | `80`-`1024` GiB (set at creation) |
+| `--resolution` | `1280x800` | `1024x768`, `1280x720`, `1280x800`, `1440x900`, `1600x900`, `1920x1080` |
+| `--user` | `mago` | Set at creation |
 
-Use `--temporary` to discard guest writes, `--headless` for SSH only, or `--vnc` for a local viewer. VNC listens on loopback without a password. In the native window, F10 toggles the host cursor, F11 sends Option and F12 sends Command.
+Flags passed to `start` apply to a single boot. To change defaults permanently, edit `mago.json` while the VM is stopped.
 
-From another terminal, use OpenSSH directly or the convenience command, which prefers system SSH and includes a built-in fallback.
+- `--temporary` discards all guest disk writes on shutdown.
+- `--headless` boots without a display for SSH-only use.
+- `--vnc` listens on loopback without a password for a local VNC viewer.
 
-```powershell
+In the native desktop window:
+
+- `F10` toggles the host cursor.
+- `F11` sends Option.
+- `F12` sends Command.
+
+### SSH access
+
+From another terminal, connect with OpenSSH directly or with `mago ssh` (which prefers system OpenSSH and includes a built-in fallback):
+
+```sh
 mago wait tahoe
 ssh -F tahoe/ssh_config mago-tahoe
 mago ssh tahoe 'sw_vers && uptime'
 mago stop tahoe
 ```
 
-## CI jobs
+## Disposable CI jobs
 
-```powershell
+```sh
 mago run tahoe --source ./project --artifacts ./results.tar -- /bin/bash ci.sh
-exit $LASTEXITCODE
 ```
 
-`run` takes a stopped VM, boots a RAM overlay and starts the command with `CI=true`. Use `--script build.sh` in place of `-- program ...` for a local Bash script.
+`run` boots a stopped VM with an in-memory disk overlay, runs the command with `CI=true` and exits with the guest command's exit code. Use `--script build.sh` instead of `-- program [args...]` to run a local Bash script.
 
 | Guest path | Purpose |
 | --- | --- |
-| `/Users/Shared/mago/workspace` | Working directory populated from `--source`. This is a snapshot. |
-| `/Users/Shared/mago/artifacts` | Collected into a new host tar file, even on command failure. |
+| `/Users/Shared/mago/workspace` | Working directory populated as a snapshot from `--source`. |
+| `/Users/Shared/mago/artifacts` | Collected into a new host tar file specified by `--artifacts`, even if the command fails. |
 
-Use a clean checkout. Git metadata and recognized VM directories are skipped. Symlinks and special files are rejected. Other files, including untracked secrets, can be copied.
+- Point `--source` at a clean checkout. Git metadata and recognized VM directories are skipped, symlinks and special files are rejected, and any other files (including untracked secrets) can be copied into the guest.
+- Progress is written to stderr. `--timeout` limits job execution and file transfers in seconds (default `3600`).
+- The RAM overlay is discarded on exit; host logs, collected artifacts and external side effects remain.
 
-Progress goes to stderr. `--timeout` limits job execution and transfers in seconds, default 3600. The overlay is discarded on exit. Host logs, collected artifacts and external side effects remain.
+## Storage, cache and recovery
 
-<details>
-<summary>Storage, recovery and existing VMs</summary>
+- **Privacy and layout:** Keep the entire VM directory private. `disk.img` stores guest data, and `.mago/` holds credentials, checkpoints and boot logs. The guest password is protected with DPAPI on Windows and stored in an owner-only file on Linux.
+- **Download cache:** Apple downloads are cached in `.mago/cache/` under the current working directory. Set `MAGO_CACHE` to reuse a shared, verified cache across locations. All Apple media is checked against pinned SHA-256 digests.
+- **Resuming installation:** Repeat the original `create` command to resume an interrupted installation. Mago stops if disk identity or installer handoff state is unclear; keep the logs and original disk when diagnosing issues.
+- **Recovery watchdog:** If the startup job exits before its first message, mago can stop a fresh Recovery boot after verifying the original disk guard and a blank status record. A timeout alone only logs a warning. Check `.mago/logs/` inside the VM directory for details.
+- **Existing 0.2.11 Windows VMs:** Stop the old version and pass its original directory to `mago start --temporary`, keeping the disk in place.
 
-- Keep the entire VM directory private. `disk.img` holds guest data. `.mago/` holds credentials, checkpoints and boot logs. Windows uses DPAPI for the password. Linux uses an owner-only file.
-- Apple downloads are shared in `.mago/cache/` under the working directory. To reuse a verified cache, set `MAGO_CACHE`. Apple media must match the pinned SHA-256 values.
-- If the startup job exits before its first message, mago can stop a fresh Recovery boot after verifying the original disk guard and a blank status record. A timeout alone only triggers a warning. Look in `.mago/logs/` inside the VM for details.
-- Repeat the original `create` command to resume. Mago stops if disk identity or installer handoff is unclear. Keep the logs and original disk.
-- For a completed Windows 0.2.11 VM, stop the old version and pass its original directory to `start --temporary`. Keep the disk in place.
+## Building from source
 
-</details>
-
-<details>
-<summary>Building, testing and releasing</summary>
-
-Use Linux with the tools in [CI](.github/workflows/ci.yml). The native build verifies, patches and links OpenVMM. Plain `go build` only builds the development supervisor.
+Build on Linux using the toolchain configured in [CI](.github/workflows/ci.yml). The native build verifies, patches and links OpenVMM into the Go binary; plain `go build` only produces the development supervisor without an embedded hypervisor.
 
 ```sh
 python3 tools/pack.py --download
@@ -103,14 +131,19 @@ python3 native/build.py linux
 python3 native/build.py windows
 ```
 
-Each CI run, including tagged releases, downloads the six [pinned archives](assets/pins.json), checks their SHA-256 hashes, builds the EFI loaders and prepares one `assets/boot.zip`. Tests and both platform builds use that same bundle. Keep generated files out of Git.
+### Boot bundle
 
-To build from local firmware archives, use `python3 tools/pack.py --from /path/to/archives` with the filenames in the pins file. Run `python3 tools/pack.py --check` to check for stale inputs offline.
+Every CI run and tagged release downloads the six [pinned firmware archives](assets/pins.json), verifies their SHA-256 digests, compiles the EFI loaders and packages a single `assets/boot.zip` shared by tests and both platform builds. Keep generated files out of Git.
 
-Pushes and pull requests test both platforms. To test a real guest, manually dispatch **Test** on the default branch with `guest` enabled. Use a trusted self-hosted Windows runner labeled `mago-whp` and set `MAGO_TEST_VM` to the absolute path of a stopped test VM.
+- To pack from local archives instead of downloading, run `python3 tools/pack.py --from /path/to/archives` using the filenames listed in `assets/pins.json`.
+- Run `python3 tools/pack.py --check` to verify inputs offline for staleness.
 
-For three CSV benchmark samples after a warmup, run `mago run tahoe --source tools -- /bin/zsh -f measure.zsh` on a VM with the Command Line Tools.
+### Testing, benchmarking and releasing
 
-[Tagged releases](.github/workflows/release.yml) sign the tested binaries using `COALAURA_PFX` and `COALAURA_PFX_PASSWORD` and publish checksums and attestations. See the [third-party notices](THIRD_PARTY_NOTICES.txt).
+- **CI tests:** Pushes and pull requests run tests and builds for both Linux and Windows. To run real guest lifecycle checks, manually dispatch the **Test** workflow on the default branch with `guest` enabled on a trusted self-hosted Windows runner labeled `mago-whp`, with `MAGO_TEST_VM` set to the absolute path of a stopped test VM.
+- **Benchmarks:** To collect three CSV samples after a warmup, run `mago run tahoe --source tools -- /bin/zsh -f measure.zsh` against a VM with Apple's Command Line Tools installed.
+- **Releases:** [Tagged releases](.github/workflows/release.yml) sign the tested binaries using `COALAURA_PFX` and `COALAURA_PFX_PASSWORD` and publish `SHA256SUMS`, `THIRD_PARTY_NOTICES.txt` and build attestations.
 
-</details>
+## License
+
+Licensed under the [Mozilla Public License 2.0](LICENSE). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for bundled third-party components and licenses.
