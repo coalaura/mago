@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,6 +36,11 @@ type config struct {
 	Guard      string `json:"guard,omitempty"`
 	FileID     string `json:"file_id,omitempty"`
 	Port       int    `json:"ssh_port,omitempty"`
+}
+
+type resolution struct {
+	width  uint32
+	height uint32
 }
 
 type checkpoint struct {
@@ -85,7 +91,15 @@ type machine struct {
 var (
 	username        = regexp.MustCompile("^[a-z][a-z0-9]{0,23}$")
 	passwordPattern = regexp.MustCompile(`^[a-zA-Z0-9!@#$%^&*()_+=-]{12,64}$`)
-	sizes           = []string{"1024x768", "1280x720", "1280x800", "1440x900", "1600x900", "1920x1080"}
+
+	resolutions = map[string]resolution{
+		graphicsDefault: {1024, 768},
+		"1280x720":      {1280, 720},
+		"1280x800":      {1280, 800},
+		"1440x900":      {1440, 900},
+		"1600x900":      {1600, 900},
+		"1920x1080":     {1920, 1080},
+	}
 )
 
 func (spec config) validate() error {
@@ -97,8 +111,9 @@ func (spec config) validate() error {
 		return errors.New("expected 1-32 CPUs, 8-128 GiB RAM and an 80-1024 GiB disk")
 	}
 
-	if !slices.Contains(sizes, spec.Resolution) {
-		return fmt.Errorf("supported resolutions: %s", strings.Join(sizes, ", "))
+	if _, ok := resolutions[spec.Resolution]; !ok {
+		supported := slices.Sorted(maps.Keys(resolutions))
+		return fmt.Errorf("supported resolutions: %s", strings.Join(supported, ", "))
 	}
 
 	if !username.MatchString(spec.User) || strings.Contains(" root daemon guest nobody admin shared users ", " "+spec.User+" ") {

@@ -127,9 +127,9 @@ func (capture *Capture) decode(data []byte) error {
 			}
 
 			table := &capture.tables[len(capture.tables)-1]
-			off, err := word(tokens[1])
+			offset, err := word(tokens[1])
 
-			if err != nil || int(off) != len(table.Data) || (tokens[0] == "AML") != (table.Name == "DSDT") {
+			if err != nil || uint64(offset) != uint64(len(table.Data)) || (tokens[0] == "AML") != (table.Name == "DSDT") {
 				return fmt.Errorf("out of order %s", table.Name)
 			}
 

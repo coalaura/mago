@@ -96,6 +96,21 @@ func TestRejectTruncatedProbe(t *testing.T) {
 	}
 }
 
+func TestProbeChunkOffset(t *testing.T) {
+	offsets := []string{"00000000", "00000002", "80000000", "FFFFFFFF"}
+
+	for _, offset := range offsets {
+		var capture Capture
+
+		probe := "OVM-PROBE 1\nDSDT 00000024\nAML 00000000 01\nAML " + offset + " 02\n"
+
+		err := capture.decode([]byte(probe))
+		if err == nil || !strings.Contains(err.Error(), "out of order DSDT") {
+			t.Errorf("unexpected result for offset %s: %v", offset, err)
+		}
+	}
+}
+
 func TestCLI(t *testing.T) {
 	tests := []cliCase{
 		{"start tahoe", "native", false, false},

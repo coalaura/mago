@@ -15,6 +15,8 @@ jobs:
   checks:
     name: Fetch pinned firmware, test and build
     uses: ./.github/workflows/ci.yml
+    with:
+      release_tag: ${{ github.ref_name }}
 
   sign:
     name: Sign ${{ matrix.os }} amd64
@@ -24,14 +26,14 @@ jobs:
       matrix:
         os: [linux, windows]
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: unsigned-mago-${{ matrix.os }}-amd64
           path: dist
 
       - name: Sign release
         id: sign
-        uses: coalaura/sign@v1
+        uses: coalaura/sign@cacc2321b4261606654bf2abea44b62ee41d5edb # v1
         with:
           path: dist/mago-${{ matrix.os }}-amd64${{ matrix.os == 'windows' && '.exe' || '' }}
           key: ${{ secrets.COALAURA_PFX }}
@@ -40,7 +42,17 @@ jobs:
             https://wiese2.org/pki/issuing.pem
             https://wiese2.org/pki/root.pem
 
-      - uses: actions/upload-artifact@v7
+      - name: Verify the signed binary and timestamp
+        env:
+          IMAGE: ${{ steps.sign.outputs.image }}
+          BINARY: ${{ steps.sign.outputs.path }}
+        run: |
+          docker run --rm --pull=never --volume "$GITHUB_WORKSPACE:/work:ro" \
+            "$IMAGE" verify "/work/dist/$(basename "$BINARY")" \
+            --cert-chain https://wiese2.org/pki/issuing.pem \
+            --cert-chain https://wiese2.org/pki/root.pem
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mago-${{ matrix.os }}-amd64
           path: ${{ steps.sign.outputs.path }}
@@ -56,13 +68,13 @@ jobs:
       attestations: write
       artifact-metadata: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           sparse-checkout: THIRD_PARTY_NOTICES.txt
           sparse-checkout-cone-mode: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: mago-*
           path: dist
@@ -74,15 +86,16 @@ jobs:
           cp ../THIRD_PARTY_NOTICES.txt .
           sha256sum -b mago-* THIRD_PARTY_NOTICES.txt > SHA256SUMS
 
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-checksums: dist/SHA256SUMS
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           files: |
             dist/mago-*
             dist/SHA256SUMS
             dist/THIRD_PARTY_NOTICES.txt
           fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

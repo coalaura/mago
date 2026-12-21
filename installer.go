@@ -213,15 +213,16 @@ func readCPIO(raw []byte) ([]cpioMember, error) {
 	var result []cpioMember
 
 	for len(raw) >= 76 && len(result) < 100000 {
+		var paddingMask uint64
+
 		header := 76
-		pad := 0
 		base := 8
 		ranges := [4][2]int{{18, 24}, {48, 59}, {59, 65}, {65, 76}}
 
 		magic := string(raw[:6])
 		if magic == "070701" || magic == "070702" {
 			header = 110
-			pad = 3
+			paddingMask = 3
 			base = 16
 			ranges = [4][2]int{{14, 22}, {46, 54}, {94, 102}, {54, 62}}
 		} else if magic != "070707" {
@@ -232,23 +233,35 @@ func readCPIO(raw []byte) ([]cpioMember, error) {
 			return nil, io.ErrUnexpectedEOF
 		}
 
-		var fields [4]int
+		// The old ASCII format has 11-digit octal fields (33 bits).
+		// Keep offsets wide until the entry is known to fit in raw.
+		var fields [4]uint64
 
 		for index, span := range ranges {
-			field, err := strconv.ParseUint(string(raw[span[0]:span[1]]), base, 40)
+			field, err := strconv.ParseUint(string(raw[span[0]:span[1]]), base, 33)
 			if err != nil {
 				return nil, err
 			}
 
-			fields[index] = int(field)
+			fields[index] = field
 		}
 
-		nameEnd := header + fields[2]
-		start := (nameEnd + pad) &^ pad
+		nameSize := fields[2]
+		if nameSize < 2 || nameSize > 4096 {
+			return nil, errors.New("invalid cpio name size")
+		}
 
-		end := start + fields[3]
-		if fields[2] < 2 || fields[2] > 4096 || end > len(raw) || raw[nameEnd-1] != 0 {
-			return nil, errors.New("invalid cpio entry")
+		limit := uint64(len(raw))
+		nameEnd := uint64(header) + nameSize
+		start := (nameEnd + paddingMask) &^ paddingMask
+
+		fileSize := fields[3]
+		if start > limit || fileSize > limit-start {
+			return nil, io.ErrUnexpectedEOF
+		}
+
+		if raw[nameEnd-1] != 0 {
+			return nil, errors.New("unterminated cpio name")
 		}
 
 		name := strings.TrimPrefix(string(raw[header:nameEnd-1]), "./")
@@ -256,6 +269,7 @@ func readCPIO(raw []byte) ([]cpioMember, error) {
 			return result, nil
 		}
 
+		end := start + fileSize
 		content := raw[start:end]
 
 		if magic == "070702" {
@@ -279,12 +293,12 @@ func readCPIO(raw []byte) ([]cpioMember, error) {
 			result = append(result, cpioMember{path.Clean(name), int64(fields[0]), int64(fields[1]), content})
 		}
 
-		pos := (end + pad) &^ pad
-		if pos > len(raw) {
+		next := (end + paddingMask) &^ paddingMask
+		if next > limit {
 			return nil, io.ErrUnexpectedEOF
 		}
 
-		raw = raw[pos:]
+		raw = raw[next:]
 	}
 
 	return nil, errors.New("missing cpio trailer")

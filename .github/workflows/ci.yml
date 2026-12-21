@@ -5,15 +5,27 @@ on:
   push:
     branches: ["**"]
   workflow_call:
+    inputs:
+      release_tag:
+        description: Git tag to embed in both standalone builds
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       guest:
-        description: Run disposable Tahoe checks on a trusted WHP runner
+        description: Test the Tahoe lifecycle, SSH, snapshots and artifacts
+        type: boolean
+        default: false
+      virtiofs:
+        description: Test experimental live mounts on a VM with Network Volumes access
         type: boolean
         default: false
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag }}
 
 jobs:
   firmware:
@@ -23,7 +35,7 @@ jobs:
     outputs:
       checksum: ${{ steps.pack.outputs.checksum }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -35,7 +47,7 @@ jobs:
           python3 tools/pack.py --check
           echo "checksum=$(sha256sum assets/boot.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: boot-bundle
           path: assets/boot.zip
@@ -53,11 +65,11 @@ jobs:
       matrix:
         host: [ubuntu-24.04, windows-2025]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: boot-bundle
           path: assets
@@ -68,11 +80,12 @@ jobs:
           CHECKSUM: ${{ needs.firmware.outputs.checksum }}
         run: echo "$CHECKSUM  assets/boot.zip" | sha256sum -c -
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
 
       - run: go mod verify
+      - run: go vet ./...
       - run: go test -count=1 -timeout=3m ./...
       - if: runner.os == 'Linux'
         name: Check races, formatting and scripts
@@ -98,11 +111,11 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.97.0
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: boot-bundle
           path: assets
@@ -113,7 +126,7 @@ jobs:
           CHECKSUM: ${{ needs.firmware.outputs.checksum }}
         run: echo "$CHECKSUM  assets/boot.zip" | sha256sum -c -
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
 
@@ -136,22 +149,21 @@ jobs:
           "$RUNNER_TEMP/pixels"
 
       - name: Build standalone executable
-        run: python3 native/build.py "$TARGET"
+        run: python3 native/build.py "$TARGET" --release-tag "$RELEASE_TAG"
 
       - name: Exercise embedded Linux engine
         if: matrix.os == 'linux'
         run: |
           exe=dist/mago-linux-amd64
+          expected=${RELEASE_TAG#v}
+          test "$("$exe" --version)" = "mago version ${expected:-dev}"
           "$exe" --help
           MAGO_VMM_PROCESS=1 "$exe" --single-process --ovm-display-check \
             --pcie-root-complex mago,start_bus=32,end_bus=63 --pcie-ecam-below-4gb --pcie-root-port mago:fs0,addr=1 \
             --virtio-fs "pcie_port=fs0:mago-src,$RUNNER_TEMP,uid=501,gid=20,ro"
           bash tools/test-watch.sh "$exe"
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            test "$GITHUB_REF_NAME" = "v$("$exe" --version | awk '{print $NF}')"
-          fi
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-mago-${{ matrix.os }}-amd64
           path: dist/mago-*
@@ -163,10 +175,15 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: unsigned-mago-windows-amd64
-      - run: .\mago-windows-amd64.exe --help
+      - name: Check Windows version and CLI
+        run: |
+          $expected = $env:RELEASE_TAG ? $env:RELEASE_TAG.Substring(1) : 'dev'
+          $actual = .\mago-windows-amd64.exe --version
+          if ($LASTEXITCODE -ne 0 -or $actual -cne "mago version $expected") { throw "Unexpected version '$actual'" }
+          .\mago-windows-amd64.exe --help
       - run: >-
           .\mago-windows-amd64.exe --single-process --ovm-display-check
           --pcie-root-complex mago,start_bus=32,end_bus=63 --pcie-ecam-below-4gb --pcie-root-port mago:fs0,addr=1
@@ -176,20 +193,25 @@ jobs:
 
   guest:
     name: Tahoe lifecycle
-    if: github.event_name == 'workflow_dispatch' && inputs.guest && github.ref_name == github.event.repository.default_branch
+    if: github.event_name == 'workflow_dispatch' && (inputs.guest || inputs.virtiofs) && github.ref_name == github.event.repository.default_branch
     needs: [test, windows]
     runs-on: [self-hosted, Windows, X64, mago-whp]
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      MAGO_TEST_VM: ${{ vars.MAGO_TEST_VM }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: unsigned-mago-windows-amd64
           path: dist
-      - name: Check SSH, VirtioFS access, overlay isolation and job exit status
+      - name: Check SSH, snapshots, artifacts, overlay isolation and exit status
+        if: inputs.guest
         shell: pwsh
-        env:
-          MAGO_TEST_VM: ${{ vars.MAGO_TEST_VM }}
         run: ./tools/test-guest.ps1 -VM $env:MAGO_TEST_VM
+      - name: Check experimental read-only and writable VirtioFS shares
+        if: inputs.virtiofs
+        shell: pwsh
+        run: ./tools/test-guest.ps1 -VM $env:MAGO_TEST_VM -VirtioFS

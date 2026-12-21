@@ -633,7 +633,13 @@ func cpuProof(raw []byte, cpus int) bool {
 }
 
 func displayMode(raw []byte, requested string) (bool, bool) {
-	width, height := dimensions(requested)
+	mode, supported := resolutions[requested]
+	if !supported {
+		return false, true
+	}
+
+	width := int(mode.width)
+	height := int(mode.height)
 
 	rows := console.FindAllSubmatch(raw, -1)
 	if len(rows) > 0 {

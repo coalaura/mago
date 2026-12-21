@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"howett.net/plist"
@@ -220,8 +219,16 @@ func efiFiles(spec config, settings firmware) (map[string][]byte, error) {
 	} else {
 		include("gop/")
 
-		width, height := dimensions(spec.Resolution)
-		files["EFI/OVM/MODE.BIN"] = little.AppendUint32(little.AppendUint32(nil, uint32(width)), uint32(height))
+		mode, supported := resolutions[spec.Resolution]
+		if !supported {
+			return nil, fmt.Errorf("unsupported resolution %q", spec.Resolution)
+		}
+
+		data := make([]byte, 8)
+		little.PutUint32(data, mode.width)
+		little.PutUint32(data[4:], mode.height)
+
+		files["EFI/OVM/MODE.BIN"] = data
 	}
 
 	return files, nil
@@ -289,13 +296,4 @@ func validateProbe(raw []byte, cpus int, headless, shares bool) (string, error) 
 	}
 
 	return capture.Vendor, nil
-}
-
-func dimensions(resolution string) (int, int) {
-	left, right, _ := strings.Cut(resolution, "x")
-
-	width, _ := strconv.Atoi(left)
-	height, _ := strconv.Atoi(right)
-
-	return width, height
 }

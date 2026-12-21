@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,6 +193,64 @@ func TestBootOptions(t *testing.T) {
 
 		if strings.Contains(line, "memdiff:file:disk.img") != temporary {
 			t.Fatal("wrong disk disposition")
+		}
+	}
+}
+
+func TestResolutionTable(t *testing.T) {
+	spec := testConfig()
+	settings := firmware{vendor: "AuthenticAMD", mode: "native"}
+
+	for name, mode := range resolutions {
+		spec.Resolution = name
+
+		err := spec.validate()
+		if err != nil {
+			t.Fatalf("validate %s: %v", name, err)
+		}
+
+		dimensions := fmt.Sprintf("%dx%d", mode.width, mode.height)
+		if dimensions != name {
+			t.Fatalf("%s has dimensions %s", name, dimensions)
+		}
+
+		files, err := efiFiles(spec, settings)
+		if err != nil {
+			t.Fatalf("encode %s: %v", name, err)
+		}
+
+		data := files["EFI/OVM/MODE.BIN"]
+
+		if name == graphicsDefault {
+			if data != nil {
+				t.Fatal("unexpected override for firmware default")
+			}
+
+			continue
+		}
+
+		if len(data) != 8 || little.Uint32(data) != mode.width || little.Uint32(data[4:]) != mode.height {
+			t.Fatalf("%s encoded as %x", name, data)
+		}
+	}
+
+	invalid := []string{"", "-1x720", "1280x", "4294967296x768", "1920x1081"}
+
+	for _, name := range invalid {
+		spec.Resolution = name
+
+		if spec.validate() == nil {
+			t.Errorf("accepted %q", name)
+		}
+
+		_, err := efiFiles(spec, settings)
+		if err == nil {
+			t.Errorf("encoded %q", name)
+		}
+
+		applied, failed := displayMode(nil, name)
+		if applied || !failed {
+			t.Errorf("did not reject %q", name)
 		}
 	}
 }

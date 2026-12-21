@@ -17,8 +17,6 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "0.3.3"
-
 type options struct {
 	action, dir, mode, source, output, script   string
 	args                                        []string
@@ -32,6 +30,7 @@ type options struct {
 type exitCode int
 
 var (
+	version    = "dev"
 	log        = minimal.New(minimal.ToStdErr())
 	verbose    bool
 	quiet      bool
@@ -118,7 +117,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 				quiet = cmd.Bool("quiet")
 				verbose = cmd.Bool("verbose")
 
-				progress.live = interactive() && os.Getenv("TERM") != "dumb" && os.Getenv("CI") == ""
+				progress.live = interactive() && os.Getenv("TERM") != "dumb"
 
 				defer progress.clear()
 
@@ -176,14 +175,14 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	mountRO := func() cli.Flag {
 		return &cli.StringSliceFlag{
 			Name:  "mount",
-			Usage: "Share `NAME=DIR` read-only at /Volumes/mago-NAME",
+			Usage: "Share `NAME=DIR` read-only at /Volumes/mago-NAME (experimental VirtioFS)",
 		}
 	}
 
 	mountRW := func() cli.Flag {
 		return &cli.StringSliceFlag{
 			Name:  "mount-rw",
-			Usage: "Share `NAME=DIR` read-write at /Volumes/mago-NAME, host changes persist",
+			Usage: "Share `NAME=DIR` read-write at /Volumes/mago-NAME (experimental VirtioFS, host changes persist)",
 		}
 	}
 
@@ -382,7 +381,8 @@ func execute(ctx context.Context, opts options) error {
 }
 
 func interactive() bool {
-	return !quiet && term.IsTerminal(int(os.Stderr.Fd()))
+	_, inCI := os.LookupEnv("CI")
+	return !quiet && !inCI && term.IsTerminal(int(os.Stderr.Fd()))
 }
 
 func debug(format string, args ...any) {

@@ -332,3 +332,68 @@ func TestAppArchive(t *testing.T) {
 		t.Fatal("truncation accepted")
 	}
 }
+
+func TestCPIOBounds(t *testing.T) {
+	// Old ASCII allows a 33-bit timestamp and a name size including the NUL.
+	name := strings.Repeat("x", 4095)
+	entry := odc(name, "ok", 0100644)
+	copy(entry[48:59], "77777777777")
+	trailer := odc("TRAILER!!!", "", 0)
+
+	entries, err := readCPIO(append(entry, trailer...))
+	if err != nil {
+		t.Fatalf("valid old ASCII entry rejected: %v", err)
+	}
+
+	if len(entries) != 1 {
+		t.Fatalf("expected one entry, got %d", len(entries))
+	}
+
+	member := entries[0]
+	if member.name != name || member.mtime != 1<<33-1 || string(member.content) != "ok" {
+		t.Fatalf("old ASCII entry truncated: name length %d, mtime %d, content %q", len(member.name), member.mtime, member.content)
+	}
+
+	oversized := odc("x", "", 0100644)
+	copy(oversized[65:76], "77777777777")
+
+	unterminated := odc("x", "", 0100644)
+	unterminated[len(unterminated)-1] = 'y'
+
+	// A new ASCII header must have room for the name and alignment padding.
+	header := []byte("070701" + strings.Repeat("0", 104))
+	copy(header[94:102], "00000003")
+
+	unpadded := append(header, 'a', 'b', 0)
+
+	tooLarge := append(bytes.Clone(unpadded), 0, 0, 0)
+	copy(tooLarge[54:62], "ffffffff")
+
+	invalidNames := map[string][]byte{
+		"empty name":         odc("", "", 0),
+		"long name":          odc(name+"x", "", 0),
+		"missing terminator": unterminated,
+	}
+
+	for label, data := range invalidNames {
+		_, err := readCPIO(append(data, trailer...))
+		if err == nil {
+			t.Errorf("%s accepted", label)
+		}
+	}
+
+	truncated := map[string][]byte{
+		"short name":       entry[:77],
+		"short file":       entry[:len(entry)-1],
+		"33-bit file size": oversized,
+		"32-bit file size": tooLarge,
+		"missing padding":  unpadded,
+	}
+
+	for label, data := range truncated {
+		_, err := readCPIO(data)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s: expected truncation, got %v", label, err)
+		}
+	}
+}

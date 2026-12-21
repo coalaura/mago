@@ -16,6 +16,7 @@ REVISION = "ea38b80128a452a59406815d2c9ae8f880e263b8"
 DIGEST = "4ec3136a65184444be8f24efda780ec9fcde142dd7106e636dfde6a6a874f8ca"
 BUILD = ROOT / ".build"
 SOURCE = BUILD / ("openvmm-" + REVISION)
+RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 
 
 def command(*args, cwd=ROOT, **kwargs):
@@ -103,25 +104,59 @@ def link(platform, library, messages):
     (ROOT / f"link_{platform}.go").write_text(generated)
 
 
+def report_licenses(summary, platform, selection, env):
+    args = ["cargo", "tree", *selection, "--offline", "--edges", "normal", "--prefix", "none", "--format", "{p} [{l}]"]
+    tree = subprocess.check_output(args, cwd=SOURCE, env=env, text=True)
+    source = str(SOURCE)
+    crates = {line.removesuffix(" (*)") for line in tree.splitlines() if source not in line}
+
+    with open(summary, "a", encoding="utf-8") as report:
+        print(f"### OpenVMM dependency licenses ({platform})", file=report)
+        print("\n```text", *sorted(crates), "```", sep="\n", file=report)
+
+
 def build(platform):
     target = "x86_64-pc-windows-gnu" if platform == "windows" else "x86_64-unknown-linux-gnu"
     output = BUILD / "target"
     env = dict(os.environ, PROTOC=shutil.which("protoc") or "protoc", CARGO_PROFILE_RELEASE_DEBUG="0")
     env.setdefault("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", "x86_64-w64-mingw32-gcc")
-    result = command("cargo", "rustc", "--release", "--locked", "--target-dir", output, "--target", target, "-p", "openvmm", "--lib", "--no-default-features", "--features", "virt_kvm,virt_whp,net_consomme,vendored_crypto", "--message-format=json", "--", "--print=native-static-libs", cwd=SOURCE, env=env, stdout=subprocess.PIPE)
+
+    features = "virt_kvm,virt_whp,net_consomme,vendored_crypto"
+    selection = ["--locked", "--target", target, "-p", "openvmm", "--no-default-features", "--features", features]
+    args = ["--release", "--target-dir", output, "--lib", "--message-format=json", "--", "--print=native-static-libs"]
+    result = command("cargo", "rustc", *selection, *args, cwd=SOURCE, env=env, stdout=subprocess.PIPE)
     link(platform, output / target / "release/libopenvmm.a", result.stdout.decode())
-    env.update(GOOS=platform, GOARCH="amd64", CGO_ENABLED="1", CC="x86_64-w64-mingw32-gcc" if platform == "windows" else "gcc")
+
+    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+        report_licenses(summary, platform, selection, env)
+
+
+def package(platform, release_tag):
+    compiler = "x86_64-w64-mingw32-gcc" if platform == "windows" else "gcc"
+    env = dict(os.environ, GOOS=platform, GOARCH="amd64", CGO_ENABLED="1", CC=compiler)
+
     checksum = hashlib.sha256((ROOT / "assets/boot.zip").read_bytes()).hexdigest()
-    name = "mago-" + platform + "-amd64" + (".exe" if platform == "windows" else "")
-    command("go", "build", "-buildvcs=false", "-mod=readonly", "-trimpath", "-tags=openvmm", f"-ldflags=-s -w -X main.bundleSHA={checksum}", "-o", ROOT / "dist" / name, ".", env=env)
+    flags = f"-s -w -X main.bundleSHA={checksum}"
+
+    if release_tag:
+        flags += f" -X main.version={release_tag[1:]}"
+
+    suffix = ".exe" if platform == "windows" else ""
+    name = f"mago-{platform}-amd64{suffix}"
+    command("go", "build", "-buildvcs=false", "-mod=readonly", "-trimpath", "-tags=openvmm", f"-ldflags={flags}", "-o", ROOT / "dist" / name, ".", env=env)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux", "windows"))
+    parser.add_argument("--release-tag", default="", help="Stamp a release tag, e.g. v0.3.3 (default: dev)")
     args = parser.parse_args()
+
+    if args.release_tag and not RELEASE_TAG.fullmatch(args.release_tag):
+        parser.error("expected a release tag like v0.3.3 or v0.3.3-rc.1")
+
     bundle = ROOT / "assets/boot.zip"
     command(sys.executable, "tools/pack.py", "--check" if bundle.exists() else "--download")
     prepare()
     build(args.platform)
-
+    package(args.platform, args.release_tag)
