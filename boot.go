@@ -154,14 +154,26 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 
 	log.Subln("Checking virtual hardware")
 
-	vendor, err := vm.probe(ctx, baseline, fw, spec, mode)
+	var shares []mount
+
+	if phase == "ready" {
+		shares = vm.mounts
+	}
+
+	vendor, err := vm.probe(ctx, baseline, fw, spec, mode, len(shares))
 	if err != nil {
 		return proof, fmt.Errorf("firmware probe: %w (see %s)", err, baseline)
 	}
 
 	debug("Firmware verified %s with %d virtual processors", vendor, spec.CPUs)
 
-	err = stageEFI(ctx, work, spec, vendor, mode, isRecovery)
+	if len(shares) != 0 {
+		log.Subf("Verified VirtioFS PCIe layout on buses %d-%d\n", mountBus, mountBus+maxShares)
+	}
+
+	profile := firmware{vendor: vendor, mode: mode, recovery: isRecovery, shares: len(shares) != 0}
+
+	err = stageEFI(ctx, work, spec, profile)
 	if err != nil {
 		return proof, err
 	}
@@ -209,6 +221,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 
 	args := bootArguments(fw, spec, mode, vm.live.VNC)
 	args = attach(args, vm.diskPath, vm.temporary, vm.live.Port, isRecovery)
+	args = attachMounts(args, shares)
 
 	log.Subln("Booting macOS")
 
@@ -230,19 +243,21 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	return proof, err
 }
 
-func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode string) (string, error) {
+func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode string, ports int) (string, error) {
 	if mode != "headless" {
 		mode = "windowless"
 	}
 
 	defer heartbeat("Checking virtual hardware")()
 
-	err := stageEFI(ctx, path, spec, "", mode, false)
+	err := stageEFI(ctx, path, spec, firmware{mode: mode})
 	if err != nil {
 		return "", err
 	}
 
-	child, err := startEngine(path, bootArguments(fw, spec, mode, 0), true)
+	args := attachMountPorts(bootArguments(fw, spec, mode, 0), ports)
+
+	child, err := startEngine(path, args, true)
 	if err != nil {
 		return "", err
 	}
@@ -269,7 +284,7 @@ func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode
 		return "", err
 	}
 
-	return validateProbe(raw, spec.CPUs, mode == "headless")
+	return validateProbe(raw, spec.CPUs, mode == "headless", ports != 0)
 }
 
 func bootArguments(fw string, spec config, mode string, vnc int) []string {

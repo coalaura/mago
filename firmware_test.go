@@ -26,7 +26,13 @@ func TestFirmwareProfiles(t *testing.T) {
 				spec := testConfig()
 				spec.CPUs = cpus
 
-				data, err := firmwareProfile(spec, vendor, headless, false)
+				settings := firmware{vendor: vendor, mode: "native"}
+
+				if headless {
+					settings.mode = "headless"
+				}
+
+				data, err := firmwareProfile(spec, settings)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -68,7 +74,7 @@ func TestFirmwareAssets(t *testing.T) {
 			vendor = ""
 		}
 
-		err := stageEFI(t.Context(), work, spec, vendor, mode, mode == "windowless")
+		err := stageEFI(t.Context(), work, spec, firmware{vendor: vendor, mode: mode, recovery: mode == "windowless"})
 		if err != nil {
 			t.Fatalf("%s: %v", mode, err)
 		}

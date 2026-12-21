@@ -143,7 +143,9 @@ jobs:
         run: |
           exe=dist/mago-linux-amd64
           "$exe" --help
-          MAGO_VMM_PROCESS=1 "$exe" --single-process --ovm-display-check
+          MAGO_VMM_PROCESS=1 "$exe" --single-process --ovm-display-check \
+            --pcie-root-complex mago,start_bus=32,end_bus=63 --pcie-ecam-below-4gb --pcie-root-port mago:fs0,addr=1 \
+            --virtio-fs "pcie_port=fs0:mago-src,$RUNNER_TEMP,uid=501,gid=20,ro"
           bash tools/test-watch.sh "$exe"
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             test "$GITHUB_REF_NAME" = "v$("$exe" --version | awk '{print $NF}')"
@@ -165,7 +167,10 @@ jobs:
         with:
           name: unsigned-mago-windows-amd64
       - run: .\mago-windows-amd64.exe --help
-      - run: .\mago-windows-amd64.exe --single-process --ovm-display-check
+      - run: >-
+          .\mago-windows-amd64.exe --single-process --ovm-display-check
+          --pcie-root-complex mago,start_bus=32,end_bus=63 --pcie-ecam-below-4gb --pcie-root-port mago:fs0,addr=1
+          --virtio-fs "pcie_port=fs0:mago-src,$env:RUNNER_TEMP,uid=501,gid=20,ro"
         env:
           MAGO_VMM_PROCESS: "1"
 
@@ -183,7 +188,7 @@ jobs:
         with:
           name: unsigned-mago-windows-amd64
           path: dist
-      - name: Check SSH, stop, overlay isolation and job exit status
+      - name: Check SSH, VirtioFS access, overlay isolation and job exit status
         shell: pwsh
         env:
           MAGO_TEST_VM: ${{ vars.MAGO_TEST_VM }}

@@ -253,9 +253,24 @@ func (vm *machine) ensureTools(ctx context.Context, client *ssh.Client, install 
 
 		setup := "sudo -k -S -p '' -- /bin/bash -c " + quote(string(asset("guest/clt-install.sh")))
 
-		err = remote(ctx, client, setup, strings.NewReader(password+"\n"), progressOutput(), progressOutput())
+		path := filepath.Join(vm.work, "clt.log")
+
+		output, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
-			return fmt.Errorf("CLT installation: %w", err)
+			return err
+		}
+
+		defer output.Close()
+
+		var stream io.Writer = output
+
+		if verbose && !quiet {
+			stream = io.MultiWriter(output, progress)
+		}
+
+		err = remote(ctx, client, setup, strings.NewReader(password+"\n"), stream, stream)
+		if err != nil {
+			return fmt.Errorf("CLT installation failed (%v), see %s", err, path)
 		}
 
 		return vm.ensureTools(ctx, client, false)
@@ -266,7 +281,7 @@ func (vm *machine) ensureTools(ctx context.Context, client *ssh.Client, install 
 		return errors.New("compiler or SDK is missing")
 	}
 
-	log.Subln(lines[3], "- compile, link and execution passed")
+	log.Subln(lines[3] + " - compile, link and execution passed")
 
 	return nil
 }

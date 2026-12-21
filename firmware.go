@@ -22,6 +22,13 @@ const (
 
 type dict = map[string]any
 
+type firmware struct {
+	vendor   string
+	mode     string
+	recovery bool
+	shares   bool
+}
+
 func cpuTerms(count int) []byte {
 	var result []byte
 
@@ -66,7 +73,9 @@ func processorScope(count int) []byte {
 	return append([]byte{16, 64 | byte(size&15), byte(size >> 4)}, body...)
 }
 
-func firmwareProfile(spec config, vendor string, headless, recovery bool) ([]byte, error) {
+func firmwareProfile(spec config, settings firmware) ([]byte, error) {
+	headless := settings.mode == "headless"
+
 	data := asset("boot/" + configPath)
 	if digest(data) != "1505ce3731304f8a1a5c3090ef36ce24467a0268afbd84fb7f9ccb3a450fa3ee" {
 		return nil, errors.New("bad OpenCore template")
@@ -93,7 +102,7 @@ func firmwareProfile(spec config, vendor string, headless, recovery bool) ([]byt
 	emulate := kernel["Emulate"].(dict)
 	patches := kernel["Patch"].([]any)
 
-	switch vendor {
+	switch settings.vendor {
 	case "AuthenticAMD":
 		registers := make([]byte, 16)
 		registers[6] = byte(spec.CPUs)
@@ -142,7 +151,11 @@ func firmwareProfile(spec config, vendor string, headless, recovery bool) ([]byt
 		settings["boot-args"] = settings["boot-args"].(string) + " -hvgfxoff -hvgfxboff -hvkbdoff -hvmouseoff"
 	}
 
-	if recovery {
+	if settings.shares {
+		patchMountACPI(acpi)
+	}
+
+	if settings.recovery {
 		misc := profile["Misc"].(dict)
 		misc["Security"].(dict)["ScanPolicy"] = 513
 		misc["Boot"].(dict)["HideAuxiliary"] = false
@@ -153,7 +166,7 @@ func firmwareProfile(spec config, vendor string, headless, recovery bool) ([]byt
 	return plist.MarshalIndent(profile, plist.XMLFormat, "\t")
 }
 
-func efiFiles(spec config, vendor, mode string, recovery bool) (map[string][]byte, error) {
+func efiFiles(spec config, settings firmware) (map[string][]byte, error) {
 	bundle, err := bootFiles()
 	if err != nil {
 		return nil, err
@@ -172,7 +185,7 @@ func efiFiles(spec config, vendor, mode string, recovery bool) (map[string][]byt
 
 	include("common/")
 
-	if vendor == "" {
+	if settings.vendor == "" {
 		include("probe/")
 
 		return files, nil
@@ -180,14 +193,21 @@ func efiFiles(spec config, vendor, mode string, recovery bool) (map[string][]byt
 
 	include("boot/")
 
-	headless := mode == "headless"
+	headless := settings.mode == "headless"
 
-	files[configPath], err = firmwareProfile(spec, vendor, headless, recovery)
+	files[configPath], err = firmwareProfile(spec, settings)
 	if err != nil {
 		return nil, err
 	}
 
-	if vendor == "AuthenticAMD" {
+	if settings.shares {
+		err = restrictHyperVRoot(files)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if settings.vendor == "AuthenticAMD" {
 		include("amd/")
 
 		if headless {
@@ -195,7 +215,7 @@ func efiFiles(spec config, vendor, mode string, recovery bool) (map[string][]byt
 		}
 	}
 
-	if headless || mode == "vnc" || spec.Resolution == graphicsDefault {
+	if headless || settings.mode == "vnc" || spec.Resolution == graphicsDefault {
 		include("standard/")
 	} else {
 		include("gop/")
@@ -207,13 +227,13 @@ func efiFiles(spec config, vendor, mode string, recovery bool) (map[string][]byt
 	return files, nil
 }
 
-func stageEFI(ctx context.Context, directory string, spec config, vendor, mode string, recovery bool) error {
-	files, err := efiFiles(spec, vendor, mode, recovery)
+func stageEFI(ctx context.Context, directory string, spec config, settings firmware) error {
+	files, err := efiFiles(spec, settings)
 	if err != nil {
 		return err
 	}
 
-	if (mode == "native" || mode == "watch") && files["EFI/OVM/MODE.BIN"] != nil {
+	if (settings.mode == "native" || settings.mode == "watch") && files["EFI/OVM/MODE.BIN"] != nil {
 		err = writeFile(filepath.Join(directory, "ovm-resolution"), []byte(spec.Resolution))
 		if err != nil {
 			return err
@@ -224,7 +244,7 @@ func stageEFI(ctx context.Context, directory string, spec config, vendor, mode s
 	return err
 }
 
-func validateProbe(raw []byte, cpus int, headless bool) (string, error) {
+func validateProbe(raw []byte, cpus int, headless, shares bool) (string, error) {
 	var capture Capture
 
 	err := capture.decode(raw)
@@ -235,8 +255,13 @@ func validateProbe(raw []byte, cpus int, headless bool) (string, error) {
 	smt := capture.CPUID["0000000b"]
 	ext := capture.CPUID["8000001e"]
 
-	if !capture.OpenCoreMarker || capture.EnabledAPICs != cpus || capture.DSDT_Template_SHA256 != muDSDTTemplate || capture.BlockIO == 0 || slices.Contains(capture.Tables, "MCFG") || headless != (capture.GOP == 0) {
+	if !capture.OpenCoreMarker || capture.EnabledAPICs != cpus || capture.DSDT_Template_SHA256 != muDSDTTemplate || capture.BlockIO == 0 || headless != (capture.GOP == 0) {
 		return "", errors.New("unexpected Mu firmware profile")
+	}
+
+	err = validatePCI(capture.tables, shares)
+	if err != nil {
+		return "", err
 	}
 
 	if (smt[2]>>8)&255 != 1 || smt[1]&65535 != 1 || capture.Vendor == "AuthenticAMD" && (ext[1]>>8)&255 != 0 {

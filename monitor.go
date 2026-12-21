@@ -18,8 +18,9 @@ import (
 )
 
 type login struct {
-	client *ssh.Client
-	err    error
+	client   *ssh.Client
+	err      error
+	mountErr error
 }
 
 type monitor struct {
@@ -38,6 +39,7 @@ type monitor struct {
 }
 
 var (
+	rendezvousPanic  = regexp.MustCompile(`panic\(cpu ([0-9]{1,3}) caller 0x[[:xdigit:]]+\): mp_rv_action\(\) (entry|exit): ([0-9]{1,3}) of ([0-9]{1,3}) responses`)
 	console          = regexp.MustCompile(`Console is at 0x[0-9a-fA-F]+ \((\d+)x(\d+), bpp: (\d+), bytes/row: (\d+)\)`)
 	screen           = regexp.MustCompile(`initialize_screen: b=([[:xdigit:]]+), w=([[:xdigit:]]+), h=([[:xdigit:]]+), r=([[:xdigit:]]+)`)
 	bridge           = regexp.MustCompile(`Adding framebuffer memory 0x([[:xdigit:]]+) length 0x([[:xdigit:]]+) to PCI bridge`)
@@ -156,12 +158,48 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 
 			client = attempt.client
 
-			if stopRequested {
+			if attempt.mountErr != nil {
+				// A cancelled SSH session may already be closed. Reconnect for shutdown.
+				client.Close()
+				client = nil
+
+				session.result = attempt.mountErr
+				stopRequested = true
+
+				continue
+			}
+
+			if stopRequested || ctx.Err() != nil {
+				continue
+			}
+
+			if !session.connected && len(vm.mounts) != 0 {
+				// Rejoin the login path only after mounting. Until then keep
+				// servicing signals and the engine without publishing readiness.
+				session.connected = true
+				session.stage = "Mounting host directories"
+				session.result = errors.New("guest stopped before VirtioFS setup completed")
+
+				log.Subln(session.stage)
+
+				pending = true
+
+				go func(conn *ssh.Client) {
+					err := vm.mountGuest(jobCtx, conn)
+
+					select {
+					case attempts <- login{client: conn, mountErr: err}:
+					case <-lifetime.Done():
+					}
+				}(client)
+
 				continue
 			}
 
 			session.connected = true
+			session.result = nil
 
+			vm.live.Mounts = vm.mounts
 			vm.live.Ready = vm.action == "start"
 
 			err := vm.publish()
@@ -188,10 +226,18 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			switch vm.action {
 			case "create":
 				session.stage = "Verifying guest configuration"
+
+				if vm.state.Tools {
+					session.stage = "Checking guest configuration and Command Line Tools"
+				}
 			case "run":
 				session.stage = "Running job"
 			case "provision":
 				session.stage = "Provisioning software"
+
+				if vm.clt && vm.script == "" {
+					session.stage = "Preparing Command Line Tools"
+				}
 			}
 
 			go func(connection *ssh.Client) {
@@ -246,7 +292,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			}
 
 			// Do not redraw over a user command's stdout or stderr.
-			streaming := running && vm.action != "create" && progress.live
+			streaming := running && progress.live && (vm.action == "run" || vm.script != "" || verbose)
 			if !streaming && !now.Before(nextReport) && (vm.action != "start" || !session.connected || stopRequested) {
 				nextReport = now.Add(reportInterval())
 				label := session.stage
@@ -309,7 +355,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 						connection, err := vm.connect(lifetime, phase == "verify")
 
 						select {
-						case attempts <- login{connection, err}:
+						case attempts <- login{client: connection, err: err}:
 						case <-lifetime.Done():
 							if connection != nil {
 								connection.Close()
@@ -502,6 +548,11 @@ func (session *monitor) final(status error) (evidence, error) {
 	}
 
 	if strings.Contains(text, "panic(cpu ") {
+		match := rendezvousPanic.FindStringSubmatch(text)
+		if match != nil {
+			return proof, fmt.Errorf("guest kernel panic reported by CPU %s: rendezvous timeout at %s (%s of %s responses)", match[1], match[2], match[3], match[4])
+		}
+
 		return proof, errors.New("guest kernel panic")
 	}
 

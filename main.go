@@ -22,6 +22,7 @@ const version = "0.3.3"
 type options struct {
 	action, dir, mode, source, output, script   string
 	args                                        []string
+	mounts                                      []mount
 	temporary, license, clt, stdin, force, json bool
 	cpus, memory, disk                          int
 	user, resolution                            string
@@ -108,10 +109,11 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		}
 
 		child := &cli.Command{
-			Name:      name,
-			Usage:     usage,
-			ArgsUsage: argUsage,
-			Flags:     flags,
+			Name:                      name,
+			DisableSliceFlagSeparator: true,
+			Usage:                     usage,
+			ArgsUsage:                 argUsage,
+			Flags:                     flags,
 			Action: func(ctx context.Context, cmd *cli.Command) error {
 				quiet = cmd.Bool("quiet")
 				verbose = cmd.Bool("verbose")
@@ -171,6 +173,20 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		}
 	}
 
+	mountRO := func() cli.Flag {
+		return &cli.StringSliceFlag{
+			Name:  "mount",
+			Usage: "Share `NAME=DIR` read-only at /Volumes/mago-NAME",
+		}
+	}
+
+	mountRW := func() cli.Flag {
+		return &cli.StringSliceFlag{
+			Name:  "mount-rw",
+			Usage: "Share `NAME=DIR` read-write at /Volumes/mago-NAME, host changes persist",
+		}
+	}
+
 	script := func() cli.Flag {
 		return &cli.StringFlag{
 			Name:  "script",
@@ -204,7 +220,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("provision", "Install tools or run a persistent setup script", tools(), password(), script())
 
-	add("start", "Boot in the foreground", cpus(), memory(), screen(), &cli.BoolFlag{
+	add("start", "Boot in the foreground", cpus(), memory(), screen(), mountRO(), mountRW(), password(), &cli.BoolFlag{
 		Name:  "headless",
 		Usage: "Run without a display",
 	}, &cli.BoolFlag{
@@ -212,7 +228,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Listen on loopback for VNC",
 	}, &cli.BoolFlag{
 		Name:  "temporary",
-		Usage: "Discard guest writes on shutdown",
+		Usage: "Discard VM disk writes on shutdown",
 	})
 
 	add("stop", "Shut down and wait for the VM", timeout(120), &cli.BoolFlag{
@@ -225,10 +241,10 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Print machine-readable JSON",
 	})
 
-	add("wait", "Wait for authenticated SSH readiness", timeout(600))
+	add("wait", "Wait for SSH and requested mounts", timeout(600))
 	add("ssh", "Open a guest shell or run a remote command")
 
-	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), &cli.StringFlag{
+	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), mountRO(), mountRW(), password(), &cli.StringFlag{
 		Name:  "source",
 		Usage: "Copy a host directory into the guest workspace",
 	}, &cli.StringFlag{
@@ -299,6 +315,17 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 
 	if opts.mode != "native" && opts.resolution != "" {
 		return opts, errors.New("--resolution requires a native display")
+	}
+
+	if cmd.Name == "start" || cmd.Name == "run" {
+		opts.mounts, err = parseMounts(cmd.StringSlice("mount"), cmd.StringSlice("mount-rw"))
+		if err != nil {
+			return opts, err
+		}
+
+		if opts.stdin && len(opts.mounts) == 0 {
+			return opts, errors.New("--password-stdin requires --mount or --mount-rw")
+		}
 	}
 
 	if cmd.Name == "create" {

@@ -53,18 +53,19 @@ type checkpoint struct {
 }
 
 type active struct {
-	ID         string `json:"session"`
-	Action     string `json:"action"`
-	Phase      string `json:"phase"`
-	Mode       string `json:"mode"`
-	Port       int    `json:"ssh_port"`
-	VNC        int    `json:"vnc_port,omitempty"`
-	Temporary  bool   `json:"temporary"`
-	Ready      bool   `json:"ready"`
-	CPUs       int    `json:"cpus"`
-	Memory     int    `json:"memory"`
-	Resolution string `json:"resolution,omitempty"`
-	PID        int    `json:"pid"`
+	ID         string  `json:"session"`
+	Action     string  `json:"action"`
+	Phase      string  `json:"phase"`
+	Mode       string  `json:"mode"`
+	Port       int     `json:"ssh_port"`
+	VNC        int     `json:"vnc_port,omitempty"`
+	Temporary  bool    `json:"temporary"`
+	Ready      bool    `json:"ready"`
+	CPUs       int     `json:"cpus"`
+	Memory     int     `json:"memory"`
+	Resolution string  `json:"resolution,omitempty"`
+	PID        int     `json:"pid"`
+	Mounts     []mount `json:"mounts,omitempty"`
 }
 
 type machine struct {
@@ -367,7 +368,11 @@ func (vm *machine) own(ctx context.Context) error {
 		}
 
 		vm.password = strings.TrimRight(raw, "\r\n")
-		if !passwordPattern.MatchString(vm.password) {
+		if len(vm.mounts) > 0 {
+			if vm.password == "" || len(raw) >= 128 || strings.ContainsAny(vm.password, "\x00\r") {
+				return errors.New("expected a single guest password line on stdin")
+			}
+		} else if !passwordPattern.MatchString(vm.password) {
 			return errors.New("expected one 12-64 character password on stdin")
 		}
 	}
@@ -390,6 +395,13 @@ func (vm *machine) own(ctx context.Context) error {
 
 	if vm.action != "create" && vm.state.Phase != "ready" {
 		return errors.New("installation incomplete, repeat mago create with --accept-license")
+	}
+
+	if len(vm.mounts) > 0 {
+		err = vm.prepareMounts()
+		if err != nil {
+			return err
+		}
 	}
 
 	if vm.action == "create" && vm.stdin {
@@ -477,11 +489,19 @@ func (vm *machine) own(ctx context.Context) error {
 	log.Subln(fmt.Sprintf("%d CPUs, %d GiB RAM, %d GiB disk", vm.spec.CPUs, vm.spec.Memory, vm.spec.Disk))
 
 	if vm.temporary {
-		log.Subln("Temporary overlay, guest writes will be discarded")
+		log.Subln("Temporary overlay, VM disk changes will be discarded")
 	}
 
 	if vm.action == "create" {
 		return vm.install(ctx, hard)
+	}
+
+	for _, share := range vm.mounts {
+		if share.Writable {
+			log.Warnln(share.String() + ", changes persist on the host")
+		} else {
+			log.Subln(share.String())
+		}
 	}
 
 	proof, err := vm.boot(ctx, hard, "ready")

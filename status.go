@@ -86,6 +86,10 @@ func (vm *machine) client(ctx context.Context) error {
 
 			fmt.Printf("Running  %s  %s  temporary=%t\n", session.Action, session.Mode, session.Temporary)
 
+			for _, share := range session.Mounts {
+				fmt.Println("VirtioFS ", share)
+			}
+
 			if session.Ready {
 				fmt.Printf("SSH  %s@127.0.0.1:%d\n", vm.spec.User, session.Port)
 			}
@@ -174,7 +178,7 @@ func (vm *machine) wait(ctx context.Context) error {
 	deadline, cancel := context.WithTimeout(ctx, vm.timeout)
 	defer cancel()
 
-	defer heartbeat("Waiting for SSH")()
+	defer heartbeat("Waiting for the VM to be ready")()
 
 	ticker := time.NewTicker(400 * time.Millisecond)
 	defer ticker.Stop()

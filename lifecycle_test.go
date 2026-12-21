@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,7 +95,7 @@ func TestDirectoryLease(t *testing.T) {
 		t.Fatal("start override persisted")
 	}
 
-	vm.live = active{ID: randomHex(12), Action: "start", Temporary: true}
+	vm.live = active{ID: randomHex(12), Action: "start", Temporary: true, Mounts: []mount{{Name: "src", Path: t.TempDir()}}}
 
 	err = vm.publish()
 	if err != nil {
@@ -101,7 +103,7 @@ func TestDirectoryLease(t *testing.T) {
 	}
 
 	got, err := vm.current()
-	if err != nil || got == nil || *got != vm.live {
+	if err != nil || got == nil || !reflect.DeepEqual(*got, vm.live) {
 		t.Fatalf("live state: %+v %v", got, err)
 	}
 
@@ -216,6 +218,20 @@ func TestResumableDownload(t *testing.T) {
 // Exercise the real SSH transport and scheduler with a loopback guest.
 // Only the guest command responses and hypervisor exit are simulated.
 func TestJobLifecycle(t *testing.T) {
+	t.Run("snapshot", func(t *testing.T) {
+		testJob(t, false, false)
+	})
+
+	t.Run("snapshot and shares", func(t *testing.T) {
+		testJob(t, true, false)
+	})
+
+	t.Run("mount failure shuts down without a job", func(t *testing.T) {
+		testJob(t, true, true)
+	})
+}
+
+func testJob(t *testing.T, withMounts, failMount bool) {
 	vm := newMachine(options{dir: t.TempDir(), action: "run", temporary: true, args: []string{"sh", "-c", "exit 37"}})
 	vm.spec = testConfig()
 	vm.work = t.TempDir()
@@ -232,6 +248,18 @@ func TestJobLifecycle(t *testing.T) {
 	err = vm.createCredentials()
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if withMounts {
+		vm.mounts = []mount{
+			{Name: "src", Path: t.TempDir()},
+			{Name: "out", Path: t.TempDir(), Writable: true},
+		}
+
+		err = vm.prepareMounts()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	user, err := keySigner(vm.key)
@@ -275,8 +303,10 @@ func TestJobLifecycle(t *testing.T) {
 
 	served := make(chan error, 1)
 
+	password := vm.password
+
 	go func() {
-		served <- serveTestGuest(listener, policy, vm.spec, child.finished)
+		served <- serveTestGuest(listener, policy, vm.spec, child.finished, password, failMount)
 	}()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -305,13 +335,25 @@ func TestJobLifecycle(t *testing.T) {
 	}
 
 	proof, err := vm.monitor(ctx, nil, child, "ready", receipt{}, vm.spec)
-	if !errors.Is(err, exitCode(37)) || !proof.powerOff || !proof.unmounted {
-		t.Fatalf("job result: %+v %v", proof, err)
+	if !proof.powerOff || !proof.unmounted {
+		t.Fatalf("shutdown: %+v %v", proof, err)
 	}
 
-	err = <-served
-	if err != nil {
-		t.Fatal(err)
+	serveErr := <-served
+	if serveErr != nil {
+		t.Fatal(serveErr)
+	}
+
+	if failMount {
+		if err == nil || !strings.Contains(err.Error(), "VirtioFS") || exists(vm.output) {
+			t.Fatalf("expected mount failure before job: %v", err)
+		}
+
+		return
+	}
+
+	if !errors.Is(err, exitCode(37)) {
+		t.Fatalf("job result: %v", err)
 	}
 
 	data, err := os.ReadFile(vm.output)
@@ -320,17 +362,24 @@ func TestJobLifecycle(t *testing.T) {
 	}
 }
 
-func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config, finished chan<- error) error {
-	commands := []string{
-		"cat /Library/Mago/identity && id -un",
-		"cat /Library/Mago/identity && id -un",
-		"umask 077 && mkdir /Users/Shared/mago && mkdir " + workspace + " " + artifacts,
-		"/usr/bin/tar -xf - -C " + workspace,
-		"cd " + workspace + " && export CI=true && exec 'sh' '-c' 'exit 37'",
-		"COPYFILE_DISABLE=1 /usr/bin/tar -cf - -C " + artifacts + " .",
-		"cat /Library/Mago/identity && id -un",
-		"sudo -n /sbin/shutdown -h now",
+func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config, finished chan<- error, password string, failMount bool) error {
+	identity := "cat /Library/Mago/identity && id -un"
+	setup := "sudo -k -S -p '' -- /bin/sh -c " + quote(string(asset("guest/mount.sh"))) + " mago ro 'mago-src' rw 'mago-out'"
+	upload := "/usr/bin/tar -xf - -C " + workspace
+	job := "cd " + workspace + " && export CI=true && exec 'sh' '-c' 'exit 37'"
+	collect := "COPYFILE_DISABLE=1 /usr/bin/tar -cf - -C " + artifacts + " ."
+
+	commands := []string{identity, identity}
+
+	if password != "" {
+		commands = append(commands, setup)
 	}
+
+	if !failMount {
+		commands = append(commands, "umask 077 && mkdir /Users/Shared/mago && mkdir "+workspace+" "+artifacts, upload, job, collect)
+	}
+
+	commands = append(commands, identity, "sudo -n /sbin/shutdown -h now")
 
 	var index int
 
@@ -368,20 +417,29 @@ func serveTestGuest(listener net.Listener, policy *ssh.ServerConfig, spec config
 
 			status := uint32(0)
 
-			switch index {
-			case 0, 1, 6:
+			switch commands[index] {
+			case identity:
 				fmt.Fprintln(stream, spec.ID)
 				fmt.Fprintln(stream, spec.User)
-			case 3:
+			case setup:
+				data, err := io.ReadAll(stream)
+				if err != nil || string(data) != password+"\n" {
+					return errors.New("expected sudo password on stdin")
+				}
+
+				if failMount {
+					status = 1
+				}
+			case upload:
 				header, err := tar.NewReader(stream).Next()
 				if err != nil || header.Name != "main.c" {
 					return errors.New("bad upload")
 				}
 
 				io.Copy(io.Discard, stream)
-			case 4:
+			case job:
 				status = 37
-			case 5:
+			case collect:
 				stream.Write(make([]byte, 1024))
 			}
 

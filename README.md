@@ -37,7 +37,7 @@ mago start tahoe
 - Add `--watch` to observe installation in a view-only window. The window ignores keyboard, mouse and scroll input, and can be resized or closed while setup continues; a new window opens at each reboot.
 - **Save the generated password** printed at completion. Mago hides it in `--quiet` mode and when output is redirected. For unattended setup, pipe a password into `mago create --password-stdin`. SSH uses its own generated key.
 
-Progress updates in place on an interactive terminal, while CI and redirected stderr receive periodic status lines. Pass `-q` / `--quiet` to suppress progress output, or `-v` / `--verbose` for additional diagnostic events.
+Progress updates in place on an interactive terminal, while CI and redirected stderr receive periodic status lines. Pass `-q` / `--quiet` to suppress progress output, or `-v` / `--verbose` for diagnostics and raw Software Update output. Mago also saves the installer output to `clt.log` in the boot log directory.
 
 ## Commands
 
@@ -47,7 +47,7 @@ Each VM lives in its own directory. Pass a relative or absolute path, or omit th
 | --- | --- |
 | `mago create tahoe --accept-license` | Install macOS in a new or empty directory, or resume a recorded installation. |
 | `mago start tahoe` | Boot the VM in the foreground with a desktop window. Changes persist by default. |
-| `mago wait tahoe` | Wait until authenticated SSH is ready. |
+| `mago wait tahoe` | Wait for SSH and all requested mounts. |
 | `mago ssh tahoe [command]` | Open an interactive shell or execute a quoted command. |
 | `mago status tahoe` | Show VM configuration and runtime state. Add `--json` for scripts. |
 | `mago stop tahoe` | Request a clean shutdown and wait for the VM to exit. |
@@ -95,6 +95,26 @@ mago ssh tahoe 'sw_vers && uptime'
 mago stop tahoe
 ```
 
+## Live host directories
+
+Both `start` and `run` accept repeated VirtioFS shares. Use existing directories and quote the whole `name=path` argument if it contains spaces.
+
+```sh
+mago start tahoe --mount src=./project --mount-rw out=./dist
+mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /Volumes/mago-src/README.md > /Volumes/mago-out/copy.md'
+```
+
+| Flag | Guest path | Access |
+| --- | --- | --- |
+| `--mount src=./project` | `/Volumes/mago-src` | Read-only on host and guest |
+| `--mount-rw out=./dist` | `/Volumes/mago-out` | Read-write, including deletion |
+
+**Host changes survive `--temporary` and `run`.** Share only trusted, dedicated directories. Live shares expose the whole tree, including hidden files. Keep secrets, nested VMs and other mounts outside it. Use `--source` for an isolated, writable copy.
+
+- Paths resolve from your working directory. Use distinct, non-overlapping local folders without commas. Names start with a lowercase letter and allow lowercase letters, digits, `-` and `_` (24 characters total).
+- Shares last one boot. After SSH authentication, mago uses the saved guest password for `sudo` and checks each mount before reporting readiness or starting a job. If the password changed, pass `--password-stdin`. A failed mount stops the boot without running the job.
+- VirtioFS is experimental on Intel Tahoe. It needs guest PCIe discovery and Apple's VirtioFS driver. Linux hosts require kernel 5.6 or newer. Host permissions still apply, and Windows files have limited Unix permission support.
+
 ## Disposable CI jobs
 
 ```sh
@@ -140,7 +160,7 @@ Every CI run and tagged release downloads the six [pinned firmware archives](ass
 
 ### Testing, benchmarking and releasing
 
-- **CI tests:** Pushes and pull requests run tests and builds for both Linux and Windows. To run real guest lifecycle checks, manually dispatch the **Test** workflow on the default branch with `guest` enabled on a trusted self-hosted Windows runner labeled `mago-whp`, with `MAGO_TEST_VM` set to the absolute path of a stopped test VM.
+- **CI tests:** Pushes and pull requests run tests and builds for both Linux and Windows. To test the guest lifecycle and live read-only and read-write shares, manually dispatch the **Test** workflow on the default branch with `guest` enabled on a trusted self-hosted Windows runner labeled `mago-whp`, with `MAGO_TEST_VM` set to the absolute path of a stopped test VM.
 - **Benchmarks:** To collect three CSV samples after a warmup, run `mago run tahoe --source tools -- /bin/zsh -f measure.zsh` against a VM with Apple's Command Line Tools installed.
 - **Releases:** [Tagged releases](.github/workflows/release.yml) sign the tested binaries using `COALAURA_PFX` and `COALAURA_PFX_PASSWORD` and publish `SHA256SUMS`, `THIRD_PARTY_NOTICES.txt` and build attestations.
 

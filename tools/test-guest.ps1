@@ -18,25 +18,54 @@ if ($LASTEXITCODE -ne 0 -or $state.running -or $state.phase -ne 'ready') {
     throw 'Expected a stopped test machine'
 }
 
-$owner = Start-Process -FilePath $Binary -ArgumentList @('start', ('"' + $VM + '"'), '--temporary', '--headless') -NoNewWindow -PassThru
+$root = Join-Path ([IO.Path]::GetTempPath()) "mago shares $([guid]::NewGuid().ToString('N'))"
+$src = Join-Path $root 'input'
+$out = Join-Path $root 'output'
+$check = 'grep -q from-host /Volumes/mago-src/input && ! touch /Volumes/mago-src/forbidden 2>/dev/null'
+$owner = $null
+
 try {
-    Invoke-MagoCheck wait $VM --timeout 600
-    $state = & $Binary status $VM --json | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $state.active.pid -ne $owner.Id -or !$state.active.temporary) {
-        throw 'Unexpected owner or persistent disk'
-    }
-    Invoke-MagoCheck ssh $VM "sw_vers && touch $marker && test -f $marker"
-} finally {
-    if (!$owner.HasExited) {
+    [IO.Directory]::CreateDirectory($src) | Out-Null
+    [IO.Directory]::CreateDirectory($out) | Out-Null
+    $boot = @('start', ('"' + $VM + '"'), '--temporary', '--headless',
+        '--mount', ('"src=' + $src + '"'), '--mount-rw', ('"out=' + $out + '"'))
+    $owner = Start-Process -FilePath $Binary -ArgumentList $boot -NoNewWindow -PassThru
+    try {
+        Invoke-MagoCheck wait $VM --timeout 600
         $state = & $Binary status $VM --json | ConvertFrom-Json
-        if ($state.active.pid -eq $owner.Id) { Invoke-MagoCheck stop $VM }
+        if ($LASTEXITCODE -ne 0 -or $state.active.pid -ne $owner.Id -or !$state.active.temporary -or $state.active.mounts.Count -ne 2) {
+            throw 'Unexpected owner, disk or mounts'
+        }
+
+        # Write after readiness to distinguish a live directory from a snapshot.
+        Set-Content -LiteralPath "$src/input" -Value 'from-host' -Encoding ascii
+        Invoke-MagoCheck ssh $VM "sw_vers && touch $marker && test -f $marker && $check && echo started > /Volumes/mago-out/result"
+        if ((Get-Content -LiteralPath "$out/result" -Raw).Trim() -ne 'started') {
+            throw 'Expected a live guest write on the host'
+        }
+    } finally {
+        if (!$owner.HasExited) {
+            $state = & $Binary status $VM --json | ConvertFrom-Json
+            if ($state.active.pid -eq $owner.Id) { Invoke-MagoCheck stop $VM }
+        }
+    }
+
+    if (!$owner.WaitForExit(30000) -or $owner.ExitCode -ne 0) {
+        throw 'The supervisor did not exit cleanly'
+    }
+
+    $job = "test ! -e $marker && $check && grep -q started /Volumes/mago-out/result && echo ran > /Volumes/mago-out/result && exit 37"
+    & $Binary run $VM --mount "src=$src" --mount-rw "out=$out" -- /bin/sh -c $job
+    if ($LASTEXITCODE -ne 37) { throw "Expected exit code 37, got $LASTEXITCODE" }
+    if ((Test-Path -LiteralPath "$src/forbidden") -or (Get-Content -LiteralPath "$out/result" -Raw).Trim() -ne 'ran') {
+        throw 'Unexpected host changes after disposable job'
+    }
+
+    $state = & $Binary status $VM --json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $state.running) { throw 'VM still running' }
+} finally {
+    if ((!$owner -or $owner.HasExited) -and (Test-Path -LiteralPath $root)) {
+        Remove-Item -LiteralPath $root -Recurse -Force
     }
 }
-if (!$owner.WaitForExit(30000) -or $owner.ExitCode -ne 0) {
-    throw 'The supervisor did not exit cleanly'
-}
-& $Binary run $VM -- /bin/sh -c "test ! -e $marker && exit 37"
-if ($LASTEXITCODE -ne 37) { throw "Expected exit code 37, got $LASTEXITCODE" }
-$state = & $Binary status $VM --json | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $state.running) { throw 'VM still running' }
 exit 0

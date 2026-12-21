@@ -59,7 +59,7 @@ func TestBootLayout(t *testing.T) {
 			for _, size := range resolutions {
 				spec.Resolution = size
 
-				files, err := efiFiles(spec, vendor, mode, mode == "windowless")
+				files, err := efiFiles(spec, firmware{vendor: vendor, mode: mode, recovery: mode == "windowless"})
 				if err != nil {
 					t.Fatal(err)
 				}
