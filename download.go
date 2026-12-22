@@ -15,11 +15,11 @@ import (
 )
 
 const (
-	recoveryHash  = "edddd0d5869caaa12e29e6996a04f11590280580976a119dbd42c24fa62fe18e"
-	packageHash   = "0a41b45d312ba13ea9bc0face1d31af8161f55f86d78f189fbc1ff81c34df213"
-	installerName = "InstallAssistant-25G429.pkg"
-	packageURL    = "https://swcdn.apple.com/content/downloads/41/14/142-74223-A_H5G5MXYK6W/pda2h5x998ukm40i2pciefgiko6caf3llw/InstallAssistant.pkg"
-	recoveryURL   = "http://osrecovery.apple.com/"
+	recoveryHash = "edddd0d5869caaa12e29e6996a04f11590280580976a119dbd42c24fa62fe18e"
+	packageHash  = "0a41b45d312ba13ea9bc0face1d31af8161f55f86d78f189fbc1ff81c34df213"
+
+	packageURL  = "https://swcdn.apple.com/content/downloads/41/14/142-74223-A_H5G5MXYK6W/pda2h5x998ukm40i2pciefgiko6caf3llw/InstallAssistant.pkg"
+	recoveryURL = "http://osrecovery.apple.com/"
 )
 
 type pin struct {
@@ -74,37 +74,6 @@ func (transfer *downloadProgress) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func (vm *machine) media(ctx context.Context, installer bool) error {
-	if installer {
-		log.Stepln("Preparing macOS Tahoe 26.7.4")
-
-		err := fetch(ctx, filepath.Join(vm.cache, installerName), pin{packageURL, packageHash}, "", 32*gib)
-		if err != nil {
-			return err
-		}
-	}
-
-	path := filepath.Join(vm.cache, "BaseSystem.dmg")
-	if exists(path) {
-		return verifyFile(ctx, path, recoveryHash)
-	}
-
-	log.Subln("Requesting Apple Recovery")
-
-	lookup, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-
-	done := heartbeat("Requesting Apple Recovery")
-	source, cookie, err := recoveryAsset(lookup)
-	done()
-
-	if err != nil {
-		return err
-	}
-
-	return fetch(ctx, path, pin{source, recoveryHash}, cookie, 4*gib)
-}
-
 func verifyFile(ctx context.Context, path, expected string) error {
 	stat, err := os.Lstat(path)
 	if err != nil {
@@ -147,13 +116,19 @@ func verifyFile(ctx context.Context, path, expected string) error {
 }
 
 func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes int64) error {
+	return fetchChecked(ctx, path, source.URL, cookie, maxBytes, func(name string) error {
+		return verifyFile(ctx, name, source.Digest)
+	})
+}
+
+func fetchChecked(ctx context.Context, path, address, cookie string, maxBytes int64, verify func(string) error) error {
 	err := os.MkdirAll(filepath.Dir(path), 0700)
 	if err != nil {
 		return err
 	}
 
 	if exists(path) {
-		return verifyFile(ctx, path, source.Digest)
+		return verify(path)
 	}
 
 	guard, err := lock(path + ".lock")
@@ -164,7 +139,7 @@ func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes
 	defer guard.Close()
 
 	if exists(path) {
-		return verifyFile(ctx, path, source.Digest)
+		return verify(path)
 	}
 
 	partial := path + ".part"
@@ -182,7 +157,10 @@ func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes
 
 	log.Subln("Downloading " + filepath.Base(path))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source.URL, nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return err
 	}
@@ -201,16 +179,17 @@ func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes
 
 	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	client := http.Client{
+		Transport: transport,
+		Timeout:   4 * time.Hour,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) > 8 || next.URL.Scheme != "https" || !appleURL(next.URL) {
+				return errors.New("unexpected download redirect")
+			}
 
-	client := http.Client{Transport: transport, Timeout: 4 * time.Hour, CheckRedirect: func(next *http.Request, via []*http.Request) error {
-		if len(via) > 8 || next.URL.Scheme != "https" || cookie != "" && !appleURL(next.URL) {
-			return errors.New("unexpected download redirect")
-		}
-
-		return nil
-	}}
+			return nil
+		},
+	}
 
 	done := heartbeat("Connecting to Apple")
 	response, err := client.Do(req)
@@ -226,9 +205,13 @@ func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes
 		start = 0
 	} else if response.StatusCode != 206 || !strings.HasPrefix(response.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", start)) {
 		if response.StatusCode == 416 && start > 0 {
-			err = verifyFile(ctx, partial, source.Digest)
+			err = verify(partial)
 			if err == nil {
 				return os.Rename(partial, path)
+			}
+
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 
 			os.Remove(partial)
@@ -273,7 +256,7 @@ func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes
 		return errors.New("oversized download")
 	}
 
-	err = verifyFile(ctx, partial, source.Digest)
+	err = verify(partial)
 	if err != nil {
 		if ctx.Err() == nil {
 			os.Remove(partial)
@@ -289,9 +272,8 @@ func appleURL(address *url.URL) bool {
 	return (address.Scheme == "http" || address.Scheme == "https") && strings.HasSuffix(address.Hostname(), ".apple.com") && address.User == nil && address.Port() == ""
 }
 
-// The Recovery service supplies temporary URLs. Only the exact pinned
-// BaseSystem digest is accepted, regardless of the negotiated URL.
-func recoveryAsset(ctx context.Context) (string, string, error) {
+// Recovery URLs and session tokens are short lived. Do not persist them.
+func recoveryAsset(ctx context.Context) (map[string]string, error) {
 	client := http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -301,17 +283,21 @@ func recoveryAsset(ctx context.Context) (string, string, error) {
 
 	req, err := http.NewRequestWithContext(ctx, "GET", recoveryURL, nil)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	req.Header.Set("User-Agent", "InternetRecovery/1.0")
 
 	response, err := client.Do(req)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	response.Body.Close()
+
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("start Apple Recovery session: HTTP %s", response.Status)
+	}
 
 	var session *http.Cookie
 
@@ -322,14 +308,14 @@ func recoveryAsset(ctx context.Context) (string, string, error) {
 	}
 
 	if session == nil {
-		return "", "", errors.New("no session issued by Apple Recovery")
+		return nil, errors.New("no session issued by Apple Recovery")
 	}
 
 	fields := []string{"cid=" + strings.ToUpper(randomHex(8)), "sn=00000000000000000", "bid=Mac-CFF7D910A743CAAF", "k=" + strings.ToUpper(randomHex(32)), "fg=" + strings.ToUpper(randomHex(32)), "os=latest"}
 
 	req, err = http.NewRequestWithContext(ctx, "POST", recoveryURL+"InstallationPayload/RecoveryImage", strings.NewReader(strings.Join(fields, "\n")))
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	req.Header.Set("User-Agent", "InternetRecovery/1.0")
@@ -339,14 +325,18 @@ func recoveryAsset(ctx context.Context) (string, string, error) {
 
 	response, err = client.Do(req)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	defer response.Body.Close()
 
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("look up Apple Recovery image: HTTP %s", response.Status)
+	}
+
 	data, err := io.ReadAll(io.LimitReader(response.Body, 65536))
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	info := map[string]string{}
@@ -356,10 +346,14 @@ func recoveryAsset(ctx context.Context) (string, string, error) {
 		info[key] = strings.TrimSpace(value)
 	}
 
-	link, err := url.Parse(info["AU"])
-	if err != nil || !appleURL(link) || info["AT"] == "" {
-		return "", "", errors.New("unexpected Apple Recovery metadata")
+	kinds := []string{"A", "C"}
+
+	for _, kind := range kinds {
+		link, err := url.Parse(info[kind+"U"])
+		if err != nil || !appleURL(link) || info[kind+"T"] == "" {
+			return nil, errors.New("unexpected Apple Recovery metadata")
+		}
 	}
 
-	return link.String(), "AssetToken=" + info["AT"], nil
+	return info, nil
 }

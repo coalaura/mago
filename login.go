@@ -26,6 +26,12 @@ type keyboardRow struct {
 	plain, shifted string
 }
 
+// Only log known milestones. Probe stdout carries the session token.
+type loginTrace struct {
+	started time.Time
+	seen    [256]bool
+}
+
 var (
 	securePrompt = regexp.MustCompile(`^prompt [1-9][0-9]* [0-9A-Fa-f-]{36}$`)
 
@@ -38,8 +44,45 @@ var (
 	}
 )
 
+func (trace *loginTrace) Write(data []byte) (int, error) {
+	for _, code := range data {
+		if trace.seen[code] {
+			continue
+		}
+
+		var stage string
+
+		switch code {
+		case 'A':
+			stage = "reading local accounts"
+		case 'D':
+			stage = "checking login settings"
+		case 'L':
+			stage = "checking keyboard layout"
+		case 'K':
+			stage = "checking console"
+		case 'W':
+			stage = "waiting for secure input"
+		case 'S':
+			stage = "checking login processes"
+		case 'P':
+			stage = "waiting for login processes"
+		default:
+			continue
+		}
+
+		trace.seen[code] = true
+
+		debug("Auto-login +%s, %s", time.Since(trace.started).Round(time.Millisecond), stage)
+	}
+
+	return len(data), nil
+}
+
 func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writer, work string) {
 	command := "/bin/sh -c " + quote(string(asset("guest/console.sh"))) + " mago " + quote(vm.spec.User) + " "
+
+	started := time.Now()
 
 	probe := func(ctx context.Context, mode string) (string, error) {
 		if manualLogin(work) {
@@ -48,12 +91,28 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 
 		var output strings.Builder
 
-		err := remote(ctx, client, command+mode, nil, &output, io.Discard)
+		trace := io.Discard
+		args := mode
 
-		return strings.TrimSpace(output.String()), err
+		if verbose {
+			args += " timing"
+			trace = &loginTrace{started: started}
+		}
+
+		before := time.Now()
+		err := remote(ctx, client, command+args, nil, &output, trace)
+		state := strings.TrimSpace(output.String())
+
+		debug("Auto-login +%s, %s probe took %s", time.Since(started).Round(time.Millisecond), mode, time.Since(before).Round(time.Millisecond))
+
+		if manualLogin(work) {
+			return "manual", nil
+		}
+
+		return state, err
 	}
 
-	err := vm.loginOnce(ctx, input, probe, 200*time.Millisecond)
+	err := vm.loginOnce(ctx, input, probe, 80*time.Millisecond)
 
 	if ctx.Err() != nil {
 		return
@@ -91,7 +150,7 @@ func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe cons
 
 	var firstPrompt string
 
-	mode := "check"
+	mode := "watch"
 
 	for {
 		sampled := time.Now()
@@ -104,11 +163,12 @@ func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe cons
 		switch {
 		case state == "signed-in":
 			return nil
-		case state == "wait" && firstPrompt == "":
-		case mode != "check" || !securePrompt.MatchString(state):
+		case state == "wait" && mode != "check":
+		case mode == "confirm" || !securePrompt.MatchString(state):
 			return errors.New("skipped")
-		case firstPrompt == "":
+		case mode == "watch":
 			firstPrompt = state
+			mode = "check"
 		case firstPrompt != state:
 			return errors.New("skipped because the login screen changed")
 		default:

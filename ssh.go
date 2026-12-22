@@ -245,7 +245,7 @@ func (vm *machine) verifyGuest(ctx context.Context, client *ssh.Client, phase st
  { test -s "$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist" || test -s /Library/Mago/solid.png; } &&
  test "$(id -u)" = 501 && id -Gn | tr " " "\n" | grep -qx admin &&
  sudo -n -l /sbin/shutdown -h now >/dev/null &&
- sw_vers -productVersion && sysctl -n hw.physicalcpu && sysctl -n hw.logicalcpu &&
+ sw_vers -productVersion && sw_vers -buildVersion && uname -r && sysctl -n hw.physicalcpu && sysctl -n hw.logicalcpu &&
  sysctl -n hw.memsize && defaults read com.apple.universalaccess reduceTransparency`
 
 	if phase == "verify" {
@@ -261,12 +261,21 @@ func (vm *machine) verifyGuest(ctx context.Context, client *ssh.Client, phase st
 		return fmt.Errorf("guest setup check: %w", err)
 	}
 
-	fields := strings.Fields(output.String())
-	if len(fields) != 5 || fields[0] != "26.7.4" || fields[1] != strconv.Itoa(vm.spec.CPUs) || fields[2] != fields[1] || fields[4] != "1" {
+	return vm.verifyConfiguration(output.String())
+}
+
+func (vm *machine) verifyConfiguration(output string) error {
+	fields := strings.Fields(output)
+	if len(fields) != 7 || fields[3] != strconv.Itoa(vm.spec.CPUs) || fields[4] != fields[3] || fields[6] != "1" {
 		return fmt.Errorf("unexpected guest configuration %q", fields)
 	}
 
-	memory, err := strconv.ParseInt(fields[3], 10, 64)
+	selected := vm.state.Installer
+	if fields[0] != selected.Version || fields[1] != selected.Build || fields[2] != "25.6.0" {
+		return fmt.Errorf("installed macOS %s (%s), Darwin %s, expected %s (%s), Darwin 25.6.0", fields[0], fields[1], fields[2], selected.Version, selected.Build)
+	}
+
+	memory, err := strconv.ParseInt(fields[5], 10, 64)
 	delta := memory - int64(vm.spec.Memory)*gib
 
 	if err != nil || delta <= -512<<20 || delta >= 512<<20 {

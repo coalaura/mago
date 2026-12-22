@@ -19,8 +19,14 @@ const (
 	daemonName     = "local.mago.recovery.plist"
 	daemonPath     = daemonDir + "/" + daemonName
 	scriptPath     = "/mago-recovery.sh"
+	versionPath    = "/System/Library/CoreServices/SystemVersion.plist"
 	maxJob         = 64 << 10
 )
+
+type recoveryVersion struct {
+	ProductVersion      string
+	ProductBuildVersion string
+}
 
 // The host reserves the first MiB for GPT. The secondary GPT is appended
 // after we close the volume. Never let a filesystem write escape its slice.
@@ -77,6 +83,24 @@ func addJob(volume *hfsplus.Volume, daemon, script []byte) error {
 
 	if !found {
 		return errors.New("missing boot.efi in Recovery")
+	}
+
+	// Recovery can be older than the full installer. Check its firmware
+	// compatibility before adding any job that could touch the VM disk.
+	version, err := volume.ReadFile(versionPath)
+	if err != nil {
+		return fmt.Errorf("read Recovery version: %w", err)
+	}
+
+	var system recoveryVersion
+
+	_, err = plist.Unmarshal(version, &system)
+	if err != nil {
+		return fmt.Errorf("parse Recovery version: %w", err)
+	}
+
+	if !tahoeVersion.MatchString(system.ProductVersion) || !tahoeBuild.MatchString(system.ProductBuildVersion) {
+		return fmt.Errorf("incompatible Recovery %s (%s), expected Tahoe with a 25G build", system.ProductVersion, system.ProductBuildVersion)
 	}
 
 	jobFiles := []string{scriptPath, daemonPath}

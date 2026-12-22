@@ -23,7 +23,7 @@ type options struct {
 	mounts                                                 []mount
 	temporary, license, clt, stdin, force, json, autoLogin bool
 	cpus, memory, disk                                     int
-	user, resolution                                       string
+	user, resolution, macos                                string
 	timeout                                                time.Duration
 }
 
@@ -219,7 +219,10 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		}
 	}
 
-	add("create", "Install and verify a new VM", cpus(), memory(), screen(), tools(), password(), &cli.BoolFlag{
+	add("create", "Install and verify a new VM", cpus(), memory(), screen(), tools(), password(), &cli.StringFlag{
+		Name:  "macos",
+		Usage: "Exact Tahoe version (e.g. 26.7.5). Defaults to the latest compatible release",
+	}, &cli.BoolFlag{
 		Name:  "watch",
 		Usage: "Show installation in a view-only window",
 	}, &cli.IntFlag{
@@ -305,6 +308,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		memory:     cmd.Int("memory"),
 		disk:       cmd.Int("disk"),
 		user:       cmd.String("user"),
+		macos:      cmd.String("macos"),
 		resolution: cmd.String("resolution"),
 		source:     cmd.String("source"),
 		output:     cmd.String("artifacts"),
@@ -373,6 +377,10 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 	}
 
 	if cmd.Name == "create" {
+		if cmd.IsSet("macos") && !tahoeVersion.MatchString(opts.macos) {
+			return opts, errors.New("--macos requires an exact Tahoe version from 26.6 onward (e.g. 26.7.5)")
+		}
+
 		opts.mode = "windowless"
 
 		if cmd.Bool("watch") {

@@ -73,6 +73,8 @@ func fakeRecovery(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 
+	writeRecoveryVersion(t, volume.(*hfsplus.Volume), "26.6.2", "25G83")
+
 	err = volume.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +150,7 @@ func TestPrivateMedia(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = vm.initialize()
+	err = vm.initialize(bundledInstaller)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +163,11 @@ func TestPrivateMedia(t *testing.T) {
 	recovery := fakeRecovery(t)
 	input := filepath.Join(vm.cache, "BaseSystem.dmg")
 
+	vm.recoveryPath = input
+	vm.packageSHA = digest(fakeInstaller(t))
+
 	writeFixture(t, input, recovery)
-	writeFixture(t, filepath.Join(vm.cache, installerName), fakeInstaller(t))
+	writeFixture(t, filepath.Join(vm.cache, bundledInstaller.filename()), fakeInstaller(t))
 
 	phases := []string{"recovery", "restage", "configure"}
 
@@ -240,6 +245,14 @@ func TestPrivateMedia(t *testing.T) {
 		placeholders := regexp.MustCompile("@[A-Z]+@")
 		if placeholders.Match(data) || !bytes.Contains(data, []byte(job.nonce)) {
 			t.Fatalf("unrendered job %s: %q", phase, placeholders.Find(data))
+		}
+
+		if phase == "configure" && !bytes.Contains(data, []byte(bundledInstaller.Build)) {
+			t.Fatal("account setup did not require the selected build")
+		}
+
+		if phase != "configure" && !bytes.Contains(data, []byte(vm.packageSHA)) {
+			t.Fatal("staging did not check the verified installer digest")
 		}
 
 		if bytes.Contains(data, []byte("diskutil eraseDisk")) != (phase == "recovery") {

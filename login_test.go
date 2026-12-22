@@ -56,6 +56,10 @@ type consoleCase struct {
 	old, replacement, want string
 }
 
+type consoleWatchCase struct {
+	mode, result, stages string
+}
+
 func TestAutoLoginCLI(t *testing.T) {
 	cases := []loginCLICase{
 		{args: "start tahoe"},
@@ -349,5 +353,35 @@ func TestLoginHandshakeDeadline(t *testing.T) {
 	_, err = conn.Read(banner[:])
 	if !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("expected restored handshake deadline: %v", err)
+	}
+}
+
+func TestConsoleWatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX sh")
+	}
+
+	tests := []consoleWatchCase{
+		{"watch", loginPrompt, "ADLKWS"},
+		{"check", "wait", "ADLKW"},
+		{"confirm", "wait", ""},
+	}
+
+	// The first local read sees no prompt. Only watch may sample again.
+	script := strings.Replace(consoleFixtures, "ioreg() {", `ioreg() {
+    if [ "$remaining" = 10 ] || [ "$remaining" = 1 ]; then return 0; fi`, 1)
+	script += string(asset("guest/console.sh"))
+
+	for _, test := range tests {
+		cmd := exec.Command("/bin/sh", "-c", script, "mago", "mago", test.mode, "timing")
+
+		var trace bytes.Buffer
+
+		cmd.Stderr = &trace
+
+		out, err := cmd.Output()
+		if err != nil || strings.TrimSpace(string(out)) != test.result || trace.String() != test.stages {
+			t.Fatalf("%s: %q, stages %q, %v", test.mode, out, trace.String(), err)
+		}
 	}
 }

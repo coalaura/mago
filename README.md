@@ -4,7 +4,7 @@
 	<img alt="mago - a Mac Pro emerging from a magician's hat" src=".github/banner-light.svg">
 </picture>
 
-Run macOS Tahoe (26.7.4) in a local virtual machine, either as an interactive desktop or as a disposable headless build runner.
+Run macOS Tahoe (26.x) in a local virtual machine, either as an interactive desktop or as a disposable headless build runner.
 
 Each release ships as a single standalone executable with [OpenVMM](https://github.com/microsoft/openvmm/tree/ea38b80128a452a59406815d2c9ae8f880e263b8) and all required boot files embedded. Starting an existing VM requires no firmware downloads.
 
@@ -36,7 +36,9 @@ mago create tahoe --accept-license
 mago start tahoe
 ```
 
-`create` downloads and verifies Apple's installer and Recovery image, installs macOS Tahoe 26.7.4 without a guest window by default, creates a local administrator account, verifies two boots and powers off.
+`create` selects the newest compatible public Tahoe installer from Apple, verifies the downloads and installs without a guest window. It creates a local administrator account, verifies two cold boots and powers off.
+
+For a reproducible installation, use `mago create tahoe --macos 26.7.5 --accept-license`. Mago saves the chosen version and build in `mago.json`. Resuming uses the same installer. Starting an existing VM never checks the catalog or upgrades macOS.
 
 New accounts start in Dark Mode with Apple’s solid Blue Violet wallpaper on the desktop and lock screen. You can change both in System Settings. Existing VMs keep their appearance.
 
@@ -101,6 +103,7 @@ Run `mago start tahoe --auto-login` to sign in once. Mago checks the initial log
 - The title bar shows when the window is view-only. You can move or resize it. Mago discards clicks, scrolling and typing during sign-in.
 - Press **Esc** in the window to take control. This cancels a pending login. Once submitted, the password can’t be recalled.
 - Input resumes after confirmation or timeout. Release any held keys or mouse buttons before interacting with the desktop.
+- To diagnose slow sign-in, run `mago --verbose start tahoe --auto-login`. The `Auto-login` lines time the console checks and password submission without printing the password or session ID.
 
 Use this only with a trusted guest. The check assumes a single mago-created account and a US or ABC keyboard layout. If mago cannot recognize the prompt or confirm the login, the VM stays running for manual sign-in. If the password changed, `--password-stdin` supplies a replacement for this boot.
 
@@ -204,9 +207,11 @@ mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /V
 
 ## Storage, cache and recovery
 
+- **Supported releases** must include the Mac Pro board and use Darwin 25.6.0 (25G builds), the kernel supported by the bundled firmware. Betas and other macOS generations are excluded.
+- **Without catalog access**, specify `--macos 26.7.5` or `--macos 26.7.4` to use a built-in installer pin. Missing media still requires a download.
 - **Privacy and layout:** Keep the entire VM directory private. `disk.img` stores guest data, and `.mago/` holds credentials, checkpoints and boot logs. The guest password is protected with DPAPI on Windows and stored in an owner-only file on Linux.
-- **Download cache:** Apple downloads are cached in `.mago/cache/` under the current working directory. Set `MAGO_CACHE` to reuse a shared, verified cache across locations. All Apple media is checked against pinned SHA-256 digests.
-- **Resuming installation:** Repeat the original `create` command to resume an interrupted installation. Mago stops if disk identity or installer handoff state is unclear; keep the logs and original disk when diagnosing issues.
+- **Download cache:** Apple downloads are cached in `.mago/cache/` under the current working directory. Set `MAGO_CACHE` to reuse a shared, verified cache across locations. Installer files are keyed by build. Mago verifies SHA-256 hashes for the complete package or every chunk and checks Apple's signature on new Recovery chunklists.
+- **Resuming installation:** Repeat the original `create` command to resume an interrupted installation. Mago stops if disk identity or installer handoff state is unclear. Keep the logs and original disk when diagnosing issues.
 - **Recovery watchdog:** If the startup job exits before its first message, mago can stop a fresh Recovery boot after verifying the original disk guard and a blank status record. A timeout alone only logs a warning. Check `.mago/logs/` inside the VM directory for details.
 - **Existing 0.2.11 Windows VMs:** Stop the old version and pass its original directory to `mago start --temporary`, keeping the disk in place.
 
@@ -231,6 +236,8 @@ Every CI run and tagged release downloads the six [pinned firmware archives](ass
 ### Testing and releases
 
 Pushes and pull requests test and build both platforms. Each build lists the declared licenses of external Rust dependencies in its job summary.
+
+A daily job checks Apple's public catalog and installer integrity metadata. It flags a newer compatible build for guest testing without downloading the full package. Run the same check locally with `MAGO_CHECK_CATALOG=1 go test -count=1 -v -run '^TestLiveTahoeCatalog$' .` after preparing the boot bundle.
 
 To exercise a real guest, run **Test** manually on the default branch. Use a trusted self-hosted Windows runner labeled `mago-whp` and set `MAGO_TEST_VM` to the absolute path of a stopped test VM.
 

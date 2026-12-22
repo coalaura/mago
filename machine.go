@@ -27,6 +27,8 @@ const alphabet = "abcdefghijkmnpqrstuvwxABCDEFGHJKLMNPQRSTUVWX23456789"
 type config struct {
 	Version    int    `json:"version"`
 	OS         string `json:"os"`
+	MacOS      string `json:"macos,omitempty"`
+	Build      string `json:"build,omitempty"`
 	CPUs       int    `json:"cpus"`
 	Memory     int    `json:"memory"`
 	Disk       int    `json:"disk"`
@@ -44,18 +46,19 @@ type resolution struct {
 }
 
 type checkpoint struct {
-	Phase   string `json:"phase"`
-	ID      string `json:"id"`
-	Guard   string `json:"guard"`
-	FileID  string `json:"file_id"`
-	Resets  int    `json:"resets"`
-	Account string `json:"account"`
-	Tools   bool   `json:"xcode_clt"`
-	Port    int    `json:"ssh_port"`
-	User    string `json:"user"`
-	Disk    int    `json:"disk"`
-	Volume  string `json:"volume,omitempty"`
-	Handoff bool   `json:"installer_handoff,omitempty"`
+	Installer installer `json:"installer,omitzero"`
+	Phase     string    `json:"phase"`
+	ID        string    `json:"id"`
+	Guard     string    `json:"guard"`
+	FileID    string    `json:"file_id"`
+	Resets    int       `json:"resets"`
+	Account   string    `json:"account"`
+	Tools     bool      `json:"xcode_clt"`
+	Port      int       `json:"ssh_port"`
+	User      string    `json:"user"`
+	Disk      int       `json:"disk"`
+	Volume    string    `json:"volume,omitempty"`
+	Handoff   bool      `json:"installer_handoff,omitempty"`
 }
 
 type active struct {
@@ -88,6 +91,7 @@ type machine struct {
 	legacy                       bool
 	password                     string
 	jobScript                    []byte
+	packageSHA, recoveryPath     string
 	work                         string
 }
 
@@ -177,6 +181,19 @@ func (vm *machine) load() error {
 		}
 	}
 
+	// Checkpoints from before release discovery used one fixed installer.
+	if (vm.state.Installer == (installer{}) || vm.state.Installer == legacyInstaller) && vm.spec.MacOS == "" && vm.spec.Build == "" {
+		vm.state.Installer = legacyInstaller
+		vm.spec.MacOS = legacyInstaller.Version
+		vm.spec.Build = legacyInstaller.Build
+	} else if !vm.state.Installer.valid() || vm.spec.MacOS != vm.state.Installer.Version || vm.spec.Build != vm.state.Installer.Build {
+		return errors.New("invalid or changed installer in saved VM configuration")
+	}
+
+	if vm.macos != "" && vm.macos != vm.state.Installer.Version {
+		return fmt.Errorf("installation already pinned to macOS %s", vm.state.Installer.Version)
+	}
+
 	if vm.spec.User != vm.state.User || vm.spec.Disk != vm.state.Disk {
 		return errors.New("account and disk capacity cannot be changed after creation")
 	}
@@ -197,8 +214,18 @@ func (vm *machine) load() error {
 	return vm.spec.validate()
 }
 
-func (vm *machine) initialize() error {
-	spec := vm.overrides(config{Version: 1, OS: "tahoe", CPUs: 4, Memory: 8, Disk: 128, User: "mago", Resolution: "1280x800"})
+func (vm *machine) initialConfig() config {
+	return vm.overrides(config{Version: 1, OS: "tahoe", CPUs: 4, Memory: 8, Disk: 128, User: "mago", Resolution: "1280x800"})
+}
+
+func (vm *machine) initialize(selected installer) error {
+	if !selected.valid() {
+		return errors.New("missing or invalid Tahoe installer")
+	}
+
+	spec := vm.initialConfig()
+	spec.MacOS = selected.Version
+	spec.Build = selected.Build
 
 	err := spec.validate()
 	if err != nil {
@@ -231,7 +258,7 @@ func (vm *machine) initialize() error {
 		}
 	}
 
-	state := checkpoint{Phase: "prepare", ID: uuid(), Guard: uuid(), Account: uuid(), Tools: vm.clt, User: spec.User, Disk: spec.Disk}
+	state := checkpoint{Installer: selected, Phase: "prepare", ID: uuid(), Guard: uuid(), Account: uuid(), Tools: vm.clt, User: spec.User, Disk: spec.Disk}
 
 	err = secureDir(filepath.Dir(vm.key))
 	if err != nil {
@@ -313,6 +340,8 @@ func (vm *machine) adminPassword() (string, error) {
 }
 
 func (vm *machine) own(ctx context.Context) error {
+	var selected installer
+
 	if vm.action == "create" {
 		if vm.legacy {
 			return errors.New("existing legacy machine")
@@ -332,6 +361,23 @@ func (vm *machine) own(ctx context.Context) error {
 		err := checkHost()
 		if err != nil {
 			return err
+		}
+
+		// Resolve before touching an empty directory so a failed lookup is retryable.
+		if !exists(vm.configPath) {
+			if !vm.license {
+				return errors.New("creation requires --accept-license")
+			}
+
+			err = vm.initialConfig().validate()
+			if err != nil {
+				return err
+			}
+
+			selected, err = vm.selectInstaller(ctx)
+			if err != nil {
+				return err
+			}
 		}
 
 		err = os.MkdirAll(vm.dir, 0700)
@@ -398,7 +444,7 @@ func (vm *machine) own(ctx context.Context) error {
 	}
 
 	if vm.action == "create" && !exists(vm.configPath) {
-		err = vm.initialize()
+		err = vm.initialize(selected)
 		if err != nil {
 			return err
 		}

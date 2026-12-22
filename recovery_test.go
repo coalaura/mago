@@ -5,10 +5,26 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-filesystems/hfsplus"
+	"howett.net/plist"
 )
+
+func writeRecoveryVersion(t *testing.T, volume *hfsplus.Volume, version, build string) {
+	t.Helper()
+
+	data, err := plist.Marshal(dict{"ProductVersion": version, "ProductBuildVersion": build}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = volume.WriteFile(versionPath, data, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestRecoveryVolume(t *testing.T) {
 	dir := t.TempDir()
@@ -34,6 +50,20 @@ func TestRecoveryVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	writeRecoveryVersion(t, volume.(*hfsplus.Volume), "27.3", "27D20")
+
+	err = addJob(volume.(*hfsplus.Volume), []byte("job"), []byte("script"))
+	if err == nil || !strings.Contains(err.Error(), "incompatible Recovery") {
+		t.Fatalf("foreign Recovery: %v", err)
+	}
+
+	err = volume.DeleteFile(versionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRecoveryVersion(t, volume.(*hfsplus.Volume), "26.6.2", "25G83")
 
 	err = volume.Close()
 	if err != nil {

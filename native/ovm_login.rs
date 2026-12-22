@@ -12,7 +12,7 @@ const RETURN_KEY: u16 = 28;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 // Allow the supervisor's 20-second SSH probe to finish first.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(25);
-const RELEASE_GRACE: Duration = Duration::from_secs(3);
+const RELEASE_GRACE: Duration = Duration::from_millis(120);
 
 pub(crate) struct Frame([u8; FRAME_SIZE]);
 
@@ -314,7 +314,8 @@ mod tests {
         let end = now + Duration::from_secs(25);
         sender.send(Request::Submit(frame())).unwrap();
         assert!(!gate.poll(end, false, true, true, unexpected_key));
-        assert!(gate.poll(end + Duration::from_secs(3), false, true, true, unexpected_key));
+        assert!(!gate.poll(end + Duration::from_millis(50), false, true, true, unexpected_key));
+        assert!(gate.poll(end + Duration::from_millis(120), false, true, true, unexpected_key));
     }
 
     #[test]

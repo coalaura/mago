@@ -1,6 +1,8 @@
 name: Test
 
 on:
+  schedule:
+    - cron: "23 7 * * *"
   pull_request:
   push:
     branches: ["**"]
@@ -59,7 +61,32 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  catalog:
+    if: github.event_name == 'schedule'
+    name: Check Apple's public Tahoe installer
+    needs: firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: boot-bundle
+          path: assets
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - run: go test -v -count=1 -timeout=90s -run '^TestLiveTahoeCatalog$' .
+        env:
+          MAGO_CHECK_CATALOG: "1"
+
   test:
+    if: github.event_name != 'schedule'
     needs: firmware
     name: Go tests on ${{ matrix.host }}
     runs-on: ${{ matrix.host }}
@@ -102,6 +129,7 @@ jobs:
           for script in tools/*.zsh; do zsh -n "$script"; done
 
   build:
+    if: github.event_name != 'schedule'
     needs: firmware
     name: Build ${{ matrix.os }} amd64
     runs-on: ubuntu-24.04

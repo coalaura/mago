@@ -28,13 +28,12 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 		return errors.New("prior installer handoff has no confirmed reboot, refusing to run it twice. Check .mago/logs")
 	}
 
-	switch vm.state.Phase {
-	case "prepare":
-		err := vm.media(ctx, true)
-		if err != nil {
-			return err
-		}
+	err := vm.prepareMedia(ctx)
+	if err != nil {
+		return err
+	}
 
+	if vm.state.Phase == "prepare" {
 		name := vm.diskPath
 		if !exists(name) {
 			temp := filepath.Join(vm.private, "new.img")
@@ -72,11 +71,6 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 		vm.state.Phase = "recovery"
 
 		err = saveJSON(vm.statePath, vm.state)
-		if err != nil {
-			return err
-		}
-	case "recovery", "configure":
-		err := vm.media(ctx, vm.state.Phase == "recovery")
 		if err != nil {
 			return err
 		}
@@ -120,7 +114,7 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 		}
 	}
 
-	log.Successln(fmt.Sprintf("Installed macOS Tahoe in %s", time.Since(started).Round(time.Second)))
+	log.Successln(fmt.Sprintf("Installed macOS Tahoe %s (%s) in %s", vm.spec.MacOS, vm.spec.Build, time.Since(started).Round(time.Second)))
 
 	if interactive() && !vm.stdin {
 		password, err := vm.adminPassword()
@@ -200,7 +194,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		"USER":   vm.spec.User,
 		"TOKEN":  vm.spec.ID,
 		"NONCE":  nonce,
-		"BUILD":  "25G429",
+		"BUILD":  vm.state.Installer.Build,
 		"STORE":  store,
 		"GUID":   vm.state.Account,
 		"VOLUME": vm.state.Volume,
@@ -222,7 +216,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 	)
 
 	if phase == "recovery" {
-		pkg, err := os.Open(filepath.Join(vm.cache, installerName))
+		pkg, err := os.Open(filepath.Join(vm.cache, vm.state.Installer.filename()))
 		if err != nil {
 			return receipt{}, err
 		}
@@ -247,7 +241,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		}
 
 		fields["PKGSIZE"] = fmt.Sprint(size)
-		fields["PKGHASH"] = packageHash
+		fields["PKGHASH"] = vm.packageSHA
 
 		for pos := int64(0); pos < size; pos += 3 * gib {
 			step := min(3*gib, size-pos)
@@ -314,7 +308,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 
 	log.Subln("Preparing unattended Recovery")
 
-	err = recoveryDisk(ctx, filepath.Join(vm.cache, "BaseSystem.dmg"), filepath.Join(work, "recovery.img"), []byte(command))
+	err = recoveryDisk(ctx, vm.recoveryPath, filepath.Join(work, "recovery.img"), []byte(command))
 	return receipt{nonce, offset}, err
 }
 

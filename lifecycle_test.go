@@ -61,7 +61,7 @@ func TestDirectoryLease(t *testing.T) {
 		t.Fatalf("concurrent lock: %v", err)
 	}
 
-	err = vm.initialize()
+	err = vm.initialize(legacyInstaller)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestPasswordCommand(t *testing.T) {
 
 	vm.password = randomHex(12)
 
-	err = vm.initialize()
+	err = vm.initialize(legacyInstaller)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -80,7 +80,7 @@ func (vm *machine) client(ctx context.Context) error {
 			return encoder.Encode(state)
 		}
 
-		fmt.Printf("%s  macOS Tahoe  %s\n", vm.dir, state.Phase)
+		fmt.Printf("%s  macOS Tahoe %s (%s)  %s\n", vm.dir, vm.spec.MacOS, vm.spec.Build, state.Phase)
 
 		cpus := vm.spec.CPUs
 		memory := vm.spec.Memory
