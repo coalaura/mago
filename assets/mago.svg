@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" stroke-linejoin="round" stroke-linecap="round">
+	<title>mago - a magician's hat</title>
+	<defs>
+		<linearGradient id="velvet">
+			<stop stop-color="#302057"/>
+			<stop offset="0.28" stop-color="#6649ad"/>
+			<stop offset="0.68" stop-color="#443677"/>
+			<stop offset="1" stop-color="#261946"/>
+		</linearGradient>
+		<linearGradient id="brim" x2="0.3" y2="1">
+			<stop stop-color="#e4dcff"/>
+			<stop offset="0.5" stop-color="#ad97ff"/>
+			<stop offset="1" stop-color="#7961cb"/>
+		</linearGradient>
+		<linearGradient id="gold" x2="0.5" y2="1">
+			<stop stop-color="#fff5a8"/>
+			<stop offset="0.6" stop-color="#ffdc55"/>
+			<stop offset="1" stop-color="#ff9e2b"/>
+		</linearGradient>
+	</defs>
+	<g transform="rotate(7 128 118)">
+		<path fill="url(#velvet)" stroke="#9c84e8" stroke-width="8" d="M41 117H215L200 229C197 254 59 254 56 229Z"/>
+		<path fill="#27194e" d="M132 243Q166 238 165 195L199 184L193 226Q191 241 132 243Z"/>
+		<path fill="#987beb" d="M67 195L72 225Q74 231 92 233L88 201Z"/>
+		<path fill="#3fc1ff" d="M44 134H212L204 196Q128 226 52 196Z"/>
+		<path fill="#ab79f8" d="M46 153Q128 181 210 153L204 196Q128 226 52 196Z"/>
+		<path fill="#ff537a" d="M47 162Q128 190 209 162L204 196Q128 226 52 196Z"/>
+		<path fill="#ff903e" d="M48 171Q128 199 208 171L204 196Q128 226 52 196Z"/>
+		<path fill="#ffda53" d="M49 180Q128 208 207 180L204 196Q128 226 52 196Z"/>
+		<path fill="#86dc5b" d="M50 189Q128 217 206 189L204 198Q128 228 52 198Z"/>
+		<path fill="#21153e" opacity="0.22" d="M170 134H212L204 198Q185 206 163 209Z"/>
+		<path fill="none" stroke="#281949" stroke-width="5" d="M52 198Q128 228 204 198"/>
+		<ellipse cx="128" cy="122" rx="121" ry="35" fill="#594393" stroke="#392660" stroke-width="6"/>
+		<ellipse cx="128" cy="116" rx="121" ry="35" fill="url(#brim)" stroke="#b6a3ff" stroke-width="6"/>
+		<ellipse cx="128" cy="116" rx="99" ry="21" fill="#1c1236"/>
+		<path fill="none" stroke="#eee6ff" stroke-width="4" d="M21 123Q33 135 81 141"/>
+	</g>
+	<path fill="url(#gold)" stroke="#e88a16" stroke-width="6" d="M129 7C137 44 143 53 176 62C143 71 137 80 129 120C121 80 115 71 82 62C115 53 121 44 129 7Z"/>
+	<path fill="#fff6bc" d="M129 41Q132 57 146 62Q132 66 129 84Q126 66 112 62Q126 57 129 41Z"/>
+	<path fill="#ac92ff" d="M209 24Q215 51 235 56Q215 61 209 88Q203 61 183 56Q203 51 209 24Z"/>
+	<path fill="#ffc146" d="M51 19Q55 39 70 43Q55 47 51 67Q47 47 32 43Q47 39 51 19Z"/>
+</svg>

@@ -1,6 +1,7 @@
 * text=auto eol=lf
 *.efi binary
 *.EFI binary
+*.ico binary
 *.PLS binary
 *.PNG binary
 *.aml binary
