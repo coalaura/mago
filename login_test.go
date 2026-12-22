@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,5 +263,91 @@ func TestTahoeConsoleProbe(t *testing.T) {
 		if err != nil || strings.TrimSpace(string(out)) != test.want {
 			t.Errorf("%s: got %q, %v, want %s", test.old, out, err, test.want)
 		}
+	}
+}
+
+func TestLoginBannerWait(t *testing.T) {
+	now := time.Now()
+	session := monitor{began: now, vm: &machine{}}
+
+	if session.loginBannerWait(now) != 0 {
+		t.Fatal("normal startup should have no extra read deadline")
+	}
+
+	session.vm.autoLogin = true
+
+	if session.loginBannerWait(now) != 600*time.Millisecond {
+		t.Fatal("expected quick probes during early sign-in")
+	}
+
+	if session.loginBannerWait(now.Add(30*time.Second)) != 0 {
+		t.Fatal("quick probes should end after 30 seconds")
+	}
+
+	session.stopping = now
+	if session.loginBannerWait(now) != 0 {
+		t.Fatal("shutdown must allow the full handshake timeout")
+	}
+}
+
+// A forwarded TCP port can be open before sshd is ready to speak.
+func TestSilentLoginPort(t *testing.T) {
+	vm := newMachine(options{dir: t.TempDir(), action: "start", autoLogin: true})
+	vm.spec = testConfig()
+
+	err := secureDir(filepath.Dir(vm.key))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = vm.createCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer listener.Close()
+
+	vm.live.Port = listener.Addr().(*net.TCPAddr).Port
+
+	started := time.Now()
+	_, err = vm.dialSSH(t.Context(), false, 100*time.Millisecond)
+
+	if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(started) >= 3*time.Second {
+		t.Fatalf("silent SSH forward did not time out promptly: %v", err)
+	}
+}
+
+// A slow key exchange must retain the full budget once sshd responds.
+func TestLoginHandshakeDeadline(t *testing.T) {
+	reader, writer := net.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+
+	// An expired handshake deadline makes its restoration observable
+	// without sleeping or depending on scheduler timing.
+	conn := bannerConn{Conn: reader, handshakeDeadline: time.Now().Add(-time.Second)}
+
+	err := reader.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go writer.Write([]byte("SSH-2"))
+
+	var banner [4]byte
+
+	_, err = io.ReadFull(&conn, banner[:])
+	if err != nil || string(banner[:]) != "SSH-" {
+		t.Fatalf("reading SSH banner: %q, %v", banner, err)
+	}
+
+	_, err = conn.Read(banner[:])
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected restored handshake deadline: %v", err)
 	}
 }

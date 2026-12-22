@@ -53,7 +53,7 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 		return strings.TrimSpace(output.String()), err
 	}
 
-	err := vm.loginOnce(ctx, input, probe, 600*time.Millisecond)
+	err := vm.loginOnce(ctx, input, probe, 200*time.Millisecond)
 
 	if ctx.Err() != nil {
 		return
@@ -71,6 +71,7 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 // Require the same secure prompt twice. After one submission we only
 // observe the console owner, even if the password was rejected.
 func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe consoleProbe, interval time.Duration) error {
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 
@@ -116,6 +117,7 @@ func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe cons
 				return err
 			}
 
+			debug("Auto-login submitted %s after starting console checks", time.Since(started).Round(time.Millisecond))
 			mode = "confirm"
 			firstPrompt = ""
 		}

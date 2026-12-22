@@ -72,14 +72,27 @@ cp "$v/SETUP.PLS" "$prefs/com.apple.SetupAssistant.plist"
 cp "$v/UI.PLS" "$prefs/com.apple.universalaccess.plist"
 cp "$v/REGION.PLS" "$prefs/.GlobalPreferences.plist"
 cp "$v/INPUT.PLS" "$prefs/com.apple.HIToolbox.plist"
+cp "$v/ADLIB.PLS" "$prefs/com.apple.AdLib.plist"
+
+# Seed the account before WallpaperAgent creates its first display and space.
+store="$home/Library/Application Support/com.apple.wallpaper/Store"
+mkdir -p "$store"
+cp "$v/INDEX.PLS" "$store/Index.plist"
 chown -R 501:20 "$home"
-mkdir -p "$data/Library/LaunchAgents" "$data/Library/LaunchDaemons" "$data/Library/Preferences"
+
+# Before first sign-in Tahoe reads a separate, private per-account export.
+# Use the installed system's solid swatch. wallpaperexportd owns later updates.
+export_dir="$db/Wallpapers/@GUID@"
+mkdir -p "$export_dir"
+chown 0:0 "$db/Wallpapers" "$export_dir"
+chmod 700 "$db/Wallpapers" "$export_dir"
+copy_root "$system/System/Library/Desktop Pictures/Solid Colors/Blue Violet.png" "$export_dir/Wallpaper.png" 600
+copy_root "$v/META.PLS" "$export_dir/Metadata.plist" 600
+
+mkdir -p "$data/Library/LaunchDaemons" "$data/Library/Preferences"
 copy_root "$v/DIAG.PLS" "$data/Library/Preferences/com.apple.SubmitDiagInfo.plist" 644
-copy_root "$v/SOLID.PNG" "$base/solid.png" 644
-copy_root "$v/LOGIN" "$base/login.sh" 755
 copy_root "$v/SSH" "$base/ssh.sh" 755
 copy_root "$v/SSHD.CFG" "$base/sshd.conf" 644
-copy_root "$v/AGENT.PLS" "$data/Library/LaunchAgents/local.mago.login.plist" 644
 copy_root "$v/DAEMON.PLS" "$data/Library/LaunchDaemons/local.mago.ssh.plist" 644
 mkdir -p "$data/private/etc/sudoers.d"
 copy_root "$v/STOP" "$data/private/etc/sudoers.d/mago" 440

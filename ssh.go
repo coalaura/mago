@@ -23,7 +23,30 @@ import (
 	"golang.org/x/term"
 )
 
+// OpenVMM accepts loopback connections before the guest starts sshd. Early
+// probes use a short read deadline until the first byte of the SSH banner.
+type bannerConn struct {
+	net.Conn
+	handshakeDeadline time.Time
+}
+
 var invalidAlias = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+func (conn *bannerConn) Read(buffer []byte) (int, error) {
+	count, err := conn.Conn.Read(buffer)
+	if count <= 0 || conn.handshakeDeadline.IsZero() {
+		return count, err
+	}
+
+	resetErr := conn.SetReadDeadline(conn.handshakeDeadline)
+	if resetErr != nil {
+		return count, resetErr
+	}
+
+	conn.handshakeDeadline = time.Time{}
+
+	return count, err
+}
 
 func (vm *machine) alias() string {
 	return "mago-" + invalidAlias.ReplaceAllString(filepath.Base(vm.dir), "-")
@@ -49,6 +72,10 @@ func (vm *machine) sshConfig() error {
 }
 
 func (vm *machine) connect(ctx context.Context, enroll bool) (*ssh.Client, error) {
+	return vm.dialSSH(ctx, enroll, 0)
+}
+
+func (vm *machine) dialSSH(ctx context.Context, enroll bool, bannerWait time.Duration) (*ssh.Client, error) {
 	signer, err := keySigner(vm.key)
 	if err != nil {
 		return nil, err
@@ -89,7 +116,24 @@ func (vm *machine) connect(ctx context.Context, enroll bool) (*ssh.Client, error
 		deadline = limit
 	}
 
-	socket.SetDeadline(deadline)
+	err = socket.SetDeadline(deadline)
+	if err != nil {
+		socket.Close()
+
+		return nil, err
+	}
+
+	bannerDeadline := time.Now().Add(bannerWait)
+	if bannerWait > 0 && bannerDeadline.Before(deadline) {
+		err = socket.SetReadDeadline(bannerDeadline)
+		if err != nil {
+			socket.Close()
+
+			return nil, err
+		}
+
+		socket = &bannerConn{Conn: socket, handshakeDeadline: deadline}
+	}
 
 	conn, channels, requests, err := ssh.NewClientConn(socket, address, settings)
 	if err != nil {
@@ -197,7 +241,8 @@ func (vm *machine) interactiveSSH(ctx context.Context) error {
 }
 
 func (vm *machine) verifyGuest(ctx context.Context, client *ssh.Client, phase string) error {
-	command := `test -f /var/db/.AppleSetupDone && test -w "$HOME" && test -s /Library/Mago/solid.png &&
+	command := `test -f /var/db/.AppleSetupDone && test -w "$HOME" &&
+ { test -s "$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist" || test -s /Library/Mago/solid.png; } &&
  test "$(id -u)" = 501 && id -Gn | tr " " "\n" | grep -qx admin &&
  sudo -n -l /sbin/shutdown -h now >/dev/null &&
  sw_vers -productVersion && sysctl -n hw.physicalcpu && sysctl -n hw.logicalcpu &&

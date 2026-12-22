@@ -44,7 +44,7 @@ def local_files():
         "amd/EFI/OC/Kexts/OvmMce.kext/Contents/Info.plist": "assets/mce.plist",
         "THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
     }
-    for pattern in ("guest/*.sh", "guest/sshd.conf", "assets/*.PLS", "assets/SOLID.PNG"):
+    for pattern in ("guest/*.sh", "guest/sshd.conf", "assets/*.PLS"):
         for path in ROOT.glob(pattern):
             name = path.relative_to(ROOT).as_posix()
             files[name] = name

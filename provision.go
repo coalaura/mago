@@ -270,7 +270,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 			return receipt{}, errors.New("no installed APFS container")
 		}
 
-		assets := []string{"SETUP.PLS", "UI.PLS", "REGION.PLS", "INPUT.PLS", "DIAG.PLS", "SOLID.PNG", "DAEMON.PLS", "AGENT.PLS"}
+		assets := []string{"SETUP.PLS", "UI.PLS", "REGION.PLS", "INPUT.PLS", "DIAG.PLS", "ADLIB.PLS", "DAEMON.PLS"}
 
 		for _, name := range assets {
 			files[name] = asset("assets/" + name)
@@ -296,7 +296,11 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		files["STOP"] = []byte(vm.spec.User + " ALL=(root) NOPASSWD: /sbin/shutdown -h now\n")
 		files["SSH"] = []byte(render("ssh.sh"))
 		files["SSHD.CFG"] = []byte(render("sshd.conf"))
-		files["LOGIN"] = []byte(render("login.sh"))
+
+		err = wallpaperFiles(files, time.Now().UTC())
+		if err != nil {
+			return receipt{}, fmt.Errorf("prepare desktop appearance: %w", err)
+		}
 
 		script = render("store.sh") + render("configure.sh")
 	}

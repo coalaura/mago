@@ -38,6 +38,8 @@ mago start tahoe
 
 `create` downloads and verifies Apple's installer and Recovery image, installs macOS Tahoe 26.7.4 without a guest window by default, creates a local administrator account, verifies two boots and powers off.
 
+New accounts start in Dark Mode with Apple’s solid Blue Violet wallpaper on the desktop and lock screen. You can change both in System Settings. Existing VMs keep their appearance.
+
 - Add `--xcode-clt` to install and verify Apple's Command Line Tools during setup.
 - Add `--watch` to observe installation in a view-only window. You can resize or close the window while setup continues. It ignores guest input and reopens after each reboot.
 - Use `mago password tahoe` to see the saved login password again. On Windows, run it under the account that created the VM. Changing the password inside macOS leaves the saved copy unchanged.
@@ -210,7 +212,7 @@ mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /V
 
 ## Building from source
 
-Build on Linux with the toolchain configured in [CI](.github/workflows/ci.yml). The Linux target needs `libpipewire-0.3-dev` at build time. The executable loads PipeWire only for host playback. The native build verifies the pinned OpenVMM, Reims and metal2vulkan source archives, applies the patches under `native/` and links the renderer into the Go executable. It packages the matching x86-64 drivers from the verified Reims archive in `assets/gpu.zip`. Plain `go build` produces a development supervisor without an embedded hypervisor. Both default to version `dev`.
+Build on Linux with the toolchain configured in [CI](.github/workflows/ci.yml). Linux builds need the PipeWire, X11, Wayland, EGL and libdecor development packages listed in CI. The executable loads PipeWire only for host playback. The native build verifies the pinned OpenVMM, Reims and metal2vulkan source archives, applies the patches under `native/` and links the renderer into the Go executable. It packages the matching x86-64 drivers from the verified Reims archive in `assets/gpu.zip`. Plain `go build` produces a development supervisor without an embedded hypervisor. Both default to version `dev`.
 
 ```sh
 python3 tools/pack.py --download

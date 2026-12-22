@@ -142,7 +142,11 @@ jobs:
             packages+=(g++-mingw-w64-x86-64-posix)
             rustup target add x86_64-pc-windows-gnu --toolchain "$RUSTUP_TOOLCHAIN"
           else
-            packages+=(libpipewire-0.3-dev xvfb xauth xdotool libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl-dev)
+            # Reims checks the SDL build for both display backends and libdecor.
+            packages+=(libpipewire-0.3-dev xvfb xauth xdotool
+              libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev
+              libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev
+              libdrm-dev libgbm-dev libgl-dev)
           fi
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends "${packages[@]}"

@@ -64,6 +64,16 @@ var (
 	}
 )
 
+// Only probe quickly during the first part of an automatic desktop login.
+// Slow hosts and shutdown requests retain the full connection budget.
+func (session *monitor) loginBannerWait(now time.Time) time.Duration {
+	if session.vm.autoLogin && session.stopping.IsZero() && now.Sub(session.began) < 30*time.Second {
+		return 600 * time.Millisecond
+	}
+
+	return 0
+}
+
 // A graphics fallback can restart the VM. Leave credentials untouched until
 // the accelerator is ready, then share one password override with both steps.
 func (vm *machine) setupGuest(ctx context.Context, client *ssh.Client, gpu bool, work string, desktop io.Writer) error {
@@ -184,7 +194,10 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			if attempt.err != nil {
 				debug("Waiting for SSH: %v", attempt.err)
 
-				session.nextTry = time.Now().Add(time.Second)
+				now := time.Now()
+				if session.loginBannerWait(now) == 0 {
+					session.nextTry = now.Add(time.Second)
+				}
 
 				continue
 			}
@@ -204,6 +217,10 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 
 			if stopRequested || ctx.Err() != nil {
 				continue
+			}
+
+			if !session.connected && child.login != nil {
+				debug("SSH identity verified at %s", time.Since(session.began).Round(time.Millisecond))
 			}
 
 			if !session.connected && (vm.live.SharedGPU || len(vm.mounts) != 0 || child.login != nil) {
@@ -392,8 +409,10 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				} else {
 					pending = true
 
+					bannerWait := session.loginBannerWait(now)
+
 					go func() {
-						connection, err := vm.connect(lifetime, phase == "verify")
+						connection, err := vm.dialSSH(lifetime, phase == "verify", bannerWait)
 
 						select {
 						case attempts <- login{client: connection, err: err}:
