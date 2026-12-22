@@ -101,7 +101,7 @@ The native desktop tries [Reims](https://github.com/steelbrain/reims-vgpu) by de
 | `--gpu shared` | Require shared graphics. Fail before starting a job if the guest cannot register the accelerator. |
 | `--gpu off` | Use the original display path. Skip Vulkan and the Reims drivers. |
 
-`run` and `start --headless` default to off. Either accepts an explicit GPU request. VNC, installation, and provisioning keep their original display paths. Shared graphics uses one PCIe port, leaving room for 30 mounts.
+`run` and `start --headless` default to off. Either accepts an explicit GPU request. VNC, installation, and provisioning keep their original display paths.
 
 Try the new path with a disposable disk first. The second command compiles a Metal shader and verifies its results using the guest Command Line Tools.
 
@@ -115,6 +115,21 @@ mago run tahoe --gpu shared --source tools -- /bin/sh test-gpu.sh
 - Reims loads guest kernel extensions and installs its Metal bundle, helper and video preferences inside macOS. Those changes persist on a normal boot. `--gpu off` skips injection for that boot and leaves any installed files in place.
 - If the driver fails to register after SSH connects, auto mode requests a clean shutdown and retries once without Reims, before mounting shares or running a job. It never retries a panic, a failed shutdown or a started job.
 - Check `.mago/logs/<boot>/gpu-probe/openvmm.log` for the host probe and `openvmm.log` in the boot directory for the guest driver and display handoff. Look for `MAGO-GPU` lines.
+
+### Audio
+
+Mago presents a stereo VirtIO Sound device to macOS. It uses the guest's built-in driver and never opens a microphone.
+
+| Option | Behavior |
+| --- | --- |
+| `--audio auto` | Default. Play on the host for a native desktop. Use silent playback for headless, VNC and `run`. |
+| `--audio host` | Play through the default Windows (WASAPI) or Linux (PipeWire) output. |
+| `--audio silent` | Keep the guest audio clock running without opening a host device. |
+| `--audio off` | Omit the device for this boot. Some media players need an audio device even when muted. |
+
+If host output is unavailable, the guest continues playing silently. Mago retries while audio is playing. Check `MAGO-AUDIO` in `.mago/logs/<boot>/openvmm.log` for the active backend or fallback.
+
+To test a stopped VM, run `mago run tahoe --audio host -- /usr/bin/afplay /System/Library/Sounds/Glass.aiff`.
 
 ### SSH access
 
@@ -169,6 +184,7 @@ mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /V
 
 **Host changes survive `--temporary` and `run`.** Share only trusted, dedicated directories. Live shares expose the whole tree, including hidden files. Keep secrets, nested VMs and other mounts outside it. Use `--source` for an isolated, writable copy.
 
+- Each share needs one of 31 PCIe ports. Sound and shared graphics use one each, leaving 29 for shares when both are enabled.
 - Paths resolve from your working directory. Use distinct, non-overlapping local folders without commas. Names start with a lowercase letter and allow lowercase letters, digits, `-` and `_` (24 characters total).
 - Shares last one boot. After SSH authentication, mago uses the saved guest password for `sudo` and checks each mount before reporting readiness or starting a job. If the password changed, pass `--password-stdin`. A failed mount stops the boot without running the job.
 - VirtioFS needs guest PCIe discovery and Apple's VirtioFS driver. Linux hosts require kernel 5.6 or newer. Host permissions still apply, and Windows files have limited Unix permission support.
@@ -183,7 +199,7 @@ mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /V
 
 ## Building from source
 
-Build on Linux with the toolchain configured in [CI](.github/workflows/ci.yml). The native build verifies the pinned OpenVMM, Reims and metal2vulkan source archives, applies the patches under `native/` and links the renderer into the Go executable. It packages the matching x86-64 drivers from the verified Reims archive in `assets/gpu.zip`. Plain `go build` produces a development supervisor without an embedded hypervisor. Both default to version `dev`.
+Build on Linux with the toolchain configured in [CI](.github/workflows/ci.yml). The Linux target needs `libpipewire-0.3-dev` at build time. The executable loads PipeWire only for host playback. The native build verifies the pinned OpenVMM, Reims and metal2vulkan source archives, applies the patches under `native/` and links the renderer into the Go executable. It packages the matching x86-64 drivers from the verified Reims archive in `assets/gpu.zip`. Plain `go build` produces a development supervisor without an embedded hypervisor. Both default to version `dev`.
 
 ```sh
 python3 tools/pack.py --download
@@ -207,7 +223,7 @@ To exercise a real guest, run **Test** manually on the default branch. Use a tru
 
 | Option | Guest checks |
 | --- | --- |
-| `guest` | Start, wait, SSH, stop, disposable disk isolation, exit codes, workspace and artifact transfer. No live mounts required. |
+| `guest` | Start, wait, SSH, silent audio playback, stop, disposable disk isolation, exit codes, workspace and artifact transfer. No live mounts required. |
 | `gpu` | Shared GPU with Metal shader compilation, dispatch and readback. Requires a Vulkan driver and guest Command Line Tools. |
 | `virtiofs` | Live read-only and writable shares in `start` and `run`. Requires existing Network Volumes access for the guest SSH service. |
 

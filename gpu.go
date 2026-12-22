@@ -161,10 +161,10 @@ func gpuLabel(name string) string {
 
 // A rejected device never gets access to the VM disk. Each probe receives
 // its own firmware image, log and process, including the fallback attempt.
-func chooseGraphics(ctx context.Context, policy, work string, mounts int, check func() error, probe hardwareProbe) (string, sharedGraphics, error) {
+func chooseGraphics(ctx context.Context, policy, work string, ports int, check func() error, probe hardwareProbe) (string, sharedGraphics, error) {
 	if policy == "auto" || policy == "shared" {
 		path := filepath.Join(work, "gpu-probe")
-		vendor, gpu, err := probeSharedGraphics(ctx, path, mounts, check, probe)
+		vendor, gpu, err := probeSharedGraphics(ctx, path, ports, check, probe)
 
 		if ctx.Err() != nil {
 			return "", sharedGraphics{}, ctx.Err()
@@ -189,9 +189,9 @@ func chooseGraphics(ctx context.Context, policy, work string, mounts int, check 
 	return vendor, sharedGraphics{}, err
 }
 
-func probeSharedGraphics(ctx context.Context, path string, mounts int, check func() error, probe hardwareProbe) (string, sharedGraphics, error) {
-	if mounts >= maxShares {
-		return "", sharedGraphics{}, fmt.Errorf("shared graphics supports at most %d mounts", maxShares-1)
+func probeSharedGraphics(ctx context.Context, path string, ports int, check func() error, probe hardwareProbe) (string, sharedGraphics, error) {
+	if ports >= maxShares {
+		return "", sharedGraphics{}, errors.New("no PCIe port left for shared graphics, remove one mount")
 	}
 
 	err := check()

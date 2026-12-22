@@ -95,6 +95,10 @@ func (vm *machine) client(ctx context.Context) error {
 
 			fmt.Printf("Running  %s  %s  temporary=%t\n", session.Action, session.Mode, session.Temporary)
 
+			if session.Audio != "" {
+				fmt.Println("Audio  " + audioLabel(session.Audio))
+			}
+
 			if session.SharedGPU {
 				fmt.Println("GPU  shared  " + gpuLabel(session.HostGPU))
 			}
@@ -252,4 +256,12 @@ func loopbackPort(preferred int) (int, error) {
 	defer listener.Close()
 
 	return listener.Addr().(*net.TCPAddr).Port, nil
+}
+
+func audioLabel(mode string) string {
+	if mode == "host" {
+		return "host playback with silent fallback"
+	}
+
+	return "silent"
 }

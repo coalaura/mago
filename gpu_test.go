@@ -217,8 +217,8 @@ func TestGPUDevices(t *testing.T) {
 		{Name: "out", Path: "b", Writable: true},
 	}
 
-	ports := attachPorts(nil, len(shares), "1920x1080")
-	args := attachDevices(nil, shares, "1920x1080")
+	ports := attachPorts(nil, len(shares), "1920x1080", "")
+	args := attachDevices(nil, shares, "1920x1080", "")
 
 	if !slices.Equal(ports, args[:len(ports)]) || strings.Count(strings.Join(args, " "), "--pcie-root-complex") != 1 {
 		t.Fatal(args)

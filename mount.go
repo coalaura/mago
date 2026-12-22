@@ -252,8 +252,8 @@ func mountDirectory(dir string) (string, error) {
 }
 
 // Probe the same root and ports without exporting any host directories.
-func attachPorts(args []string, count int, gpuMode string) []string {
-	if count == 0 && gpuMode == "" {
+func attachPorts(args []string, count int, gpuMode, audio string) []string {
+	if count == 0 && gpuMode == "" && audio == "" {
 		return args
 	}
 
@@ -273,6 +273,16 @@ func attachPorts(args []string, count int, gpuMode string) []string {
 		args = append(args, "--pcie-root-port", fmt.Sprintf("mago:gpu,addr=%d", gpuSlot), "--ovm-gpu", gpuMode)
 	}
 
+	if audio != "" {
+		audioSlot := gpuSlot
+
+		if gpuMode != "" {
+			audioSlot--
+		}
+
+		args = append(args, "--pcie-root-port", fmt.Sprintf("mago:audio,addr=%d", audioSlot), "--ovm-audio", audio)
+	}
+
 	for index := range count {
 		args = append(args, "--pcie-root-port", fmt.Sprintf("mago:fs%d,addr=%d", index, index+1))
 	}
@@ -282,8 +292,8 @@ func attachPorts(args []string, count int, gpuMode string) []string {
 
 // The default bus differs between hosts. Use standard PCIe on both so the
 // guest can discover these devices without a Hyper-V virtual PCI driver.
-func attachDevices(args []string, mounts []mount, gpuMode string) []string {
-	args = attachPorts(args, len(mounts), gpuMode)
+func attachDevices(args []string, mounts []mount, gpuMode, audio string) []string {
+	args = attachPorts(args, len(mounts), gpuMode, audio)
 
 	for index, share := range mounts {
 		port := fmt.Sprintf("fs%d", index)

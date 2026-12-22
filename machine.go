@@ -63,6 +63,7 @@ type active struct {
 	Action     string  `json:"action"`
 	Phase      string  `json:"phase"`
 	Mode       string  `json:"mode"`
+	Audio      string  `json:"audio,omitempty"`
 	SharedGPU  bool    `json:"shared_gpu,omitempty"`
 	HostGPU    string  `json:"host_gpu,omitempty"`
 	Port       int     `json:"ssh_port"`

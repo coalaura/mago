@@ -35,7 +35,7 @@ func patchMountACPI(acpi dict) {
 
 	for _, device := range mountDevices {
 		patches = append(patches, dict{
-			"Comment":        "VirtioFS " + device.name + " to " + device.alias,
+			"Comment":        "PCIe " + device.name + " to " + device.alias,
 			"Enabled":        true,
 			"TableSignature": []byte("SSDT"),
 			"OemTableId":     []byte(pciTableID),
@@ -88,7 +88,7 @@ func restrictHyperVRoot(files map[string][]byte) error {
 
 // Capture.decode checks each supplied table's length and checksum. Match
 // exactly one MCFG allocation and the two scoped renames before guest boot.
-func validatePCI(tables []Table, shares bool) error {
+func validatePCI(tables []Table, pcie bool) error {
 	var (
 		mcfg bool
 		root bool
@@ -99,7 +99,7 @@ func validatePCI(tables []Table, shares bool) error {
 
 		switch table.Name {
 		case "MCFG":
-			if !shares || mcfg || len(data) != 60 {
+			if !pcie || mcfg || len(data) != 60 {
 				return errors.New("unexpected PCIe configuration table")
 			}
 
@@ -109,17 +109,17 @@ func validatePCI(tables []Table, shares bool) error {
 
 			validBase := base != 0 && base%(1<<20) == 0 && base <= highestECAMBase
 			if !validBase || little.Uint16(data[52:54]) != 0 || data[54] != mountBus || data[55] != mountBus+maxShares {
-				return errors.New("unexpected VirtioFS PCIe bus range or ECAM address")
+				return errors.New("unexpected PCIe bus range or ECAM address")
 			}
 
 			mcfg = true
 		case "SSDT":
-			if !shares || len(data) < 36 || string(data[16:24]) != pciTableID || !bytes.Contains(data[36:], []byte("PCI0")) {
+			if !pcie || len(data) < 36 || string(data[16:24]) != pciTableID || !bytes.Contains(data[36:], []byte("PCI0")) {
 				continue
 			}
 
 			if root {
-				return errors.New("multiple VirtioFS PCIe root tables")
+				return errors.New("multiple PCIe root tables")
 			}
 
 			for _, device := range mountDevices {
@@ -132,8 +132,8 @@ func validatePCI(tables []Table, shares bool) error {
 		}
 	}
 
-	if shares && (!mcfg || !root) {
-		return errors.New("missing VirtioFS PCIe configuration or root table")
+	if pcie && (!mcfg || !root) {
+		return errors.New("missing PCIe configuration or root table")
 	}
 
 	return nil

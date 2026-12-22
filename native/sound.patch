@@ -1,0 +1,101 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4803,6 +4803,24 @@
+  "reims-vgpu",
+  "reims-vgpu-graphics",
+  "sparse_mmap",
++ "vm_resource",
++ "vmcore",
++]
++
++[[package]]
++name = "mago_sound"
++version = "0.0.0"
++dependencies = [
++ "anyhow",
++ "cc",
++ "futures",
++ "guestmem",
++ "inspect",
++ "mesh",
++ "pal_async",
++ "pal_event",
++ "task_control",
++ "virtio",
+  "vm_resource",
+  "vmcore",
+ ]
+@@ -6564,6 +6582,7 @@
+  "inspect",
+  "inspect_proto",
+  "mago_gpu",
++ "mago_sound",
+  "memory_range",
+  "mesh",
+  "mesh_process",
+diff --git a/openvmm/openvmm_entry/Cargo.toml b/openvmm/openvmm_entry/Cargo.toml
+--- a/openvmm/openvmm_entry/Cargo.toml
++++ b/openvmm/openvmm_entry/Cargo.toml
+@@ -14,6 +14,7 @@
+ ttrpc = []
+
+ [dependencies]
++mago_sound = { path = "../../vm/devices/mago_sound" }
+ mago_gpu = { path = "../../vm/devices/mago_gpu" }
+ minifb = { version = "=0.28.0", default-features = false, features = ["x11"] }
+ chipset_resources.workspace = true
+diff --git a/openvmm/openvmm_entry/src/cli_args.rs b/openvmm/openvmm_entry/src/cli_args.rs
+--- a/openvmm/openvmm_entry/src/cli_args.rs
++++ b/openvmm/openvmm_entry/src/cli_args.rs
+@@ -697,6 +697,10 @@
+     /// Shared graphics display mode
+     #[clap(long, hide = true)]
+     pub ovm_gpu: Option<String>,
++
++    /// VirtIO Sound output attached to the named audio port.
++    #[clap(long, hide = true, value_parser = ["host", "silent"])]
++    pub ovm_audio: Option<String>,
+
+     /// support a graphics device in vtl2
+     #[clap(long, requires("vtl2"), conflicts_with("gfx"))]
+diff --git a/openvmm/openvmm_entry/src/lib.rs b/openvmm/openvmm_entry/src/lib.rs
+--- a/openvmm/openvmm_entry/src/lib.rs
++++ b/openvmm/openvmm_entry/src/lib.rs
+@@ -2067,6 +2067,14 @@
+         }
+     }
+
++    if let Some(mode) = &opt.ovm_audio {
++        let sound = mago_sound::Sound { silent: mode == "silent" };
++        pcie_devices.push(PcieDeviceConfig {
++            port_name: "audio".into(),
++            resource: VirtioPciDeviceHandle(sound.into_resource()).into_resource(),
++        });
++    }
++
+     if opt.virtio_rng {
+         let resource: Resource<VirtioDeviceHandle> =
+             virtio_resources::rng::VirtioRngHandle.into_resource();
+diff --git a/vm/devices/virtio/virtio/src/transport/pci.rs b/vm/devices/virtio/virtio/src/transport/pci.rs
+--- a/vm/devices/virtio/virtio/src/transport/pci.rs
++++ b/vm/devices/virtio/virtio/src/transport/pci.rs
+@@ -130,6 +130,7 @@
+             ClassCode::SIMPLE_COMMUNICATION_CONTROLLER,
+             Subclass::SIMPLE_COMMUNICATION_CONTROLLER_OTHER,
+         ),
++        VirtioDeviceType::SOUND => (ClassCode::MULTIMEDIA_CONTROLLER, Subclass(0x01)),
+         VirtioDeviceType::RTC => (
+             ClassCode::BASE_SYSTEM_PERIPHERAL,
+             Subclass::BASE_SYSTEM_PERIPHERAL_RTC,
+diff --git a/vm/devices/virtio/virtio_spec/src/lib.rs b/vm/devices/virtio/virtio_spec/src/lib.rs
+--- a/vm/devices/virtio/virtio_spec/src/lib.rs
++++ b/vm/devices/virtio/virtio_spec/src/lib.rs
+@@ -122,6 +122,7 @@
+         RTC = 17,
+         VSOCK = 19,
+         MEM = 24,
++        SOUND = 25,
+         FS = 26,
+         PMEM = 27,
+     }

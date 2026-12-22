@@ -76,6 +76,11 @@ try {
             throw 'Unexpected owner, disk or readiness state'
         }
 
+        if ($state.active.audio -ne 'silent') {
+            throw 'Expected a silent guest audio device for headless startup'
+        }
+
+        Invoke-MagoCheck ssh $VM '/usr/bin/afplay /System/Library/Sounds/Glass.aiff'
         Invoke-MagoCheck ssh $VM "sw_vers && touch $marker && test -f $marker"
 
         if ($VirtioFS) {

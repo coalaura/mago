@@ -80,7 +80,7 @@ func TestMountFirmwareScope(t *testing.T) {
 
 	for _, vendor := range vendors {
 		for _, mode := range modes {
-			settings := firmware{vendor: vendor, mode: mode, shares: true}
+			settings := firmware{vendor: vendor, mode: mode, pcie: true}
 			spec := testConfig()
 
 			files, err := efiFiles(spec, settings)
@@ -127,7 +127,7 @@ func TestMountFirmwareScope(t *testing.T) {
 				}
 			}
 
-			settings.shares = false
+			settings.pcie = false
 
 			normal, err := efiFiles(spec, settings)
 			if err != nil {

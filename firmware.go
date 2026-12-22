@@ -25,7 +25,7 @@ type firmware struct {
 	vendor   string
 	mode     string
 	recovery bool
-	shares   bool
+	pcie     bool
 	gpu      sharedGraphics
 }
 
@@ -155,7 +155,7 @@ func firmwareProfile(spec config, settings firmware) ([]byte, error) {
 		settings.gpu.configure(profile, kernel, headless)
 	}
 
-	if settings.shares || settings.gpu.enabled {
+	if settings.pcie || settings.gpu.enabled {
 		patchMountACPI(acpi)
 	}
 
@@ -215,7 +215,7 @@ func efiFiles(spec config, settings firmware) (map[string][]byte, error) {
 		}
 	}
 
-	if settings.shares || settings.gpu.enabled {
+	if settings.pcie || settings.gpu.enabled {
 		err = restrictHyperVRoot(files)
 		if err != nil {
 			return nil, err
@@ -267,7 +267,7 @@ func stageEFI(ctx context.Context, directory string, spec config, settings firmw
 	return err
 }
 
-func validateProbe(raw []byte, cpus int, headless, shares bool) (string, error) {
+func validateProbe(raw []byte, cpus int, headless, pcie bool) (string, error) {
 	var capture Capture
 
 	err := capture.decode(raw)
@@ -282,7 +282,7 @@ func validateProbe(raw []byte, cpus int, headless, shares bool) (string, error) 
 		return "", errors.New("unexpected Mu firmware profile")
 	}
 
-	err = validatePCI(capture.tables, shares)
+	err = validatePCI(capture.tables, pcie)
 	if err != nil {
 		return "", err
 	}

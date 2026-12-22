@@ -1,0 +1,22 @@
+[package]
+name = "mago_sound"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+guestmem.workspace = true
+inspect.workspace = true
+mesh.workspace = true
+pal_async.workspace = true
+task_control.workspace = true
+virtio.workspace = true
+vm_resource.workspace = true
+vmcore.workspace = true
+
+[dev-dependencies]
+pal_event.workspace = true
+
+[build-dependencies]
+cc.workspace = true

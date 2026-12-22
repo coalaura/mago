@@ -18,13 +18,13 @@ import (
 )
 
 type options struct {
-	action, dir, mode, gpu, source, output, script string
-	args                                           []string
-	mounts                                         []mount
-	temporary, license, clt, stdin, force, json    bool
-	cpus, memory, disk                             int
-	user, resolution                               string
-	timeout                                        time.Duration
+	action, dir, mode, gpu, audio, source, output, script string
+	args                                                  []string
+	mounts                                                []mount
+	temporary, license, clt, stdin, force, json           bool
+	cpus, memory, disk                                    int
+	user, resolution                                      string
+	timeout                                               time.Duration
 }
 
 type exitCode int
@@ -181,6 +181,15 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		}
 	}
 
+	audio := func() cli.Flag {
+		return &cli.StringFlag{
+			Name:        "audio",
+			Value:       "auto",
+			HideDefault: true,
+			Usage:       "Stereo output (auto, host, silent, off). Auto plays on the native desktop and stays silent otherwise",
+		}
+	}
+
 	mountRO := func() cli.Flag {
 		return &cli.StringSliceFlag{
 			Name:  "mount",
@@ -228,7 +237,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("provision", "Install tools or run a persistent setup script", tools(), password(), script())
 
-	add("start", "Boot in the foreground", cpus(), memory(), screen(), gpu(), mountRO(), mountRW(), password(), &cli.BoolFlag{
+	add("start", "Boot in the foreground", cpus(), memory(), screen(), gpu(), audio(), mountRO(), mountRW(), password(), &cli.BoolFlag{
 		Name:  "headless",
 		Usage: "Run without a display",
 	}, &cli.BoolFlag{
@@ -253,7 +262,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	add("ssh", "Open a guest shell or run a remote command")
 	add("password", "Print the saved macOS login password to stdout")
 
-	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), gpu(), mountRO(), mountRW(), password(), &cli.StringFlag{
+	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), gpu(), audio(), mountRO(), mountRW(), password(), &cli.StringFlag{
 		Name:  "source",
 		Usage: "Copy a host directory into the guest workspace",
 	}, &cli.StringFlag{
@@ -332,9 +341,18 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return opts, err
 		}
 
+		opts.audio, err = audioMode(opts.mode, cmd.String("audio"))
+		if err != nil {
+			return opts, err
+		}
+
 		opts.mounts, err = parseMounts(cmd.StringSlice("mount"), cmd.StringSlice("mount-rw"))
 		if err != nil {
 			return opts, err
+		}
+
+		if opts.audio != "" && len(opts.mounts) >= maxShares {
+			return opts, fmt.Errorf("audio supports at most %d mounts (use --audio off for more)", maxShares-1)
 		}
 
 		if opts.stdin && len(opts.mounts) == 0 {
@@ -371,6 +389,23 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 	}
 
 	return opts, nil
+}
+
+func audioMode(display, audio string) (string, error) {
+	switch audio {
+	case "auto":
+		if display == "native" {
+			return "host", nil
+		}
+
+		return "silent", nil
+	case "host", "silent":
+		return audio, nil
+	case "off":
+		return "", nil
+	default:
+		return "", errors.New("--audio must be auto, host, silent or off")
+	}
 }
 
 func execute(ctx context.Context, opts options) error {
