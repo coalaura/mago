@@ -529,6 +529,10 @@ func (vm *machine) own(ctx context.Context) error {
 		log.Warnln("Guest GPU unavailable. Restarting once with the framebuffer")
 
 		vm.gpu = "off"
+		if vm.autoLogin && manualLogin(vm.work) {
+			// Respect Escape across the automatic GPU fallback boot.
+			vm.autoLogin = false
+		}
 
 		proof, err = vm.boot(ctx, hard, "ready")
 	}

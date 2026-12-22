@@ -342,6 +342,16 @@ impl Meter {
 #[derive(Default, Clone)]
 struct Keys(Rc<RefCell<Vec<(u16, bool)>>>);
 
+impl Keys {
+    fn discard_login_input(&self) -> bool {
+        let mut events = self.0.borrow_mut();
+        let escape = events.contains(&(1, true));
+        events.clear();
+
+        escape
+    }
+}
+
 impl InputCallback for Keys {
     fn add_char(&mut self, _: u32) {}
     fn set_key_state(&mut self, key: Key, down: bool) {
@@ -358,7 +368,8 @@ struct Desktop {
     keys: Keys,
     held: BTreeSet<u16>,
     sender: Option<Sender>,
-    login: Login,
+    login: Option<ovm_login::Gate>,
+    suppressed_keys: BTreeSet<u16>,
     pointer: (u16, u16, u8),
     host_visible: bool,
     host_override: bool,
@@ -382,35 +393,27 @@ impl Desktop {
         if sender.is_some() {
             window.set_input_callback(Box::new(keys.clone()));
         }
-        Ok(Self {
+        let mut desktop = Self {
             window,
             filtered: vec![0; FRAMEBUFFER_SIZE / 4],
             keys,
             held: BTreeSet::new(),
             sender,
-            login,
+            login: login.map(ovm_login::Gate::new),
+            suppressed_keys: BTreeSet::new(),
             pointer: (0, 0, 0),
             host_visible: true,
             host_override: false,
             inhibit_buttons: true,
             title,
-        })
+        };
+        desktop.title_update();
+        Ok(desktop)
     }
 
     fn drawable(&self) -> bool {
         let (w,h) = self.window.get_size();
         w >= 2 && h >= 2
-    }
-
-    fn has_user_input(&self) -> bool {
-        if !self.keys.0.borrow().is_empty() {
-            return true;
-        }
-
-        let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
-        let clicked = buttons.into_iter().any(|button| self.window.get_mouse_down(button));
-
-        clicked || self.window.get_scroll_wheel().is_some()
     }
 
     fn mode(&mut self, size: Option<(usize, usize)>, test: bool) {
@@ -427,8 +430,12 @@ impl Desktop {
     }
 
     fn title_update(&mut self) {
-        let hint = if self.sender.is_none() { "View only" }
-            else if self.host_override { "F10 hide host cursor" } else { "F10 show host cursor" };
+        let hint = match &self.login {
+            Some(gate) => gate.hint(),
+            None if self.sender.is_none() => "View only",
+            None if self.host_override => "F10 hide host cursor",
+            None => "F10 show host cursor",
+        };
         self.window.set_title(&format!("{} | {hint}", self.title));
     }
 
@@ -483,20 +490,46 @@ impl Desktop {
         // Watch mode still pumps native paint, resize and close events.
         let Some(sender) = self.sender.as_ref() else { return Ok(true) };
 
-        if self.login.is_some() {
-            let interacted = self.has_user_input();
-            let visible = surface.size.is_some() && self.drawable();
+        let held = u8::from(self.window.get_mouse_down(MouseButton::Left))
+            | (u8::from(self.window.get_mouse_down(MouseButton::Middle)) << 1)
+            | (u8::from(self.window.get_mouse_down(MouseButton::Right)) << 2);
+        let visible = surface.size.is_some() && self.drawable();
 
-            ovm_login::poll(&mut self.login, interacted, visible, |code, make| {
-                sender.send(InputData::Keyboard(KeyboardData { code, make }));
-            });
+        if let Some(gate) = &mut self.login {
+            let pressed = self.window.get_keys();
+            let escape = self.keys.discard_login_input();
+            let input_held = held != 0 || !pressed.is_empty();
+            let previous_hint = gate.hint();
+
+            let send_key = |code, make| sender.send(InputData::Keyboard(KeyboardData { code, make }));
+            if gate.poll(Instant::now(), escape, input_held, visible, send_key) {
+                // A host key-up may have been delivered to another window.
+                // Discard repeats of such keys until their next release.
+                self.suppressed_keys.extend(pressed.into_iter().filter_map(scan));
+                self.inhibit_buttons = true;
+                self.login = None;
+                self.title_update();
+            } else if gate.hint() != previous_hint {
+                self.title_update();
+            }
+
+            return Ok(true);
         }
 
-        if client != self.window.get_size() || surface.size.is_none() || !self.drawable() || !self.window.is_active() {
+        if client != self.window.get_size() || !visible || !self.window.is_active() {
             self.release();
             return Ok(true);
         }
+
         for (code, make) in self.keys.0.borrow_mut().drain(..) {
+            if self.suppressed_keys.contains(&code) {
+                if !make {
+                    self.suppressed_keys.remove(&code);
+                }
+
+                continue;
+            }
+
             let change = if make { self.held.insert(code) } else { self.held.remove(&code) };
             if change {
                 sender.send(InputData::Keyboard(KeyboardData { code, make }));
@@ -513,9 +546,6 @@ impl Desktop {
             return Ok(true);
         };
         self.show_host(accelerated || self.host_override);
-        let held = u8::from(self.window.get_mouse_down(MouseButton::Left))
-            | (u8::from(self.window.get_mouse_down(MouseButton::Middle)) << 1)
-            | (u8::from(self.window.get_mouse_down(MouseButton::Right)) << 2);
         // Never start a drag in the VM because a host click began in a bar.
         if held == 0 { self.inhibit_buttons = false; }
         let buttons = if self.inhibit_buttons { 0 } else { held };
@@ -659,7 +689,7 @@ fn check_handoff(
 
 // Standalone exercise of the real format channel, pointer cells, view, presentation
 // and input paths. No VM, firmware, network listener, disk or input logging.
-pub(crate) fn demo(interactive: bool, watch: bool) -> Result<()> {
+pub(crate) fn demo(interactive: bool, watch: bool, login: bool) -> Result<()> {
     const MODES: [(usize,usize); 5] = [
         INITIAL, (1152,864), (1280,720), (1920,1080), (800,600)
     ];
@@ -708,7 +738,10 @@ pub(crate) fn demo(interactive: bool, watch: bool) -> Result<()> {
     if !interactive { return Ok(()); }
 
     let (tx, mut rx) = mesh::channel::<InputData>();
-    let mut ui = Desktop::open((!watch).then_some(tx), None)?;
+    // A demo has no guest or credentials. Exercise the real boot lock and
+    // Escape path against the same synthetic framebuffer as --ovm-watch.
+    let (_login_tx, login_rx) = login.then(mpsc::channel).unzip();
+    let mut ui = Desktop::open((!watch).then_some(tx), login_rx)?;
     let mut index = 0;
     fb.ovm_test_mode(INITIAL.0, INITIAL.1);
     if !watch {
@@ -743,7 +776,7 @@ pub(crate) fn demo(interactive: bool, watch: bool) -> Result<()> {
             anyhow::ensure!(ui.keys.0.borrow().is_empty() && ui.held.is_empty() && ui.pointer == (0, 0, 0) && !ui.host_override, "watch window processed input");
         }
         while let Ok(event) = rx.try_recv() {
-            anyhow::ensure!(!watch, "watch window sent input");
+            anyhow::ensure!(!watch && ui.login.is_none(), "view-only window sent input");
             match event {
                 InputData::Keyboard(k) if k.make && k.code == 1 => return Ok(()),
                 InputData::Keyboard(k) if k.make && k.code == 57 => {

@@ -73,6 +73,50 @@ func processorScope(count int) []byte {
 	return append([]byte{16, 64 | byte(size&15), byte(size >> 4)}, body...)
 }
 
+// MacPro7,1 expects all twelve physical slots in SMBIOS order. Apple's
+// four-DIMM layout uses the first socket of channels A, B, D and E.
+func macProMemory(memoryGiB int) dict {
+	slots := [...]int{8, 7, 10, 9, 12, 11, 5, 6, 3, 4, 1, 2}
+	devices := make([]dict, len(slots))
+	sizeMiB := memoryGiB * 1024 / 4
+	partNumber := fmt.Sprintf("Virtual-%dMiB", sizeMiB)
+
+	for index, slot := range slots {
+		device := dict{
+			"BankLocator":   fmt.Sprintf("BANK %d", index),
+			"DeviceLocator": fmt.Sprintf("Channel%c-DIMM%d", 'A'+index/2, index%2),
+			"Manufacturer":  "NO DIMM",
+			"AssetTag":      "",
+			"PartNumber":    "",
+			"SerialNumber":  "",
+			"Size":          0,
+			"Speed":         0,
+		}
+
+		switch slot {
+		case 3, 5, 8, 10:
+			device["Manufacturer"] = "mago"
+			device["PartNumber"] = partNumber
+			device["SerialNumber"] = fmt.Sprintf("MAGO%04d", slot)
+			device["Size"] = sizeMiB
+			device["Speed"] = 2933
+		}
+
+		devices[index] = device
+	}
+
+	return dict{
+		"Devices":         devices,
+		"MaxCapacity":     128 * gib,
+		"DataWidth":       64,
+		"TotalWidth":      64,
+		"ErrorCorrection": 3,    // No guest ECC
+		"FormFactor":      9,    // DIMM
+		"Type":            26,   // DDR4
+		"TypeDetail":      0x80, // Synchronous
+	}
+}
+
 func firmwareProfile(spec config, settings firmware) ([]byte, error) {
 	headless := settings.mode == "headless"
 
@@ -96,7 +140,11 @@ func firmwareProfile(spec config, settings firmware) ([]byte, error) {
 
 	patch["Find"] = terms
 	patch["Replace"] = append(scope, bytes.Repeat([]byte{0xa3}, len(terms)-len(scope))...)
-	profile["PlatformInfo"].(dict)["Generic"].(dict)["SystemUUID"] = spec.ID
+
+	platform := profile["PlatformInfo"].(dict)
+	platform["Generic"].(dict)["SystemUUID"] = spec.ID
+	platform["CustomMemory"] = true
+	platform["Memory"] = macProMemory(spec.Memory)
 
 	kernel := profile["Kernel"].(dict)
 	emulate := kernel["Emulate"].(dict)

@@ -16,7 +16,7 @@ import (
 
 const (
 	loginTimestampSize = 8
-	loginFrameSize     = loginTimestampSize + 64
+	loginFrameSize     = 1 + loginTimestampSize + 64
 )
 
 type consoleProbe func(context.Context, string) (string, error)
@@ -40,11 +40,9 @@ var (
 
 func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writer, work string) {
 	command := "/bin/sh -c " + quote(string(asset("guest/console.sh"))) + " mago " + quote(vm.spec.User) + " "
-	logPath := filepath.Join(work, "openvmm.log")
 
 	probe := func(ctx context.Context, mode string) (string, error) {
-		report := tailFile(logPath, 64<<10)
-		if bytes.Contains(report, []byte("MAGO-LOGIN ")) || bytes.Contains(report, []byte("OVM-DIRECT closed.")) {
+		if manualLogin(work) {
 			return "manual", nil
 		}
 
@@ -75,6 +73,20 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe consoleProbe, interval time.Duration) error {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
+
+	// Release the native window on every exit, even if the console is
+	// already signed in or SSH fails. The window also has its own timeout.
+	defer func() {
+		written, err := input.Write([]byte{'R'})
+		if err != nil || written != 1 {
+			debug("Could not release desktop input through the login pipe")
+		}
+	}()
+
+	written, err := input.Write([]byte{'C'})
+	if err != nil || written != 1 {
+		return errors.New("could not start the desktop check")
+	}
 
 	var firstPrompt string
 
@@ -141,7 +153,13 @@ func (vm *machine) submitLogin(ctx context.Context, input io.Writer, sampled tim
 	return nil
 }
 
-// The native engine reads a little-endian timestamp followed by zero-padded scan codes.
+func manualLogin(work string) bool {
+	report := tailFile(filepath.Join(work, "openvmm.log"), 64<<10)
+
+	return bytes.Contains(report, []byte("MAGO-LOGIN ")) || bytes.Contains(report, []byte("OVM-DIRECT closed."))
+}
+
+// The private pipe takes C (check), at most one P (password) frame, then R (release).
 func loginFrame(password string, sampled time.Time) ([loginFrameSize]byte, error) {
 	var frame [loginFrameSize]byte
 
@@ -149,9 +167,10 @@ func loginFrame(password string, sampled time.Time) ([loginFrameSize]byte, error
 		return frame, errors.New("unsupported password for desktop login")
 	}
 
-	binary.LittleEndian.PutUint64(frame[:], uint64(sampled.UnixMilli()))
+	frame[0] = 'P'
+	binary.LittleEndian.PutUint64(frame[1:], uint64(sampled.UnixMilli()))
 
-	codes := frame[loginTimestampSize:]
+	codes := frame[1+loginTimestampSize:]
 
 	for index := range len(password) {
 		code := loginScanCode(password[index])

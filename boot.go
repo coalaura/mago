@@ -275,6 +275,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	if login {
 		// Only this child reserved its stdin for the one-shot credential.
 		child.login = child.input
+		log.Subln("View only during auto-login. Press Esc in the window for manual control")
 	}
 
 	proof, err = vm.monitor(ctx, hard, child, phase, job, spec)

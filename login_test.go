@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -88,12 +90,12 @@ func TestLoginFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if binary.LittleEndian.Uint64(frame[:]) != uint64(now.UnixMilli()) {
-		t.Fatal("invalid login timestamp")
+	if frame[0] != 'P' || binary.LittleEndian.Uint64(frame[1:]) != uint64(now.UnixMilli()) {
+		t.Fatal("invalid login header")
 	}
 
 	want := [64]byte{2, 130, 11, 139, 140, 141, 16, 144, 30, 158, 44, 172}
-	if !bytes.Equal(frame[8:], want[:]) {
+	if !bytes.Equal(frame[9:], want[:]) {
 		t.Fatal("invalid scan codes or padding")
 	}
 
@@ -122,7 +124,9 @@ func TestLoginOnce(t *testing.T) {
 	cases := []loginCase{
 		{name: "normal", states: []string{"wait", loginPrompt, loginPrompt, "wait", "signed-in"}, submit: true, success: true},
 		{name: "signed in", states: []string{"signed-in"}, success: true},
-		{name: "user input", states: []string{loginPrompt, "manual"}},
+		{name: "escape before entry", states: []string{loginPrompt, "manual"}},
+		{name: "escape after entry", states: []string{loginPrompt, loginPrompt, "manual"}, submit: true},
+		{name: "lost SSH after entry", states: []string{loginPrompt, loginPrompt}, submit: true},
 		{name: "different secure PID", states: []string{loginPrompt, changedPrompt}},
 		{name: "lost secure input", states: []string{loginPrompt, "wait", loginPrompt, loginPrompt}},
 		{name: "invalid output", states: []string{"prompt 120"}},
@@ -138,7 +142,7 @@ func TestLoginOnce(t *testing.T) {
 			states := test.states
 
 			probe := func(_ context.Context, mode string) (string, error) {
-				if (pipe.Len() != 0) != (mode == "confirm") {
+				if !bytes.HasPrefix(pipe.Bytes(), []byte("C")) || (pipe.Len() > 1) != (mode == "confirm") {
 					t.Fatal("wrong probe mode")
 				}
 
@@ -152,15 +156,20 @@ func TestLoginOnce(t *testing.T) {
 				return state, nil
 			}
 
-			want := 0
+			wantBytes := 2 // C, R
 
 			if test.submit {
-				want = 72
+				wantBytes += 73 // P, timestamp, 64 scan codes
 			}
 
 			err := vm.loginOnce(t.Context(), &pipe, probe, 0)
-			if (err == nil) != test.success || pipe.Len() != want {
-				t.Fatalf("wrote %d bytes, error %v", pipe.Len(), err)
+			if (err == nil) != test.success || pipe.Len() != wantBytes {
+				t.Fatalf("wrote %d bytes, want %d, error %v", pipe.Len(), wantBytes, err)
+			}
+
+			data := pipe.Bytes()
+			if data[wantBytes-1] != 'R' || (test.submit && data[1] != 'P') || bytes.Contains(data, []byte(vm.password)) {
+				t.Fatal("invalid login exchange")
 			}
 		})
 	}
@@ -186,13 +195,38 @@ func TestLoginCancellation(t *testing.T) {
 		return loginPrompt, nil
 	}, 0)
 
-	if err == nil || pipe.Len() != 0 {
-		t.Fatal("submitted after cancellation")
+	if err == nil || pipe.String() != "CR" {
+		t.Fatal("cancellation must release input without submitting")
 	}
+
+	pipe.Reset()
 
 	err = vm.submitLogin(t.Context(), &pipe, time.Now().Add(-2*time.Second))
 	if err == nil || pipe.Len() != 0 {
 		t.Fatal("stale prompt accepted")
+	}
+}
+
+func TestManualLogin(t *testing.T) {
+	work := t.TempDir()
+	path := filepath.Join(work, "openvmm.log")
+
+	cases := map[string]bool{
+		"OVM-DIRECT ready mode=native":     false,
+		"OVM-DIRECT closed.":               true,
+		"MAGO-LOGIN cancelled with Escape": true,
+		"MAGO-LOGIN timed out":             true,
+	}
+
+	for line, manual := range cases {
+		err := os.WriteFile(path, []byte(line), 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if manualLogin(work) != manual {
+			t.Fatalf("unexpected login decision for %q", line)
+		}
 	}
 }
 

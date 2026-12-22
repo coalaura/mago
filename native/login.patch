@@ -21,6 +21,15 @@
  mod crash_dump;
  mod kvp;
  mod meshworker;
+@@ -2879,7 +2880,7 @@
+
+     let opt = cli_args::parse_options();
+     if opt.ovm_display_check || opt.ovm_display_test {
+-        ovm_display::demo(opt.ovm_display_test, opt.ovm_watch)?;
++        ovm_display::demo(opt.ovm_display_test, opt.ovm_watch, opt.ovm_login)?;
+         return Ok(0);
+     }
+     opt.validate_vm_options()?;
 @@ -2992,6 +2993,7 @@
      let (mut vm_config, mut resources) = vm_config_from_command_line(driver, mesh, &opt).await?;
 

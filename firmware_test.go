@@ -62,6 +62,59 @@ func TestFirmwareProfiles(t *testing.T) {
 	}
 }
 
+func TestMacProMemory(t *testing.T) {
+	// Socket order is independent of RAM size, including a one-boot override.
+	sizesGiB := []int{8, 12, 13, 64, 128}
+	settings := firmware{vendor: "AuthenticAMD", mode: "native"}
+
+	for _, memoryGiB := range sizesGiB {
+		vm := machine{memory: memoryGiB}
+		spec := vm.overrides(testConfig())
+
+		data, err := firmwareProfile(spec, settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var profile dict
+
+		_, err = plist.Unmarshal(data, &profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		platform := profile["PlatformInfo"].(dict)
+		devices := platform["Memory"].(dict)["Devices"].([]any)
+
+		if platform["CustomMemory"] != true || len(devices) != 12 {
+			t.Fatal("expected twelve custom Mac Pro sockets")
+		}
+
+		var totalMiB uint64
+
+		for index, item := range devices {
+			device := item.(dict)
+			sizeMiB := device["Size"].(uint64)
+			totalMiB += sizeMiB
+
+			switch index {
+			case 0, 2, 6, 8: // Physical slots 8, 10, 5, 3
+				if sizeMiB != uint64(memoryGiB)*256 || device["Manufacturer"] != "mago" {
+					t.Fatalf("%d GiB: incorrect module at index %d", memoryGiB, index)
+				}
+			default:
+				if sizeMiB != 0 || device["Manufacturer"] != "NO DIMM" {
+					t.Fatalf("%d GiB: expected empty socket at index %d", memoryGiB, index)
+				}
+			}
+		}
+
+		if totalMiB != uint64(memoryGiB)*1024 {
+			t.Fatalf("%d GiB: reported %d MiB", memoryGiB, totalMiB)
+		}
+	}
+}
+
 func TestFirmwareAssets(t *testing.T) {
 	spec := testConfig()
 

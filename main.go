@@ -239,7 +239,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("start", "Boot in the foreground", cpus(), memory(), screen(), gpu(), audio(), mountRO(), mountRW(), password(), &cli.BoolFlag{
 		Name:  "auto-login",
-		Usage: "Sign in once at the native desktop using the saved password",
+		Usage: "Sign in once with the saved password. Esc returns manual control",
 	}, &cli.BoolFlag{
 		Name:  "headless",
 		Usage: "Run without a display",

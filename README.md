@@ -94,7 +94,11 @@ In the native desktop window:
 
 ### One-time sign-in
 
-Run `mago start tahoe --auto-login` and leave the window untouched until the desktop appears. Mago checks the initial login screen over SSH, then types the password through the VM keyboard. Pressing a key or clicking in the window cancels the pending attempt. Logging out, locking the screen or starting again without the flag requires manual sign-in.
+Run `mago start tahoe --auto-login` to sign in once. Mago checks the initial login screen over SSH and enters the saved password through the VM keyboard. Your macOS login settings stay unchanged.
+
+- The title bar shows when the window is view-only. You can move or resize it. Mago discards clicks, scrolling and typing during sign-in.
+- Press **Esc** in the window to take control. This cancels a pending login. Once submitted, the password can’t be recalled.
+- Input resumes after confirmation or timeout. Release any held keys or mouse buttons before interacting with the desktop.
 
 Use this only with a trusted guest. The check assumes a single mago-created account and a US or ABC keyboard layout. If mago cannot recognize the prompt or confirm the login, the VM stays running for manual sign-in. If the password changed, `--password-stdin` supplies a replacement for this boot.
 
