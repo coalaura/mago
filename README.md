@@ -6,6 +6,8 @@
 
 Run macOS Tahoe (26.x) in a local virtual machine, either as an interactive desktop or as a disposable headless build runner.
 
+![macOS Tahoe running in a mago window on Windows, with About This Mac and System Settings open](.github/screenshot.png)
+
 Each release ships as a single standalone executable with [OpenVMM](https://github.com/microsoft/openvmm/tree/ea38b80128a452a59406815d2c9ae8f880e263b8) and all required boot files embedded. Starting an existing VM requires no firmware downloads.
 
 ## Requirements
