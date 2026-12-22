@@ -104,10 +104,6 @@ func (vm *machine) prepareMounts() error {
 }
 
 func (vm *machine) mountGuest(ctx context.Context, client *ssh.Client) error {
-	defer func() {
-		vm.password = ""
-	}()
-
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 

@@ -82,6 +82,7 @@ mago start tahoe --cpus 6 --memory 12 --resolution 1920x1080
 Flags passed to `start` apply to a single boot. To change defaults permanently, edit `mago.json` while the VM is stopped.
 
 - `--temporary` discards all guest disk writes on shutdown.
+- `--auto-login` uses the saved password once at the native desktop. It also works with `--temporary`.
 - `--headless` boots without a display for SSH-only use.
 - `--vnc` listens on loopback without a password for a local VNC viewer.
 
@@ -90,6 +91,12 @@ In the native desktop window:
 - `F10` toggles the host cursor on the framebuffer. Shared graphics uses the host cursor.
 - `F11` sends Option.
 - `F12` sends Command.
+
+### One-time sign-in
+
+Run `mago start tahoe --auto-login` and leave the window untouched until the desktop appears. Mago checks the initial login screen over SSH, then types the password through the VM keyboard. Pressing a key or clicking in the window cancels the pending attempt. Logging out, locking the screen or starting again without the flag requires manual sign-in.
+
+Use this only with a trusted guest. The check assumes a single mago-created account and a US or ABC keyboard layout. If mago cannot recognize the prompt or confirm the login, the VM stays running for manual sign-in. If the password changed, `--password-stdin` supplies a replacement for this boot.
 
 ### Shared graphics (experimental)
 

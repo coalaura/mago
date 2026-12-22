@@ -91,6 +91,7 @@ def prepare():
         ("openvmm.patch", SOURCE),
         ("gpu.patch", SOURCE),
         ("sound.patch", SOURCE),
+        ("login.patch", SOURCE),
     )
     for patch, directory in patches:
         command("patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "native" / patch, cwd=directory)
@@ -99,7 +100,8 @@ def prepare():
     shutil.copytree(ROOT / "native/sound", SOURCE / "vm/devices/mago_sound")
     for name in ("ovm_pixels.rs", "ovm_bridge.rs"):
         shutil.copyfile(ROOT / "native" / name, SOURCE / "vm/devices/framebuffer/src" / name)
-    shutil.copyfile(ROOT / "native/ovm_display.rs", SOURCE / "openvmm/openvmm_entry/src/ovm_display.rs")
+    for name in ("ovm_display.rs", "ovm_login.rs"):
+        shutil.copyfile(ROOT / "native" / name, SOURCE / "openvmm/openvmm_entry/src" / name)
     shutil.copyfile(ROOT / "native/lib.rs", SOURCE / "openvmm/openvmm/src/lib.rs")
 
 

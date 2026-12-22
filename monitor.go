@@ -64,6 +64,39 @@ var (
 	}
 )
 
+// A graphics fallback can restart the VM. Leave credentials untouched until
+// the accelerator is ready, then share one password override with both steps.
+func (vm *machine) setupGuest(ctx context.Context, client *ssh.Client, gpu bool, work string, desktop io.Writer) error {
+	if gpu {
+		log.Subln("Checking guest graphics")
+
+		err := waitForGraphics(ctx, work)
+		if err != nil {
+			return err
+		}
+	}
+
+	defer func() {
+		vm.password = ""
+	}()
+
+	if len(vm.mounts) != 0 {
+		log.Subln("Mounting host directories")
+
+		err := vm.mountGuest(ctx, client)
+		if err != nil {
+			return err
+		}
+	}
+
+	if desktop != nil && ctx.Err() == nil {
+		log.Subln("Checking desktop login")
+		vm.signIn(ctx, client, desktop, work)
+	}
+
+	return nil
+}
+
 func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *engine, phase string, receipt receipt, spec config) (evidence, error) {
 	defer progress.clear()
 
@@ -173,31 +206,15 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				continue
 			}
 
-			if !session.connected && (vm.live.SharedGPU || len(vm.mounts) != 0) {
-				// Rejoin the login path only after device setup. Until then keep
+			if !session.connected && (vm.live.SharedGPU || len(vm.mounts) != 0 || child.login != nil) {
+				// Rejoin the login path only after startup checks. Until then keep
 				// servicing signals and the engine without publishing readiness.
 				session.connected = true
-				session.stage = "Mounting host directories"
-
-				if vm.live.SharedGPU {
-					session.stage = "Checking guest graphics"
-				}
-
-				session.result = errors.New("guest stopped during device setup")
-
-				log.Subln(session.stage)
+				session.result = errors.New("guest stopped during startup checks")
 				pending = true
 
 				go func(conn *ssh.Client, gpu bool, work string) {
-					var err error
-
-					if gpu {
-						err = waitForGraphics(jobCtx, work)
-					}
-
-					if err == nil && len(vm.mounts) != 0 {
-						err = vm.mountGuest(jobCtx, conn)
-					}
+					err := vm.setupGuest(jobCtx, conn, gpu, work, child.login)
 
 					select {
 					case attempts <- login{client: conn, setupErr: err}:

@@ -1,5 +1,6 @@
 // Local, read-only scanout. Guest pixel dimensions and client dimensions are independent.
 // Both modes use the same sampler. No pixels or keyboard events are logged.
+use crate::ovm_login;
 use anyhow::{Context, Result};
 use framebuffer::{FramebufferAccess, View, FRAMEBUFFER_SIZE, ovm_pixels::Viewport};
 use input_core::{InputData, KeyboardData, MouseData};
@@ -17,11 +18,12 @@ const PERIOD: Duration = Duration::from_millis(8);
 const LENGTH: Duration = Duration::from_secs(8);
 type Dirty = mesh::Receiver<Vec<video_core::DirtyRect>>;
 type Sender = mesh::Sender<InputData>;
+type Login = Option<mpsc::Receiver<ovm_login::Request>>;
 
 pub(crate) enum Output {
     Monitor,
     Watch,
-    Interactive(Sender),
+    Interactive(Sender, Login),
 }
 
 pub(crate) struct Display {
@@ -52,8 +54,8 @@ pub(crate) fn start(
             let view = access.view().context("mapping framebuffer")?;
             let window = match output {
                 Output::Monitor => None,
-                Output::Watch => Some(Desktop::open(None)?),
-                Output::Interactive(sender) => Some(Desktop::open(Some(sender))?),
+                Output::Watch => Some(Desktop::open(None, None)?),
+                Output::Interactive(sender, login) => Some(Desktop::open(Some(sender), login)?),
             };
             Ok((view, window))
         };
@@ -356,6 +358,7 @@ struct Desktop {
     keys: Keys,
     held: BTreeSet<u16>,
     sender: Option<Sender>,
+    login: Login,
     pointer: (u16, u16, u8),
     host_visible: bool,
     host_override: bool,
@@ -364,15 +367,15 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn open(sender: Option<Sender>) -> Result<Self> {
+    fn open(sender: Option<Sender>, login: Login) -> Result<Self> {
         let options = WindowOptions {
             resize: true,
             scale_mode: minifb::ScaleMode::Center,
             ..WindowOptions::default()
         };
         let title = String::from("mago | Waiting for guest display");
-        let (w,h) = requested_mode().unwrap_or(INITIAL);
-        let mut window = Window::new(&title, w, h, options)
+        let (width, height) = requested_mode().unwrap_or(INITIAL);
+        let mut window = Window::new(&title, width, height, options)
             .map_err(|e| anyhow::anyhow!("could not open native window: {e}"))?;
         window.set_target_fps(0);
         let keys = Keys::default();
@@ -380,14 +383,34 @@ impl Desktop {
             window.set_input_callback(Box::new(keys.clone()));
         }
         Ok(Self {
-            window, filtered: vec![0; FRAMEBUFFER_SIZE / 4], keys, held: BTreeSet::new(), sender, pointer: (0, 0, 0),
-            host_visible: true, host_override: false, inhibit_buttons: true, title,
+            window,
+            filtered: vec![0; FRAMEBUFFER_SIZE / 4],
+            keys,
+            held: BTreeSet::new(),
+            sender,
+            login,
+            pointer: (0, 0, 0),
+            host_visible: true,
+            host_override: false,
+            inhibit_buttons: true,
+            title,
         })
     }
 
     fn drawable(&self) -> bool {
         let (w,h) = self.window.get_size();
         w >= 2 && h >= 2
+    }
+
+    fn has_user_input(&self) -> bool {
+        if !self.keys.0.borrow().is_empty() {
+            return true;
+        }
+
+        let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+        let clicked = buttons.into_iter().any(|button| self.window.get_mouse_down(button));
+
+        clicked || self.window.get_scroll_wheel().is_some()
     }
 
     fn mode(&mut self, size: Option<(usize, usize)>, test: bool) {
@@ -459,6 +482,16 @@ impl Desktop {
         if !self.window.is_open() { return Ok(false); }
         // Watch mode still pumps native paint, resize and close events.
         let Some(sender) = self.sender.as_ref() else { return Ok(true) };
+
+        if self.login.is_some() {
+            let interacted = self.has_user_input();
+            let visible = surface.size.is_some() && self.drawable();
+
+            ovm_login::poll(&mut self.login, interacted, visible, |code, make| {
+                sender.send(InputData::Keyboard(KeyboardData { code, make }));
+            });
+        }
+
         if client != self.window.get_size() || surface.size.is_none() || !self.drawable() || !self.window.is_active() {
             self.release();
             return Ok(true);
@@ -675,7 +708,7 @@ pub(crate) fn demo(interactive: bool, watch: bool) -> Result<()> {
     if !interactive { return Ok(()); }
 
     let (tx, mut rx) = mesh::channel::<InputData>();
-    let mut ui = Desktop::open((!watch).then_some(tx))?;
+    let mut ui = Desktop::open((!watch).then_some(tx), None)?;
     let mut index = 0;
     fb.ovm_test_mode(INITIAL.0, INITIAL.1);
     if !watch {

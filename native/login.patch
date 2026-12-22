@@ -1,0 +1,78 @@
+--- a/openvmm/openvmm_entry/src/cli_args.rs
++++ b/openvmm/openvmm_entry/src/cli_args.rs
+@@ -681,6 +681,10 @@
+     /// Display only. Never connect this window to guest input.
+     #[clap(long, requires("ovm_window"))]
+     pub ovm_watch: bool,
++
++    /// Reserve stdin for a single native desktop login request.
++    #[clap(long, hide = true, requires("ovm_window"), conflicts_with("ovm_watch"))]
++    pub ovm_login: bool,
+
+     /// Observe the framebuffer alongside the usual VNC worker
+     #[clap(long, requires("gfx"))]
+--- a/openvmm/openvmm_entry/src/lib.rs
++++ b/openvmm/openvmm_entry/src/lib.rs
+@@ -9,6 +9,7 @@
+
+ mod cli_args;
+ mod ovm_display;
++mod ovm_login;
+ mod crash_dump;
+ mod kvp;
+ mod meshworker;
+@@ -2992,6 +2993,7 @@
+     let (mut vm_config, mut resources) = vm_config_from_command_line(driver, mesh, &opt).await?;
+
+
++    let (login_tx, login_rx) = opt.ovm_login.then(std::sync::mpsc::channel).unzip();
+     let _ovm_display = if opt.ovm_window {
+         if opt.vnc.vnc {
+             bail!("--ovm-window cannot be used with --vnc");
+@@ -3000,7 +3002,7 @@
+         let output = if opt.ovm_watch {
+             ovm_display::Output::Watch
+         } else {
+-            ovm_display::Output::Interactive(vm_config.input.sender())
++            ovm_display::Output::Interactive(vm_config.input.sender(), login_rx)
+         };
+         Some(ovm_display::start(
+             access, output, resources.dirty_rect_recv.take(), || {},
+@@ -3239,6 +3241,7 @@
+     let repl_result = repl::run_repl(
+         driver,
+         repl::ReplResources {
++            login_tx,
+             vm_rpc,
+             vm_controller: vm_controller_send,
+             vm_controller_events: vm_controller_event_recv,
+--- a/openvmm/openvmm_entry/src/repl.rs
++++ b/openvmm/openvmm_entry/src/repl.rs
+@@ -432,6 +432,7 @@
+
+ /// Resources shared with the REPL (cloneable senders and handles).
+ pub(crate) struct ReplResources {
++    pub login_tx: Option<std::sync::mpsc::Sender<crate::ovm_login::Request>>,
+     pub vm_rpc: mesh::Sender<VmRpc>,
+     pub vm_controller: mesh::Sender<VmControllerRpc>,
+     pub vm_controller_events: mesh::Receiver<VmControllerEvent>,
+@@ -483,6 +484,7 @@
+     resources: ReplResources,
+ ) -> anyhow::Result<i32> {
+     let ReplResources {
++        login_tx,
+         vm_rpc,
+         vm_controller,
+         mut vm_controller_events,
+@@ -503,6 +505,11 @@
+     thread::Builder::new()
+         .name("stdio-thread".to_string())
+         .spawn(move || {
++            if let Some(tx) = login_tx {
++                crate::ovm_login::read_pipe(io::stdin().lock(), tx);
++                return;
++            }
++
+             // install panic hook to restore cooked terminal (linux)
+             #[cfg(unix)]
+             if io::stderr().is_terminal() {

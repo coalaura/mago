@@ -21,6 +21,7 @@ type evidence struct {
 type engine struct {
 	cmd      *exec.Cmd
 	input    io.WriteCloser
+	login    io.Writer
 	finished chan error
 	cleanup  func()
 }
@@ -257,6 +258,11 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	args = attach(args, vm.diskPath, vm.temporary, vm.live.Port, isRecovery)
 	args = attachDevices(args, shares, gpuMode, audio)
 
+	login := vm.autoLogin && vm.action == "start" && phase == "ready" && mode == "native"
+	if login {
+		args = append(args, "--ovm-login")
+	}
+
 	log.Subln("Booting macOS")
 
 	child, err := startEngine(work, args, vm.temporary)
@@ -265,6 +271,11 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	}
 
 	defer child.close()
+
+	if login {
+		// Only this child reserved its stdin for the one-shot credential.
+		child.login = child.input
+	}
 
 	proof, err = vm.monitor(ctx, hard, child, phase, job, spec)
 

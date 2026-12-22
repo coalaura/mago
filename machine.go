@@ -388,7 +388,7 @@ func (vm *machine) own(ctx context.Context) error {
 		}
 
 		vm.password = strings.TrimRight(raw, "\r\n")
-		if len(vm.mounts) > 0 {
+		if len(vm.mounts) > 0 && !vm.autoLogin {
 			if vm.password == "" || len(raw) >= 128 || strings.ContainsAny(vm.password, "\x00\r") {
 				return errors.New("expected a single guest password line on stdin")
 			}

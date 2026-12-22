@@ -18,13 +18,13 @@ import (
 )
 
 type options struct {
-	action, dir, mode, gpu, audio, source, output, script string
-	args                                                  []string
-	mounts                                                []mount
-	temporary, license, clt, stdin, force, json           bool
-	cpus, memory, disk                                    int
-	user, resolution                                      string
-	timeout                                               time.Duration
+	action, dir, mode, gpu, audio, source, output, script  string
+	args                                                   []string
+	mounts                                                 []mount
+	temporary, license, clt, stdin, force, json, autoLogin bool
+	cpus, memory, disk                                     int
+	user, resolution                                       string
+	timeout                                                time.Duration
 }
 
 type exitCode int
@@ -238,6 +238,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	add("provision", "Install tools or run a persistent setup script", tools(), password(), script())
 
 	add("start", "Boot in the foreground", cpus(), memory(), screen(), gpu(), audio(), mountRO(), mountRW(), password(), &cli.BoolFlag{
+		Name:  "auto-login",
+		Usage: "Sign in once at the native desktop using the saved password",
+	}, &cli.BoolFlag{
 		Name:  "headless",
 		Usage: "Run without a display",
 	}, &cli.BoolFlag{
@@ -308,6 +311,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		script:     cmd.String("script"),
 		clt:        cmd.Bool("xcode-clt"),
 		stdin:      cmd.Bool("password-stdin"),
+		autoLogin:  cmd.Bool("auto-login"),
 		license:    cmd.Bool("accept-license"),
 		temporary:  cmd.Bool("temporary") || cmd.Name == "run",
 		force:      cmd.Bool("force"),
@@ -335,6 +339,10 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		return opts, errors.New("--resolution requires a native display")
 	}
 
+	if opts.autoLogin && opts.mode != "native" {
+		return opts, errors.New("--auto-login requires a native display")
+	}
+
 	if cmd.Name == "start" || cmd.Name == "run" {
 		opts.gpu, err = graphicsPolicy(cmd.Name, opts.mode, cmd.String("gpu"), cmd.IsSet("gpu"))
 		if err != nil {
@@ -355,7 +363,11 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return opts, fmt.Errorf("audio supports at most %d mounts (use --audio off for more)", maxShares-1)
 		}
 
-		if opts.stdin && len(opts.mounts) == 0 {
+		if opts.stdin && len(opts.mounts) == 0 && !opts.autoLogin {
+			if cmd.Name == "start" {
+				return opts, errors.New("--password-stdin requires --auto-login, --mount or --mount-rw")
+			}
+
 			return opts, errors.New("--password-stdin requires --mount or --mount-rw")
 		}
 	}

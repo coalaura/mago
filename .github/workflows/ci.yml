@@ -147,10 +147,12 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
 
-      - name: Test pixels and cursor
+      - name: Test pixels, cursor and one-time login
         run: |
           rustc --edition 2024 --test native/ovm_pixels.rs -o "$RUNNER_TEMP/pixels"
           "$RUNNER_TEMP/pixels"
+          rustc --edition 2024 --test native/ovm_login.rs -o "$RUNNER_TEMP/login"
+          "$RUNNER_TEMP/login"
 
       - name: Build standalone executable
         run: python3 native/build.py "$TARGET" --release-tag "$RELEASE_TAG"
