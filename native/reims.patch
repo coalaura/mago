@@ -1,0 +1,84 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index daa8d74..8560b74 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,11 +33,11 @@ reims-vgpu-graphics = { path = "crates/reims-vgpu-graphics" }
+ reims-vgpu-video = { path = "crates/reims-vgpu-video" }
+ # metal2vulkan's Metal types, for the Metal enums and descriptor values the runtime's calls take,
+ # from metal2vulkan's public repository at the commit both name.
+-metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan", rev = "00bf49fab9e257ef1e224e43148b765b06b8e281" }
++metal2vulkan = { path = "../metal/crates/metal2vulkan" }
+ # The Vulkan platform's runtime (architecture D1), metal2vulkan-runtime: a Metal-shaped API on
+ # Vulkan, one path for every device, under reims-vgpu-vulkan's `rt_platform` and `seam` and
+ # reims-vgpu's `pool::rt_blocks`.
+-metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan", rev = "00bf49fab9e257ef1e224e43148b765b06b8e281" }
++metal2vulkan-runtime = { path = "../metal/crates/metal2vulkan-runtime" }
+ # The hashes of the Vulkan platform's metallib sources (reims-vgpu-vulkan/build.rs).
+ sha2 = "0.10.9"
+ # A display window's swapchain on Linux (reims-vgpu-vulkan/src/swapchain.rs), at the runtime's
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index f383dcd..c3bd212 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1875,6 +1875,9 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+         let name = (properties.device_name_as_c_str())
+             .map(|name| name.to_string_lossy().into_owned())
+             .unwrap_or_default();
++        if properties.device_type == vk::PhysicalDeviceType::CPU {
++            continue;
++        }
+         match physical.check() {
+             Ok(floor) => candidates.push((physical, floor)),
+             Err(why) => below.push(format!("{name}: {why}")),
+@@ -1943,6 +1946,11 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     // helper's device takes too, leaves it out.
+     options.host_memory_limit = host_memory_limit;
+     let device = rt::Device::new(physical, options)?;
++    // SAFETY: this is a physical device of the live instance above.
++    let props = unsafe { raw.get_physical_device_properties(physical.raw()) };
++    if let Ok(name) = props.device_name_as_c_str() {
++        eprintln!("MAGO-GPU Vulkan {}", name.to_string_lossy());
++    }
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+     #[cfg(target_os = "linux")]
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 5da281d..eac170e 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -787,6 +787,15 @@ impl GraphicsDevice<DefaultPlatform> {
+         start_counts_rewrite();
+         GraphicsDevice::with_platform(DefaultPlatform::process(), config)
+     }
++
++    /// Use the VMM's shared section for BAR 2 (single display, no tail).
++    pub fn with_region(config: GraphicsConfig, region: Region) -> Result<GraphicsDevice, Error> {
++        if config.connected_displays.is_some() || region.size() != reims_vgpu_graphics::REGION_SIZE as u64 {
++            return Err(Error::InvalidArgument);
++        }
++        start_counts_rewrite();
++        GraphicsDevice::build(DefaultPlatform::process(), config, Some(region))
++    }
+ }
+
+ /// Starts, once a process, the thread that writes its degradation counts line every
+@@ -821,6 +830,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+     /// refuses the region's memory, a pipe or a thread, or has no GPU device the platform can use
+     /// (none, or one its driver refused).
+     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
++        Self::build(platform, config, None)
++    }
++
++    fn build(platform: Arc<P>, config: GraphicsConfig, supplied: Option<Region>) -> Result<Self, Error> {
+         entry::run(|_| {
+             let count = display_count(&config)?;
+             let pool_host = pool_host(&config)?;
+@@ -832,7 +845,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 Some(_) => usize::try_from(RGFX_SCANOUTS_SPAN).map_err(|_| Error::HostResources)?,
+                 None => 0,
+             };
+-            let region = (platform.graphics_region(size, tail))
++            let region = supplied.or_else(|| platform.graphics_region(size, tail))
+                 .or_else(|| Region::with_tail(size, tail))
+                 .ok_or(Error::HostResources)?;
+             let region = Arc::new(region);

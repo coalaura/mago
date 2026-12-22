@@ -1,5 +1,6 @@
 /.build/
 /assets/boot.zip
+/assets/gpu.zip
 /assets/boot.tmp
 /native/efi/*.efi
 /native/efi/*.EFI

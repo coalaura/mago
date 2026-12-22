@@ -52,7 +52,16 @@ func (vm *machine) client(ctx context.Context) error {
 		return err
 	}
 
-	if vm.action == "wait" {
+	switch vm.action {
+	case "password":
+		password, err := vm.adminPassword()
+		if err != nil {
+			return err
+		}
+
+		_, err = fmt.Fprintln(os.Stdout, password)
+		return err
+	case "wait":
 		return vm.wait(ctx)
 	}
 
@@ -85,6 +94,10 @@ func (vm *machine) client(ctx context.Context) error {
 			resolution = session.Resolution
 
 			fmt.Printf("Running  %s  %s  temporary=%t\n", session.Action, session.Mode, session.Temporary)
+
+			if session.SharedGPU {
+				fmt.Println("GPU  shared  " + gpuLabel(session.HostGPU))
+			}
 
 			for _, share := range session.Mounts {
 				fmt.Println("VirtioFS ", share)

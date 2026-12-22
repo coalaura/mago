@@ -40,7 +40,8 @@ mago start tahoe
 
 - Add `--xcode-clt` to install and verify Apple's Command Line Tools during setup.
 - Add `--watch` to observe installation in a view-only window. You can resize or close the window while setup continues. It ignores guest input and reopens after each reboot.
-- **Save the generated password** shown at completion in an interactive terminal. Mago hides it when `CI` is set, stderr is redirected or `--quiet` is enabled. For unattended setup with a known password, use `--password-stdin`. SSH uses its own key.
+- Use `mago password tahoe` to see the saved login password again. On Windows, run it under the account that created the VM. Changing the password inside macOS leaves the saved copy unchanged.
+- For unattended setup with a known password, use `--password-stdin`. Creation hides the password in CI, with redirected stderr or with `--quiet`. SSH uses its own key.
 
 Progress updates in place on an interactive terminal, while CI and redirected stderr receive periodic status lines. Pass `-q` / `--quiet` to suppress progress output, or `-v` / `--verbose` for diagnostics and raw Software Update output. Mago also saves the installer output to `clt.log` in the boot log directory.
 
@@ -54,6 +55,7 @@ Each VM lives in its own directory. Pass a relative or absolute path, or omit th
 | `mago start tahoe` | Boot the VM in the foreground with a desktop window. Changes persist by default. |
 | `mago wait tahoe` | Wait for SSH and all requested mounts. |
 | `mago ssh tahoe [command]` | Open an interactive shell or execute a quoted command. |
+| `mago password tahoe` | Print only the saved password, even while stopped. Keep its output out of logs. |
 | `mago status tahoe` | Show VM configuration and runtime state. Add `--json` for scripts. |
 | `mago stop tahoe` | Request a clean shutdown and wait for the VM to exit. |
 | `mago provision tahoe --xcode-clt` | Install tools persistently. Use `--script setup.sh` for custom setup. |
@@ -85,9 +87,34 @@ Flags passed to `start` apply to a single boot. To change defaults permanently, 
 
 In the native desktop window:
 
-- `F10` toggles the host cursor.
+- `F10` toggles the host cursor on the framebuffer. Shared graphics uses the host cursor.
 - `F11` sends Option.
 - `F12` sends Command.
+
+### Shared graphics (experimental)
+
+The native desktop tries [Reims](https://github.com/steelbrain/reims-vgpu) by default. It presents a virtual PCI display to Tahoe and translates Metal commands to Vulkan. Windows or Linux keeps using the same GPU. No separate renderer, guest download or dedicated card is required.
+
+| Option | Behavior |
+| --- | --- |
+| `--gpu auto` | Try hardware rendering. Fall back to the framebuffer if the probe fails. |
+| `--gpu shared` | Require shared graphics. Fail before starting a job if the guest cannot register the accelerator. |
+| `--gpu off` | Use the original display path. Skip Vulkan and the Reims drivers. |
+
+`run` and `start --headless` default to off. Either accepts an explicit GPU request. VNC, installation, and provisioning keep their original display paths. Shared graphics uses one PCIe port, leaving room for 30 mounts.
+
+Try the new path with a disposable disk first. The second command compiles a Metal shader and verifies its results using the guest Command Line Tools.
+
+```sh
+mago start tahoe --gpu shared --temporary
+mago run tahoe --gpu shared --source tools -- /bin/sh test-gpu.sh
+```
+
+- `mago status` shows the host adapter (`active.host_gpu` in JSON). Mago supplies this name to System Information. On x86-64, Metal keeps [Reims’ compatibility name](https://github.com/steelbrain/reims-vgpu/blob/926083754f2818010fbcc32137a28ef0db3d1072/guest/kext/src/RgfxDeviceName.hpp), which can start with `AMD -` even on NVIDIA and Intel hardware.
+- The host needs a compatible Vulkan driver. Linux requires kernel 7.2 or newer. The probe creates the device and reads a frame before attaching the VM disk.
+- Reims loads guest kernel extensions and installs its Metal bundle, helper and video preferences inside macOS. Those changes persist on a normal boot. `--gpu off` skips injection for that boot and leaves any installed files in place.
+- If the driver fails to register after SSH connects, auto mode requests a clean shutdown and retries once without Reims, before mounting shares or running a job. It never retries a panic, a failed shutdown or a started job.
+- Check `.mago/logs/<boot>/gpu-probe/openvmm.log` for the host probe and `openvmm.log` in the boot directory for the guest driver and display handoff. Look for `MAGO-GPU` lines.
 
 ### SSH access
 
@@ -156,7 +183,7 @@ mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /V
 
 ## Building from source
 
-Build on Linux with the toolchain configured in [CI](.github/workflows/ci.yml). The native build verifies, patches and links OpenVMM into the Go executable. Plain `go build` produces a development supervisor without an embedded hypervisor. Both default to version `dev`.
+Build on Linux with the toolchain configured in [CI](.github/workflows/ci.yml). The native build verifies the pinned OpenVMM, Reims and metal2vulkan source archives, applies the patches under `native/` and links the renderer into the Go executable. It packages the matching x86-64 drivers from the verified Reims archive in `assets/gpu.zip`. Plain `go build` produces a development supervisor without an embedded hypervisor. Both default to version `dev`.
 
 ```sh
 python3 tools/pack.py --download
@@ -181,11 +208,12 @@ To exercise a real guest, run **Test** manually on the default branch. Use a tru
 | Option | Guest checks |
 | --- | --- |
 | `guest` | Start, wait, SSH, stop, disposable disk isolation, exit codes, workspace and artifact transfer. No live mounts required. |
+| `gpu` | Shared GPU with Metal shader compilation, dispatch and readback. Requires a Vulkan driver and guest Command Line Tools. |
 | `virtiofs` | Live read-only and writable shares in `start` and `run`. Requires existing Network Volumes access for the guest SSH service. |
 
 For a benchmark with one warmup and three CSV samples, run `mago run tahoe --source tools -- /bin/zsh -f measure.zsh` on a VM with the Command Line Tools installed.
 
-[Release](.github/workflows/release.yml) stamps both executables from the Git tag. For example, `v0.3.3` produces `mago version 0.3.3`. Tags such as `v0.3.3-rc.1` publish a prerelease. CI checks the version on each platform, signs with `COALAURA_PFX` and `COALAURA_PFX_PASSWORD`, verifies the signatures and timestamps, then publishes checksums, notices and build attestations.
+[Release](.github/workflows/release.yml) stamps both executables from the Git tag. For example, `v0.5.0` produces `mago version 0.5.0`. Tags such as `v0.5.0-rc.1` publish a prerelease. CI checks the version on each platform, signs with `COALAURA_PFX` and `COALAURA_PFX_PASSWORD`, verifies the signatures and timestamps, then publishes checksums, notices and build attestations.
 
 ## License
 

@@ -63,6 +63,8 @@ type active struct {
 	Action     string  `json:"action"`
 	Phase      string  `json:"phase"`
 	Mode       string  `json:"mode"`
+	SharedGPU  bool    `json:"shared_gpu,omitempty"`
+	HostGPU    string  `json:"host_gpu,omitempty"`
 	Port       int     `json:"ssh_port"`
 	VNC        int     `json:"vnc_port,omitempty"`
 	Temporary  bool    `json:"temporary"`
@@ -297,8 +299,10 @@ func (vm *machine) adminPassword() (string, error) {
 
 	data, err := protect(raw, false)
 	if err != nil {
-		return "", fmt.Errorf("read saved password or supply --password-stdin: %w", err)
+		return "", fmt.Errorf("cannot open saved password with this account: %w", err)
 	}
+
+	defer clear(data)
 
 	if !passwordPattern.Match(data) {
 		return "", errors.New("invalid stored password")
@@ -520,6 +524,14 @@ func (vm *machine) own(ctx context.Context) error {
 	}
 
 	proof, err := vm.boot(ctx, hard, "ready")
+	if retryFramebuffer(ctx, vm.gpu, proof, err) {
+		log.Warnln("Guest GPU unavailable. Restarting once with the framebuffer")
+
+		vm.gpu = "off"
+
+		proof, err = vm.boot(ctx, hard, "ready")
+	}
+
 	if proof.powerOff && proof.unmounted {
 		receiptErr := writeFile(filepath.Join(vm.private, "last-shutdown"), []byte(session))
 		if receiptErr != nil {

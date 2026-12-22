@@ -16,6 +16,10 @@ on:
         description: Test the Tahoe lifecycle, SSH, snapshots and artifacts
         type: boolean
         default: false
+      gpu:
+        description: Test shared Metal compute on a Vulkan host and a Tahoe VM with the Command Line Tools
+        type: boolean
+        default: false
       virtiofs:
         description: Test experimental live mounts on a VM with Network Volumes access
         type: boolean
@@ -94,7 +98,7 @@ jobs:
           test -z "$(gofmt -l *.go)"
           sudo apt-get update
           sudo apt-get install -y zsh
-          for script in guest/*.sh; do bash -n "$script"; done
+          for script in guest/*.sh tools/*.sh; do bash -n "$script"; done
           for script in tools/*.zsh; do zsh -n "$script"; done
 
   build:
@@ -108,7 +112,7 @@ jobs:
         os: [linux, windows]
     env:
       TARGET: ${{ matrix.os }}
-      RUSTUP_TOOLCHAIN: 1.97.0
+      RUSTUP_TOOLCHAIN: 1.98.1
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -132,13 +136,13 @@ jobs:
 
       - name: Install build tools
         run: |
-          packages=(build-essential pkg-config clang libclang-dev libx11-dev libssl-dev protobuf-compiler libprotobuf-dev patch)
+          packages=(build-essential cmake pkg-config clang libclang-dev libx11-dev libssl-dev protobuf-compiler libprotobuf-dev patch)
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           if [[ "$TARGET" == windows ]]; then
             packages+=(g++-mingw-w64-x86-64-posix)
             rustup target add x86_64-pc-windows-gnu --toolchain "$RUSTUP_TOOLCHAIN"
           else
-            packages+=(xvfb xauth xdotool)
+            packages+=(xvfb xauth xdotool libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl-dev)
           fi
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
@@ -150,6 +154,9 @@ jobs:
 
       - name: Build standalone executable
         run: python3 native/build.py "$TARGET" --release-tag "$RELEASE_TAG"
+
+      - name: Stage the embedded graphics drivers
+        run: go test -count=1 -run '^TestGPUDriverSet$' .
 
       - name: Exercise embedded Linux engine
         if: matrix.os == 'linux'
@@ -193,7 +200,7 @@ jobs:
 
   guest:
     name: Tahoe lifecycle
-    if: github.event_name == 'workflow_dispatch' && (inputs.guest || inputs.virtiofs) && github.ref_name == github.event.repository.default_branch
+    if: github.event_name == 'workflow_dispatch' && (inputs.guest || inputs.virtiofs || inputs.gpu) && github.ref_name == github.event.repository.default_branch
     needs: [test, windows]
     runs-on: [self-hosted, Windows, X64, mago-whp]
     timeout-minutes: 45
@@ -215,3 +222,10 @@ jobs:
         if: inputs.virtiofs
         shell: pwsh
         run: ./tools/test-guest.ps1 -VM $env:MAGO_TEST_VM -VirtioFS
+
+      - name: Test shared GPU and Metal compute
+        if: inputs.gpu
+        shell: pwsh
+        run: |
+          .\dist\mago-windows-amd64.exe run $env:MAGO_TEST_VM --gpu shared --source tools -- /bin/sh test-gpu.sh
+          if ($LASTEXITCODE -ne 0) { throw "Metal compute check failed ($LASTEXITCODE)" }

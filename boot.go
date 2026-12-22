@@ -60,6 +60,8 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	vm.live.Mode = mode
 	vm.live.Phase = phase
 	vm.live.Ready = false
+	vm.live.SharedGPU = false
+	vm.live.HostGPU = ""
 	vm.live.CPUs = spec.CPUs
 	vm.live.Memory = spec.Memory
 	vm.live.Resolution = spec.Resolution
@@ -130,15 +132,8 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 		return proof, err
 	}
 
-	baseline := filepath.Join(work, "probe")
-
-	err = os.Mkdir(baseline, 0700)
-	if err != nil {
-		return proof, err
-	}
-
 	defer func() {
-		images := []string{"probe.img", "probe/probe.img", "MSVM.fd", "tools.img", "recovery.img"}
+		images := []string{"probe.img", "probe/probe.img", "gpu-probe/probe.img", "MSVM.fd", "tools.img", "recovery.img"}
 
 		for _, name := range images {
 			os.Remove(filepath.Join(work, name))
@@ -156,13 +151,39 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 
 	var shares []mount
 
+	policy := "off"
+
 	if phase == "ready" {
 		shares = vm.mounts
+		policy = vm.gpu
 	}
 
-	vendor, err := vm.probe(ctx, baseline, fw, spec, mode, len(shares))
+	probe := func(ctx context.Context, path string, shared bool) (string, error) {
+		resolution := ""
+
+		if shared {
+			resolution = spec.Resolution
+		}
+
+		return vm.probe(ctx, path, fw, spec, mode, len(shares), resolution)
+	}
+
+	vendor, gpu, err := chooseGraphics(ctx, policy, work, len(shares), graphicsHost, probe)
 	if err != nil {
-		return proof, fmt.Errorf("firmware probe: %w (see %s)", err, baseline)
+		return proof, fmt.Errorf("firmware probe: %w (see %s)", err, work)
+	}
+
+	vm.live.SharedGPU = gpu.enabled
+	vm.live.HostGPU = gpu.name
+
+	gpuMode := ""
+
+	if gpu.enabled {
+		gpuMode = spec.Resolution
+
+		if !vm.temporary {
+			log.Subln("Reims can install its Metal bundle and helper on the guest disk")
+		}
 	}
 
 	debug("Firmware verified %s with %d virtual processors", vendor, spec.CPUs)
@@ -171,7 +192,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 		log.Subf("Verified VirtioFS PCIe layout on buses %d-%d\n", mountBus, mountBus+maxShares)
 	}
 
-	profile := firmware{vendor: vendor, mode: mode, recovery: isRecovery, shares: len(shares) != 0}
+	profile := firmware{vendor: vendor, mode: mode, recovery: isRecovery, shares: len(shares) != 0, gpu: gpu}
 
 	err = stageEFI(ctx, work, spec, profile)
 	if err != nil {
@@ -221,7 +242,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 
 	args := bootArguments(fw, spec, mode, vm.live.VNC)
 	args = attach(args, vm.diskPath, vm.temporary, vm.live.Port, isRecovery)
-	args = attachMounts(args, shares)
+	args = attachDevices(args, shares, gpuMode)
 
 	log.Subln("Booting macOS")
 
@@ -243,19 +264,24 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	return proof, err
 }
 
-func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode string, ports int) (string, error) {
+func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode string, ports int, gpuMode string) (string, error) {
+	err := os.Mkdir(path, 0700)
+	if err != nil {
+		return "", err
+	}
+
 	if mode != "headless" {
 		mode = "windowless"
 	}
 
 	defer heartbeat("Checking virtual hardware")()
 
-	err := stageEFI(ctx, path, spec, firmware{mode: mode})
+	err = stageEFI(ctx, path, spec, firmware{mode: mode})
 	if err != nil {
 		return "", err
 	}
 
-	args := attachMountPorts(bootArguments(fw, spec, mode, 0), ports)
+	args := attachPorts(bootArguments(fw, spec, mode, 0), ports, gpuMode)
 
 	child, err := startEngine(path, args, true)
 	if err != nil {
@@ -284,7 +310,7 @@ func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode
 		return "", err
 	}
 
-	return validateProbe(raw, spec.CPUs, mode == "headless", ports != 0)
+	return validateProbe(raw, spec.CPUs, mode == "headless", ports != 0 || gpuMode != "")
 }
 
 func bootArguments(fw string, spec config, mode string, vnc int) []string {

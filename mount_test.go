@@ -145,7 +145,7 @@ func TestMountDirectories(t *testing.T) {
 
 func TestVirtioFSDevices(t *testing.T) {
 	base := []string{"--single-process"}
-	if !slices.Equal(attachMounts(base, nil), base) {
+	if !slices.Equal(attachDevices(base, nil, ""), base) {
 		t.Fatal("added PCIe devices to a normal boot")
 	}
 
@@ -169,12 +169,12 @@ func TestVirtioFSDevices(t *testing.T) {
 		"pcie_port=fs1:mago-out,/out,uid=501,gid=20",
 	}
 
-	ports := attachMountPorts(base, len(mounts))
+	ports := attachPorts(base, len(mounts), "")
 	if !slices.Equal(ports, want[:8]) {
 		t.Fatalf("probe should have empty ports: %q", ports)
 	}
 
-	got := attachMounts(base, mounts)
+	got := attachDevices(base, mounts, "")
 	if !slices.Equal(got, want) {
 		t.Fatalf("unexpected OpenVMM devices: %q", got)
 	}

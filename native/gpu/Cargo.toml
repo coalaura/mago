@@ -1,0 +1,17 @@
+[package]
+name = "mago_gpu"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reims-vgpu = { path = "../../../../reims/crates/reims-vgpu", default-features = false }
+reims-vgpu-graphics = { path = "../../../../reims/crates/reims-vgpu-graphics" }
+anyhow.workspace = true
+chipset_device.workspace = true
+inspect.workspace = true
+mesh.workspace = true
+pci_core.workspace = true
+pci_resources.workspace = true
+sparse_mmap.workspace = true
+vmcore.workspace = true
+vm_resource.workspace = true

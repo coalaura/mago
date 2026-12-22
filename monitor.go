@@ -20,7 +20,7 @@ import (
 type login struct {
 	client   *ssh.Client
 	err      error
-	mountErr error
+	setupErr error
 }
 
 type monitor struct {
@@ -158,12 +158,12 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 
 			client = attempt.client
 
-			if attempt.mountErr != nil {
+			if attempt.setupErr != nil {
 				// A cancelled SSH session may already be closed. Reconnect for shutdown.
 				client.Close()
 				client = nil
 
-				session.result = attempt.mountErr
+				session.result = attempt.setupErr
 				stopRequested = true
 
 				continue
@@ -173,27 +173,51 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				continue
 			}
 
-			if !session.connected && len(vm.mounts) != 0 {
-				// Rejoin the login path only after mounting. Until then keep
+			if !session.connected && (vm.live.SharedGPU || len(vm.mounts) != 0) {
+				// Rejoin the login path only after device setup. Until then keep
 				// servicing signals and the engine without publishing readiness.
 				session.connected = true
 				session.stage = "Mounting host directories"
-				session.result = errors.New("guest stopped before VirtioFS setup completed")
+
+				if vm.live.SharedGPU {
+					session.stage = "Checking guest graphics"
+				}
+
+				session.result = errors.New("guest stopped during device setup")
 
 				log.Subln(session.stage)
-
 				pending = true
 
-				go func(conn *ssh.Client) {
-					err := vm.mountGuest(jobCtx, conn)
+				go func(conn *ssh.Client, gpu bool, work string) {
+					var err error
+
+					if gpu {
+						err = waitForGraphics(jobCtx, work)
+					}
+
+					if err == nil && len(vm.mounts) != 0 {
+						err = vm.mountGuest(jobCtx, conn)
+					}
 
 					select {
-					case attempts <- login{client: conn, mountErr: err}:
+					case attempts <- login{client: conn, setupErr: err}:
 					case <-lifetime.Done():
 					}
-				}(client)
+				}(client, vm.live.SharedGPU, vm.work)
 
 				continue
+			}
+
+			if vm.live.SharedGPU {
+				// A multi-adapter host may have changed since the firmware probe.
+				current := vulkanName(tailFile(filepath.Join(vm.work, "openvmm.log"), 4<<20))
+				if current != "" && current != vm.live.HostGPU {
+					vm.live.HostGPU = current
+
+					log.Subln("Active GPU  " + gpuLabel(current))
+				}
+
+				log.Subln("Guest registered the Reims accelerator")
 			}
 
 			session.connected = true

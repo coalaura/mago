@@ -187,6 +187,7 @@ fn animate(
     let mut window = window; // drop the window before the backing storage
     let request = if window.is_some() { requested_mode() } else { None };
     let mut boot = BootGate::new(request, Instant::now());
+    let mut accelerated = false;
     let mut pending = None;
     let mut last_request = 0u64;
     let mut check = Instant::now();
@@ -201,9 +202,28 @@ fn animate(
         let signal = if tick >= check && boot.requested.is_some() {
             std::fs::read_to_string("ovm-scanout").ok()
         } else { None };
-        let current = boot.frame(&mut view, tick, signal.as_deref());
+        let firmware = boot.frame(&mut view, tick, signal.as_deref());
+        let visible = window.as_ref().is_some_and(|ui| ui.drawable());
+        let gpu = if visible {
+            mago_gpu::scanout(&mut surface.words)
+        } else if accelerated {
+            surface.size
+        } else {
+            None
+        };
+        if accelerated != gpu.is_some() {
+            accelerated = gpu.is_some();
+            eprintln!("MAGO-GPU scanout active={accelerated}");
+        }
+        let current = gpu.or(firmware);
         if current != surface.size {
-            surface.set(current);
+            if let Some((width, _)) = gpu {
+                // read_display has already populated the stable minifb allocation.
+                surface.size = gpu;
+                surface.row.resize(width * 4, 0);
+            } else {
+                surface.set(current);
+            }
             if let Some((w, h)) = current {
                 eprintln!("OVM-DIRECT mode {w}x{h}");
             } else {
@@ -228,9 +248,11 @@ fn animate(
                 }
             }
         }
-        let visible = window.as_ref().is_some_and(|ui| ui.drawable());
         if current.is_some() && (visible || pending.is_some() || start.is_some()) {
-            surface.copy(&mut view);
+            if !accelerated {
+                surface.copy(&mut view);
+            }
+
             let now = Instant::now();
             let pixels = surface.pixels();
             if let Some(id) = start {
@@ -243,12 +265,15 @@ fn animate(
                     meter.record(now, pixels);
                 }
             }
-            if let Some((w,_)) = current {
-                if visible { view.ovm_composite(pixels, w); }
+
+            if let Some((width, _)) = current {
+                if visible && !accelerated {
+                    view.ovm_composite(pixels, width);
+                }
             }
         }
         if let Some(ui) = window.as_mut() {
-            if !ui.update(&mut surface)? {
+            if !ui.update(&mut surface, accelerated)? {
                 eprintln!("OVM-DIRECT closed. The VM keeps running.");
                 return Ok(());
             }
@@ -416,7 +441,7 @@ impl Desktop {
         }
     }
 
-    fn update(&mut self, surface: &mut Surface) -> Result<bool> {
+    fn update(&mut self, surface: &mut Surface, accelerated: bool) -> Result<bool> {
         let (w,h) = surface.size.unwrap_or(INITIAL);
         // Pump messages through the same minifb API even while minimized.
         let client = self.window.get_size();
@@ -454,7 +479,7 @@ impl Desktop {
             self.leave_image();
             return Ok(true);
         };
-        self.show_host(self.host_override);
+        self.show_host(accelerated || self.host_override);
         let held = u8::from(self.window.get_mouse_down(MouseButton::Left))
             | (u8::from(self.window.get_mouse_down(MouseButton::Middle)) << 1)
             | (u8::from(self.window.get_mouse_down(MouseButton::Right)) << 2);
@@ -680,7 +705,7 @@ pub(crate) fn demo(interactive: bool, watch: bool) -> Result<()> {
             }
         }
         view.ovm_composite(pixels, w);
-        if !ui.update(&mut surface)? { break; }
+        if !ui.update(&mut surface, false)? { break; }
         if watch {
             anyhow::ensure!(ui.keys.0.borrow().is_empty() && ui.held.is_empty() && ui.pointer == (0, 0, 0) && !ui.host_override, "watch window processed input");
         }

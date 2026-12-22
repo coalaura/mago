@@ -18,13 +18,13 @@ import (
 )
 
 type options struct {
-	action, dir, mode, source, output, script   string
-	args                                        []string
-	mounts                                      []mount
-	temporary, license, clt, stdin, force, json bool
-	cpus, memory, disk                          int
-	user, resolution                            string
-	timeout                                     time.Duration
+	action, dir, mode, gpu, source, output, script string
+	args                                           []string
+	mounts                                         []mount
+	temporary, license, clt, stdin, force, json    bool
+	cpus, memory, disk                             int
+	user, resolution                               string
+	timeout                                        time.Duration
 }
 
 type exitCode int
@@ -172,6 +172,15 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		}
 	}
 
+	gpu := func() cli.Flag {
+		return &cli.StringFlag{
+			Name:        "gpu",
+			Value:       "auto",
+			HideDefault: true,
+			Usage:       "Experimental shared Vulkan graphics (auto, shared, off). Defaults to auto for desktop, off otherwise",
+		}
+	}
+
 	mountRO := func() cli.Flag {
 		return &cli.StringSliceFlag{
 			Name:  "mount",
@@ -219,7 +228,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("provision", "Install tools or run a persistent setup script", tools(), password(), script())
 
-	add("start", "Boot in the foreground", cpus(), memory(), screen(), mountRO(), mountRW(), password(), &cli.BoolFlag{
+	add("start", "Boot in the foreground", cpus(), memory(), screen(), gpu(), mountRO(), mountRW(), password(), &cli.BoolFlag{
 		Name:  "headless",
 		Usage: "Run without a display",
 	}, &cli.BoolFlag{
@@ -242,8 +251,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("wait", "Wait for SSH and requested mounts", timeout(600))
 	add("ssh", "Open a guest shell or run a remote command")
+	add("password", "Print the saved macOS login password to stdout")
 
-	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), mountRO(), mountRW(), password(), &cli.StringFlag{
+	add("run", "Execute a job in a disposable guest", cpus(), memory(), timeout(3600), script(), gpu(), mountRO(), mountRW(), password(), &cli.StringFlag{
 		Name:  "source",
 		Usage: "Copy a host directory into the guest workspace",
 	}, &cli.StringFlag{
@@ -317,6 +327,11 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 	}
 
 	if cmd.Name == "start" || cmd.Name == "run" {
+		opts.gpu, err = graphicsPolicy(cmd.Name, opts.mode, cmd.String("gpu"), cmd.IsSet("gpu"))
+		if err != nil {
+			return opts, err
+		}
+
 		opts.mounts, err = parseMounts(cmd.StringSlice("mount"), cmd.StringSlice("mount-rw"))
 		if err != nil {
 			return opts, err
@@ -361,7 +376,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 func execute(ctx context.Context, opts options) error {
 	vm := newMachine(opts)
 
-	if opts.action == "status" || opts.action == "ssh" || opts.action == "wait" || opts.action == "stop" {
+	switch opts.action {
+	case "status", "ssh", "wait", "stop", "password":
 		return vm.client(ctx)
 	}
 

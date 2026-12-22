@@ -26,6 +26,7 @@ type firmware struct {
 	mode     string
 	recovery bool
 	shares   bool
+	gpu      sharedGraphics
 }
 
 func cpuTerms(count int) []byte {
@@ -150,7 +151,11 @@ func firmwareProfile(spec config, settings firmware) ([]byte, error) {
 		settings["boot-args"] = settings["boot-args"].(string) + " -hvgfxoff -hvgfxboff -hvkbdoff -hvmouseoff"
 	}
 
-	if settings.shares {
+	if settings.gpu.enabled {
+		settings.gpu.configure(profile, kernel, headless)
+	}
+
+	if settings.shares || settings.gpu.enabled {
 		patchMountACPI(acpi)
 	}
 
@@ -199,7 +204,18 @@ func efiFiles(spec config, settings firmware) (map[string][]byte, error) {
 		return nil, err
 	}
 
-	if settings.shares {
+	if settings.gpu.enabled {
+		drivers, err := graphicsFiles()
+		if err != nil {
+			return nil, err
+		}
+
+		for path, data := range drivers {
+			files["EFI/OC/Kexts/"+path] = data
+		}
+	}
+
+	if settings.shares || settings.gpu.enabled {
 		err = restrictHyperVRoot(files)
 		if err != nil {
 			return nil, err

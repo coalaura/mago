@@ -122,6 +122,8 @@ func TestCLI(t *testing.T) {
 		{"create tahoe --accept-license --watch --resolution 1920x1080", "watch", false, false},
 		{"start tahoe --watch", "", false, true},
 		{"provision tahoe --xcode-clt", "headless", false, false},
+		{"password tahoe", "native", false, false},
+		{"password tahoe extra", "", false, true},
 		{"start tahoe --vnc --headless", "", false, true},
 		{"run tahoe", "", false, true},
 		{"run tahoe --script build.sh -- cmd", "", false, true},

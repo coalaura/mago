@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	gpuSlot           = 31
 	maxMountArgSize   = len(" ro 'mago-'") + 24
 	maxTargetArgSize  = len(" '/Volumes/mago-'") + 24
 	mountAccessDenied = exitCode(77)
@@ -251,15 +252,26 @@ func mountDirectory(dir string) (string, error) {
 }
 
 // Probe the same root and ports without exporting any host directories.
-func attachMountPorts(args []string, count int) []string {
-	if count == 0 {
+func attachPorts(args []string, count int, gpuMode string) []string {
+	if count == 0 && gpuMode == "" {
 		return args
 	}
 
 	// OpenVMM enables legacy CF8/CFC access for segment 0 buses 0..255.
 	// Keep the real PCIe devices off HyperVPCIRoot's synthetic bus 0.
 	root := fmt.Sprintf("mago,start_bus=%d,end_bus=%d", mountBus, mountBus+maxShares)
+
+	if gpuMode != "" {
+		// Leave a 1 GiB aligned aperture for BAR 2 and space for 32-bit
+		// registers, doorbells and the other ports. ECAM stays below 4 GiB.
+		root += ",low_mmio_base=0x80000000,low_mmio=1536M,high_mmio=2G"
+	}
+
 	args = append(args, "--pcie-root-complex", root, "--pcie-ecam-below-4gb")
+
+	if gpuMode != "" {
+		args = append(args, "--pcie-root-port", fmt.Sprintf("mago:gpu,addr=%d", gpuSlot), "--ovm-gpu", gpuMode)
+	}
 
 	for index := range count {
 		args = append(args, "--pcie-root-port", fmt.Sprintf("mago:fs%d,addr=%d", index, index+1))
@@ -270,8 +282,8 @@ func attachMountPorts(args []string, count int) []string {
 
 // The default bus differs between hosts. Use standard PCIe on both so the
 // guest can discover these devices without a Hyper-V virtual PCI driver.
-func attachMounts(args []string, mounts []mount) []string {
-	args = attachMountPorts(args, len(mounts))
+func attachDevices(args []string, mounts []mount, gpuMode string) []string {
+	args = attachPorts(args, len(mounts), gpuMode)
 
 	for index, share := range mounts {
 		port := fmt.Sprintf("fs%d", index)

@@ -115,6 +115,78 @@ func TestDirectoryLease(t *testing.T) {
 	}
 }
 
+func TestPasswordCommand(t *testing.T) {
+	vm := newMachine(options{dir: t.TempDir(), action: "create", license: true})
+
+	err := secureDir(vm.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vm.password = randomHex(12)
+
+	err = vm.initialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run through the CLI, including loading a fresh machine from disk.
+	// Keep any captured credentials out of test failure messages.
+	check := func(want string, success bool) {
+		t.Helper()
+
+		file, err := os.CreateTemp(t.TempDir(), "output")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		saved := os.Stdout
+		os.Stdout = file
+
+		defer func() {
+			os.Stdout = saved
+		}()
+
+		commandErr := cliRun([]string{"mago", "password", vm.dir}, execute)
+
+		err = file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		output, err := os.ReadFile(file.Name())
+		if err != nil || (commandErr == nil) != success || string(output) != want {
+			t.Fatal("unexpected password command result")
+		}
+	}
+
+	check(vm.password+"\n", true)
+
+	if exists(vm.lease) {
+		t.Fatal("password command created a lease")
+	}
+
+	lease, err := lock(vm.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer lease.Close()
+
+	check(vm.password+"\n", true)
+
+	writeFixture(t, vm.secret, []byte("damaged"))
+
+	check("", false)
+
+	err = os.Remove(vm.secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check("", false)
+}
+
 func TestCheckpoints(t *testing.T) {
 	state := checkpoint{Phase: "recovery"}
 
@@ -219,23 +291,31 @@ func TestResumableDownload(t *testing.T) {
 // Only the guest command responses and hypervisor exit are simulated.
 func TestJobLifecycle(t *testing.T) {
 	t.Run("snapshot", func(t *testing.T) {
-		testJob(t, false, "")
+		testJob(t, false, false, "")
 	})
 
 	t.Run("snapshot and shares", func(t *testing.T) {
-		testJob(t, true, "")
+		testJob(t, true, false, "")
+	})
+
+	t.Run("GPU registration before mounts and job", func(t *testing.T) {
+		testJob(t, true, true, "")
+	})
+
+	t.Run("failed GPU shuts down without a job", func(t *testing.T) {
+		testJob(t, false, true, "gpu")
 	})
 
 	t.Run("mount failure shuts down without a job", func(t *testing.T) {
-		testJob(t, true, "setup")
+		testJob(t, true, false, "setup")
 	})
 
 	t.Run("access denial shuts down without a job", func(t *testing.T) {
-		testJob(t, true, "access")
+		testJob(t, true, false, "access")
 	})
 }
 
-func testJob(t *testing.T, withMounts bool, failure string) {
+func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 	vm := newMachine(options{dir: t.TempDir(), action: "run", temporary: true, args: []string{"sh", "-c", "exit 37"}})
 	vm.spec = testConfig()
 	vm.work = t.TempDir()
@@ -303,7 +383,17 @@ func testJob(t *testing.T, withMounts bool, failure string) {
 	child := &engine{finished: make(chan error, 1)}
 
 	writeFixture(t, filepath.Join(vm.work, "serial.log"), []byte("vfs_unmountall(system) end\nnumMountedAPFSVolumes 0\n"))
-	writeFixture(t, filepath.Join(vm.work, "openvmm.log"), []byte("guest halted reason=PowerOff\n"))
+
+	vm.live.SharedGPU = gpu
+	hostLog := "guest halted reason=PowerOff\n"
+
+	if failure == "gpu" {
+		hostLog += "MAGO-GPU guest bundle status 0x00000003\n"
+	} else if gpu {
+		hostLog += "MAGO-GPU Vulkan " + testGPUModel + "\nMAGO-GPU guest accelerator registered\n"
+	}
+
+	writeFixture(t, filepath.Join(vm.work, "openvmm.log"), []byte(hostLog))
 
 	served := make(chan error, 1)
 
@@ -348,6 +438,14 @@ func testJob(t *testing.T, withMounts bool, failure string) {
 		t.Fatal(serveErr)
 	}
 
+	if failure == "gpu" {
+		if !retryFramebuffer(ctx, "auto", proof, err) || exists(vm.output) {
+			t.Fatalf("expected clean exit before job on GPU failure: %v", err)
+		}
+
+		return
+	}
+
 	if failure != "" {
 		if err == nil || !strings.Contains(err.Error(), "VirtioFS") || exists(vm.output) {
 			t.Fatalf("expected mount failure before job: %v", err)
@@ -358,6 +456,10 @@ func testJob(t *testing.T, withMounts bool, failure string) {
 		}
 
 		return
+	}
+
+	if gpu && vm.live.HostGPU != testGPUModel {
+		t.Error("active session did not retain the renderer's device name")
 	}
 
 	if !errors.Is(err, exitCode(37)) {

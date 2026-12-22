@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "ea38b80128a452a59406815d2c9ae8f880e263b8"
@@ -31,23 +33,68 @@ def command(*args, cwd=ROOT, **kwargs):
         raise
 
 
-def prepare():
-    BUILD.mkdir(exist_ok=True)
-    archive = BUILD / (REVISION + ".tar.gz")
+def unpack(repo, revision, digest, destination):
+    archive = BUILD / (revision + ".tar.gz")
     if not archive.exists():
-        url = "https://codeload.github.com/microsoft/openvmm/tar.gz/" + REVISION
-        with urllib.request.urlopen(url, timeout=120) as response, archive.with_suffix(".part").open("wb") as target:
+        url = f"https://codeload.github.com/{repo}/tar.gz/{revision}"
+        partial = archive.with_suffix(".part")
+        with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as target:
             shutil.copyfileobj(response, target)
-        archive.with_suffix(".part").replace(archive)
+        partial.replace(archive)
+
     with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != DIGEST:
-            raise ValueError(f"OpenVMM checksum mismatch in {archive}")
-    if SOURCE.exists():
-        shutil.rmtree(SOURCE)
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError(f"{repo} checksum mismatch in {archive}")
+
+    if destination.exists():
+        shutil.rmtree(destination)
+
     with tarfile.open(archive) as source:
         source.extractall(BUILD, filter="data")
-    patch = ROOT / "native/openvmm.patch"
-    command("patch", "--batch", "--fuzz=0", "-p1", "-i", patch, cwd=SOURCE)
+
+    root = BUILD / f"{repo.split('/')[-1]}-{revision}"
+    if root != destination:
+        root.rename(destination)
+
+
+def graphics_bundle():
+    # Keep the guest set in lockstep with the wire protocol in the host build.
+    source = BUILD / "reims/guest/prebuilt"
+    manifest = tomllib.loads((source / "set.toml").read_text())
+    expected = ["Graft.kext", "ReimsGraphics.kext", "RgfxGate.kext"]
+    if manifest["format"] != 1 or [kext["BundlePath"] for kext in manifest["kext"]] != expected:
+        raise ValueError("unexpected Reims guest driver set")
+
+    with zipfile.ZipFile(ROOT / "assets/gpu.zip", "w") as archive:
+        for kext in manifest["kext"]:
+            name = kext["BundlePath"]
+            for field in ("ExecutablePath", "PlistPath"):
+                path = name + "/" + kext[field]
+                data = (source / path).read_bytes()
+                if field == "ExecutablePath" and hashlib.sha256(data).hexdigest() != kext["sha256"]:
+                    raise ValueError(f"guest executable checksum mismatch: {path}")
+
+                archive.writestr(zipfile.ZipInfo(path), data, zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
+def prepare():
+    BUILD.mkdir(exist_ok=True)
+    unpack("microsoft/openvmm", REVISION, DIGEST, SOURCE)
+    unpack("steelbrain/reims-vgpu", "926083754f2818010fbcc32137a28ef0db3d1072",
+           "6bce93b2ce5ebddb30097469561439d64d4a255c46fc58d36f8e7210cc8e83d9", BUILD / "reims")
+    unpack("steelbrain/metal2vulkan", "00bf49fab9e257ef1e224e43148b765b06b8e281",
+           "11bcaee9886ff1e776dded42789164d58750a33bc0fc58312734bb908653bb07", BUILD / "metal")
+    graphics_bundle()
+
+    patches = (
+        ("reims.patch", BUILD / "reims"),
+        ("openvmm.patch", SOURCE),
+        ("gpu.patch", SOURCE),
+    )
+    for patch, directory in patches:
+        command("patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "native" / patch, cwd=directory)
+
+    shutil.copytree(ROOT / "native/gpu", SOURCE / "vm/devices/mago_gpu")
     for name in ("ovm_pixels.rs", "ovm_bridge.rs"):
         shutil.copyfile(ROOT / "native" / name, SOURCE / "vm/devices/framebuffer/src" / name)
     shutil.copyfile(ROOT / "native/ovm_display.rs", SOURCE / "openvmm/openvmm_entry/src/ovm_display.rs")
@@ -118,7 +165,9 @@ def report_licenses(summary, platform, selection, env):
 def build(platform):
     target = "x86_64-pc-windows-gnu" if platform == "windows" else "x86_64-unknown-linux-gnu"
     output = BUILD / "target"
-    env = dict(os.environ, PROTOC=shutil.which("protoc") or "protoc", CARGO_PROFILE_RELEASE_DEBUG="0")
+    env = dict(os.environ, PROTOC=shutil.which("protoc") or "protoc", CARGO_PROFILE_RELEASE_DEBUG="0",
+               CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_OPT_LEVEL="2",
+               CARGO_PROFILE_RELEASE_STRIP="debuginfo")
     env.setdefault("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", "x86_64-w64-mingw32-gcc")
 
     features = "virt_kvm,virt_whp,net_consomme,vendored_crypto"
@@ -136,7 +185,8 @@ def package(platform, release_tag):
     env = dict(os.environ, GOOS=platform, GOARCH="amd64", CGO_ENABLED="1", CC=compiler)
 
     checksum = hashlib.sha256((ROOT / "assets/boot.zip").read_bytes()).hexdigest()
-    flags = f"-s -w -X main.bundleSHA={checksum}"
+    gpu_checksum = hashlib.sha256((ROOT / "assets/gpu.zip").read_bytes()).hexdigest()
+    flags = f"-s -w -X main.bundleSHA={checksum} -X main.gpuSHA={gpu_checksum}"
 
     if release_tag:
         flags += f" -X main.version={release_tag[1:]}"
