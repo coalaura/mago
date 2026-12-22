@@ -250,6 +250,7 @@ fn animate(
                 }
             }
         }
+        let mut host_fallback = false;
         if current.is_some() && (visible || pending.is_some() || start.is_some()) {
             if !accelerated {
                 surface.copy(&mut view);
@@ -268,14 +269,20 @@ fn animate(
                 }
             }
 
-            if let Some((width, _)) = current {
-                if visible && !accelerated {
-                    view.ovm_composite(pixels, width);
+            // Keep the raw scanout clean for measurements. Composite before
+            // scaling so the pointer and the desktop use the same viewport.
+            if let (Some((width, _)), Some(ui)) = (current, window.as_ref()) {
+                if visible && !ui.host_override {
+                    if accelerated {
+                        host_fallback = !mago_gpu::composite_cursor(pixels, width);
+                    } else {
+                        view.ovm_composite(pixels, width);
+                    }
                 }
             }
         }
         if let Some(ui) = window.as_mut() {
-            if !ui.update(&mut surface, accelerated)? {
+            if !ui.update(&mut surface, host_fallback)? {
                 eprintln!("OVM-DIRECT closed. The VM keeps running.");
                 return Ok(());
             }
@@ -471,7 +478,7 @@ impl Desktop {
         }
     }
 
-    fn update(&mut self, surface: &mut Surface, accelerated: bool) -> Result<bool> {
+    fn update(&mut self, surface: &mut Surface, host_fallback: bool) -> Result<bool> {
         let (w,h) = surface.size.unwrap_or(INITIAL);
         // Pump messages through the same minifb API even while minimized.
         let client = self.window.get_size();
@@ -545,7 +552,7 @@ impl Desktop {
             self.leave_image();
             return Ok(true);
         };
-        self.show_host(accelerated || self.host_override);
+        self.show_host(host_fallback || self.host_override);
         // Never start a drag in the VM because a host click began in a bar.
         if held == 0 { self.inhibit_buttons = false; }
         let buttons = if self.inhibit_buttons { 0 } else { held };

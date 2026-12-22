@@ -90,7 +90,7 @@ Flags passed to `start` apply to a single boot. To change defaults permanently, 
 
 In the native desktop window:
 
-- `F10` toggles the host cursor on the framebuffer. Shared graphics uses the host cursor.
+- The native window shows the macOS cursor with both shared graphics and the framebuffer. Press `F10` to switch to the host cursor or back.
 - `F11` sends Option.
 - `F12` sends Command.
 

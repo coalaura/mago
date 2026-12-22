@@ -1,5 +1,7 @@
 // One OpenVMM child owns one VM. PCI owns the renderer and the display thread
 // borrows it for scanout only. The firmware framebuffer stays live during boot.
+mod cursor;
+
 use anyhow::Context;
 use chipset_device::ChipsetDevice;
 use chipset_device::io::{IoError, IoResult};
@@ -14,7 +16,7 @@ use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
 use reims_vgpu::{GraphicsCallbacks, GraphicsConfig, GraphicsDevice, MemoryFile, MemoryMap};
 use reims_vgpu_graphics::{REGION_SIZE, region::Region, wire};
 use sparse_mmap::{Mappable, SparseMapping};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use vm_resource::{ResolveResource, ResourceId, kind::PciDeviceHandleKind};
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::save_restore::{SaveError, SaveRestore, SavedStateNotSupported};
@@ -25,6 +27,7 @@ const TABLE: u64 = wire::RGFX_MSIX_OFFSET as u64;
 const TABLE_END: u64 = TABLE + 23;
 const STATUS: u64 = wire::RGFX_REG_STATUS as u64;
 const BUNDLE: u64 = wire::RGFX_REG_GUEST_BUNDLE as u64;
+static CURSOR: Mutex<cursor::Cursor> = Mutex::new(cursor::Cursor::new());
 static DISPLAY: OnceLock<Weak<GraphicsDevice>> = OnceLock::new();
 static RAM_VIEW: OnceLock<SparseMapping> = OnceLock::new();
 
@@ -114,6 +117,10 @@ impl ResolveResource<PciDeviceHandleKind, Gpu> for Resolver {
         let config = GraphicsConfig {
             callbacks: GraphicsCallbacks {
                 raise_interrupt: Some(Arc::new(move |_| irq.deliver())),
+                cursor_glyph: Some(Arc::new(|glyph| {
+                    CURSOR.lock().unwrap().image(glyph.width, glyph.height, glyph.hot_spot, glyph.rgba);
+                })),
+                cursor_show: Some(Arc::new(|show| CURSOR.lock().unwrap().visible = show != 0)),
                 ..Default::default()
             },
             memory_map: self.memory()?,
@@ -177,6 +184,16 @@ impl ResolveResource<PciDeviceHandleKind, Gpu> for Resolver {
     }
 }
 
+// read_display excludes the hardware cursor. Sample the latest guest position
+// once per displayed frame, outside the lock used by the renderer callbacks.
+pub fn composite_cursor(frame: &mut [u32], width: usize) -> bool {
+    let Some(device) = DISPLAY.get().and_then(Weak::upgrade) else {
+        return false;
+    };
+    let position = device.cursor_position();
+    CURSOR.lock().unwrap().paint(frame, width, position)
+}
+
 pub fn scanout(words: &mut [u32]) -> Option<(usize, usize)> {
     let device = DISPLAY.get()?.upgrade()?;
     if device.mmio_read(STATUS) != wire::RGFX_STATUS_DRIVER_READY {
@@ -211,6 +228,7 @@ impl ChangeDeviceState for Adapter {
 
     async fn reset(&mut self) {
         self.device.reset();
+        *CURSOR.lock().unwrap() = cursor::Cursor::new();
         self.cfg_space.reset();
     }
 }
