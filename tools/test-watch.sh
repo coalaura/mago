@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run only under a private Xvfb display. The demo uses a synthetic framebuffer.
-set -euo pipefail
+set -Eeuo pipefail
 
 # Isolate keyboard and pointer events from the caller's desktop.
 if [[ ${2:-} != --isolated ]]; then
@@ -18,6 +18,7 @@ cleanup() {
     rm -f "$log"
 }
 trap cleanup EXIT
+trap 'echo "Display test failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 wait_for_title() {
     timeout "$1" xdotool search --sync --onlyvisible --limit 1 --name "$2"
@@ -46,8 +47,8 @@ check_control() {
 open_window 'Space changes mode'
 check_control
 
-# A pending login consumes input. Escape cancels it, and the same window
-# accepts new input only after the held key and mouse button are released.
+# Escape cancels login. Keep input held through the grace period so the
+# window must regain control without forwarding the held Space to the guest.
 open_window '1024x768 .*Booting .*View only' --gfx --ovm-window --ovm-login
 xdotool key space F10
 xdotool click 1
@@ -55,14 +56,13 @@ xdotool click 4
 xdotool keydown space
 xdotool mousedown 1
 xdotool key Escape
-wait_for_title 2 'Release keys and mouse buttons' >/dev/null
-xdotool keyup space
-sleep 0.1
-xdotool getwindowname "$window" | grep -F 'Release keys and mouse buttons'
-xdotool mouseup 1
 wait_for_title 4 '1024x768 .*F10 show host cursor' >/dev/null
+grep -Fq 'MAGO-LOGIN cancelled with Escape' "$log"
+xdotool keyup space
+xdotool mouseup 1
 test "$(grep -c 'OVM-DIRECT test mode' "$log")" = 1
 check_control
+test "$(grep -c 'OVM-DIRECT test mode' "$log")" = 2
 
 open_window 'View only' --gfx --ovm-window --ovm-watch
 xdotool key space F10 Escape

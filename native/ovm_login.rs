@@ -295,7 +295,10 @@ mod tests {
             let now = Instant::now();
             assert!(!gate.poll(now, reason == "escape", true, true, unexpected_key));
             assert_eq!(gate.stage, Stage::Drain);
-            assert!(gate.poll(now, false, false, true, unexpected_key));
+            let midway = now + RELEASE_GRACE / 2;
+            assert!(!gate.poll(midway, false, true, true, unexpected_key));
+            assert_eq!(gate.hint(), "Release keys and mouse buttons");
+            assert!(gate.poll(midway, false, false, true, unexpected_key));
         }
     }
 
