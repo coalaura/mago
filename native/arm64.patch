@@ -1,0 +1,39 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4795,2 +4795,26 @@
+ [[package]]
++name = "mago_arm64"
++version = "0.0.0"
++dependencies = [
++ "aarch64defs",
++ "aarch64emu",
++ "anyhow",
++ "chipset_device",
++ "futures",
++ "guestmem",
++ "iced-x86",
++ "memmap2",
++ "pal_async",
++ "serial_core",
++ "serial_pl011",
++ "state_unit",
++ "virt",
++ "vm_resource",
++ "vmcore",
++ "vmm_core",
++ "vmotherboard",
++ "windows-sys 0.61.2",
++]
++
++[[package]]
+ name = "mago_gpu"
+@@ -6380,2 +6404,3 @@
+  "embed-resource",
++ "mago_arm64",
+  "ms-tcg-tpm-sys",
+--- a/openvmm/openvmm/Cargo.toml
++++ b/openvmm/openvmm/Cargo.toml
+@@ -45,2 +45,3 @@
+ [dependencies]
++mago_arm64 = { path = "../mago_arm64" }
+ openvmm_entry.workspace = true

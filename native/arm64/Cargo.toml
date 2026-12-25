@@ -1,0 +1,26 @@
+[package]
+name = "mago_arm64"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aarch64defs.workspace = true
+aarch64emu.workspace = true
+anyhow.workspace = true
+chipset_device.workspace = true
+futures.workspace = true
+guestmem.workspace = true
+iced-x86 = { workspace = true, features = ["std", "code_asm"] }
+memmap2 = "0.9"
+pal_async.workspace = true
+serial_core.workspace = true
+serial_pl011.workspace = true
+state_unit.workspace = true
+virt.workspace = true
+vm_resource.workspace = true
+vmcore.workspace = true
+vmm_core.workspace = true
+vmotherboard.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }

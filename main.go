@@ -22,7 +22,7 @@ type options struct {
 	args                                                   []string
 	mounts                                                 []mount
 	temporary, license, clt, stdin, force, json, autoLogin bool
-	cpus, memory, disk                                     int
+	cpus, memory, disk, iterations                         int
 	user, resolution, macos                                string
 	timeout                                                time.Duration
 }
@@ -99,11 +99,12 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	add := func(name, usage string, flags ...cli.Flag) {
 		argUsage := "[directory]"
 
-		if name == "run" {
+		switch name {
+		case "probe-arm64":
+			argUsage = ""
+		case "run":
 			argUsage += " -- program [args...]"
-		}
-
-		if name == "ssh" {
+		case "ssh":
 			argUsage += " [command]"
 		}
 
@@ -276,11 +277,31 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Collect the artifacts directory into a new .tar file",
 	})
 
+	add("probe-arm64", "Run the built-in ARM64 translation test (experimental)", &cli.IntFlag{
+		Name:  "iterations",
+		Usage: "Guest loop iterations (1-100000000)",
+		Value: 1_000_000,
+	})
+
 	return command.Run(context.Background(), argv)
 }
 
 func parse(cmd *cli.Command, tail []string) (options, error) {
 	args := cmd.Args().Slice()
+
+	if cmd.Name == "probe-arm64" {
+		if len(args) != 0 || len(tail) != 0 {
+			return options{}, errors.New("probe-arm64 runs only the embedded guest and takes no positional arguments")
+		}
+
+		iterations := cmd.Int("iterations")
+		if iterations < 1 || iterations > 100_000_000 {
+			return options{}, errors.New("--iterations must be 1-100000000")
+		}
+
+		return options{action: cmd.Name, iterations: iterations}, nil
+	}
+
 	directory := "."
 
 	if len(args) > 0 {
@@ -429,15 +450,17 @@ func audioMode(display, audio string) (string, error) {
 }
 
 func execute(ctx context.Context, opts options) error {
-	vm := newMachine(opts)
-
 	switch opts.action {
 	case "status", "ssh", "wait", "stop", "password":
-		return vm.client(ctx)
+		return newMachine(opts).client(ctx)
 	}
 
 	if !nativeAvailable {
 		return errors.New("this development build has no embedded OpenVMM, run the native build first")
+	}
+
+	if opts.action == "probe-arm64" {
+		return probeARM64(ctx, opts.iterations)
 	}
 
 	_, err := bootFiles()
@@ -448,7 +471,7 @@ func execute(ctx context.Context, opts options) error {
 	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(interrupts)
 
-	return vm.own(ctx)
+	return newMachine(opts).own(ctx)
 }
 
 func interactive() bool {

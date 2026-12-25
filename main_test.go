@@ -192,3 +192,41 @@ func TestCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestARM64ProbeCLI(t *testing.T) {
+	tests := map[string]int{
+		"probe-arm64":                        1_000_000,
+		"probe-arm64 --iterations 1":         1,
+		"probe-arm64 --iterations 100000000": 100_000_000,
+		"probe-arm64 --iterations 0":         0,
+		"probe-arm64 --iterations -1":        0,
+		"probe-arm64 --iterations 100000001": 0,
+		"probe-arm64 tahoe":                  0,
+		"probe-arm64 -- ./image":             0,
+		"start tahoe --iterations 1":         0,
+	}
+
+	for command, want := range tests {
+		t.Run(command, func(t *testing.T) {
+			var parsed options
+
+			err := cliRun(strings.Fields("mago "+command), func(_ context.Context, opts options) error {
+				parsed = opts
+
+				return nil
+			})
+
+			if want == 0 {
+				if err == nil || parsed.action != "" {
+					t.Fatalf("invalid command accepted: %+v", parsed)
+				}
+
+				return
+			}
+
+			if err != nil || parsed.action != "probe-arm64" || parsed.dir != "" || parsed.iterations != want {
+				t.Fatalf("unexpected probe: %+v %v", parsed, err)
+			}
+		})
+	}
+}
