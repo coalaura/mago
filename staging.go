@@ -45,6 +45,12 @@ func installerDisks(ctx context.Context, work, path string, size int64, packageI
 // OpenVMM reads the GPT and FAT metadata from package.img and the intervening sectors
 // directly from the verified InstallAssistant, zero-padding its final partial sector.
 func packageDisk(ctx context.Context, work, path string, size int64, id string) error {
+	// Windows resolves paths through UTF-16 and can replace malformed bytes.
+	// Check the original input as well as the final descriptor path below.
+	if !utf8.ValidString(path) {
+		return errors.New("installer cache path must be valid UTF-8")
+	}
+
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return err

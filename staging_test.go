@@ -13,7 +13,7 @@ const testInstallerSize = 6*gib + 513
 
 func TestInstallerDisks(t *testing.T) {
 	work := t.TempDir()
-	path := filepath.Join(t.TempDir(), "Install Assistant.pkg")
+	path := filepath.Join(t.TempDir(), "Install Assistant Ω.pkg")
 
 	packageID := uuid()
 	stageID := uuid()
@@ -81,7 +81,7 @@ RDONLY %d FLAT "package.img" %d
 }
 
 func TestPackageDiskRejectsUnsafeInput(t *testing.T) {
-	paths := []string{"name\nrow", "name\rrow", "quoted\"path", "bad\xffpath"}
+	paths := []string{"name\nrow", "name\rrow", "quoted\"path", "bad\xffpath", "bad\xff/../valid.pkg"}
 
 	for _, path := range paths {
 		err := packageDisk(t.Context(), t.TempDir(), path, 1, uuid())
