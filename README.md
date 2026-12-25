@@ -18,7 +18,7 @@ Each release ships as a single standalone executable with [OpenVMM](https://gith
 | Linux x64 (experimental) | Read/write access to `/dev/kvm`, glibc, X11 for desktop mode and `--watch` |
 
 - An x86-64 CPU with SSE4.2 and AVX2 support.
-- Enough free disk space for Apple's installer, its working copy and the expanding guest disk.
+- Free space for the cached Apple installer, a temporary installer volume and the expanding guest disk.
 
 Check your [macOS Tahoe license](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf) before installing. The standard virtualization grant in section 2B(iii) covers up to two additional instances on an Apple-branded computer already running the Apple software, for the uses listed there. The host requirements above describe technical compatibility. `--accept-license` records your acceptance and grants no additional rights.
 
@@ -213,6 +213,8 @@ mago run tahoe --mount src=./project --mount-rw out=./dist -- /bin/sh -c 'cat /V
 - **Without catalog access**, specify `--macos 26.7.5` or `--macos 26.7.4` to use a built-in installer pin. Missing media still requires a download.
 - **Privacy and layout:** Keep the entire VM directory private. `disk.img` stores guest data, and `.mago/` holds credentials, checkpoints and boot logs. The guest password is protected with DPAPI on Windows and stored in an owner-only file on Linux.
 - **Download cache:** Apple downloads are cached in `.mago/cache/` under the current working directory. Set `MAGO_CACHE` to reuse a shared, verified cache across locations. Installer files are keyed by build. Mago verifies SHA-256 hashes for the complete package or every chunk and checks Apple's signature on new Recovery chunklists.
+- **Installer staging** uses the verified package directly from the cache as a read-only disk. Keep the cache available during creation. Recovery builds the installer app on a separate temporary disk. Mago removes the staging disks after that boot and keeps the cache for reuse.
+- **TRIM** is automatic for writable sparse images on NTFS and supported Linux filesystems. When macOS sends SCSI UNMAP, the host can reclaim space without changing the configured disk capacity. Deleting a file may not free host space immediately. Temporary boots keep the base image read-only.
 - **Resuming installation:** Repeat the original `create` command to resume an interrupted installation. Mago stops if disk identity or installer handoff state is unclear. Keep the logs and original disk when diagnosing issues.
 - **Recovery watchdog:** If the startup job exits before its first message, mago can stop a fresh Recovery boot after verifying the original disk guard and a blank status record. A timeout alone only logs a warning. Check `.mago/logs/` inside the VM directory for details.
 - **Existing 0.2.11 Windows VMs:** Stop the old version and pass its original directory to `mago start --temporary`, keeping the disk in place.

@@ -134,7 +134,17 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	}
 
 	defer func() {
-		images := []string{"probe.img", "probe/probe.img", "gpu-probe/probe.img", "MSVM.fd", "tools.img", "recovery.img"}
+		images := []string{
+			"probe.img",
+			"probe/probe.img",
+			"gpu-probe/probe.img",
+			"MSVM.fd",
+			"tools.img",
+			"recovery.img",
+			"package.img",
+			"package.vmdk",
+			"stage.img",
+		}
 
 		for _, name := range images {
 			os.Remove(filepath.Join(work, name))
@@ -255,7 +265,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	}
 
 	args := bootArguments(fw, spec, mode, vm.live.VNC)
-	args = attach(args, vm.diskPath, vm.temporary, vm.live.Port, isRecovery)
+	args = attach(args, vm.diskPath, vm.temporary, vm.live.Port, phase)
 	args = attachDevices(args, shares, gpuMode, audio)
 
 	login := vm.autoLogin && vm.action == "start" && phase == "ready" && mode == "native"
@@ -377,7 +387,7 @@ func bootArguments(fw string, spec config, mode string, vnc int) []string {
 	return append(args, "--disk", "memdiff:file:probe.img")
 }
 
-func attach(args []string, image string, temporary bool, port int, tools bool) []string {
+func attach(args []string, image string, temporary bool, port int, phase string) []string {
 	disk := "file:" + image
 
 	if temporary {
@@ -392,8 +402,12 @@ func attach(args []string, image string, temporary bool, port int, tools bool) [
 
 	args = append(args, "--disk", disk, "--net", network)
 
-	if tools {
+	if phase == "recovery" || phase == "configure" {
 		args = append(args, "--disk", "file:tools.img", "--disk", "memdiff:file:recovery.img")
+	}
+
+	if phase == "recovery" {
+		args = append(args, "--disk", "file:package.vmdk,ro", "--disk", "file:stage.img")
 	}
 
 	return args

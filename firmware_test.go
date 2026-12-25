@@ -237,7 +237,7 @@ func TestBootOptions(t *testing.T) {
 	temporaryModes := []bool{false, true}
 
 	for _, temporary := range temporaryModes {
-		args := attach(bootArguments("MSVM.fd", testConfig(), "windowless", 0), "disk.img", temporary, 0, true)
+		args := attach(bootArguments("MSVM.fd", testConfig(), "windowless", 0), "disk.img", temporary, 0, "recovery")
 
 		line := strings.Join(args, " ")
 		if strings.Contains(line, "--vnc") || strings.Contains(line, "--ovm-window ") || !strings.Contains(line, "--ovm-windowless") || strings.Contains(line, "hostfwd") {

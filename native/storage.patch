@@ -1,0 +1,340 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1721,6 +1721,7 @@
+  "disk_backend_resources",
+  "guestmem",
+  "inspect",
++ "pal",
+  "pal_async",
+  "scsi_buffers",
+  "storage_tests",
+@@ -1728,6 +1729,7 @@
+  "test_with_tracing",
+  "thiserror 2.0.16",
+  "vm_resource",
++ "windows-sys 0.61.2",
+ ]
+
+ [[package]]
+--- a/vm/devices/storage/disk_file/Cargo.toml
++++ b/vm/devices/storage/disk_file/Cargo.toml
+@@ -17,6 +17,10 @@
+ blocking.workspace = true
+ thiserror.workspace = true
+
++[target.'cfg(windows)'.dependencies]
++pal.workspace = true
++windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
++
+ [dev-dependencies]
+ pal_async.workspace = true
+ storage_tests.workspace = true
+--- a/vm/devices/storage/disk_file/src/lib.rs
++++ b/vm/devices/storage/disk_file/src/lib.rs
+@@ -58,6 +58,8 @@
+     metadata: Metadata,
+     sector_shift: u32,
+     aligned_buffers: bool,
++    #[cfg(windows)]
++    sparse: bool,
+ }
+
+ #[derive(Debug, Inspect)]
+@@ -99,13 +101,28 @@
+
+ impl FileDisk {
+     pub fn open(file: fs::File, read_only: bool) -> Result<Self, std::io::Error> {
++        let info = file.metadata()?;
+         let metadata = Metadata {
+-            disk_size: file.metadata()?.len(),
++            disk_size: info.len(),
+             sector_size: 512,
+             physical_sector_size: 4096,
+             read_only,
+         };
+-        Ok(Self::with_metadata(file, metadata))
++        let disk = Self::with_metadata(file, metadata);
++        #[cfg(windows)]
++        let disk = {
++            use std::os::windows::fs::MetadataExt;
++            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
++
++            // Only raw, writable sparse files can opt in. Never punch through
++            // a read-only overlay base or an image with synthetic geometry.
++            let sparse = !read_only
++                && info.is_file()
++                && info.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0
++                && pal::windows::fs::sparse::allocated_ranges(&disk.file, 1).is_ok();
++            Self { sparse, ..disk }
++        };
++        Ok(disk)
+     }
+
+     /// Opens the disk using the specified metadata.
+@@ -122,6 +139,8 @@
+             metadata,
+             sector_shift,
+             aligned_buffers: false,
++            #[cfg(windows)]
++            sparse: false,
+         }
+     }
+
+@@ -288,8 +307,7 @@
+         count: u64,
+         _block_level_only: bool,
+     ) -> Result<(), DiskError> {
+-        // Range first, then read-only, as in `write`. The unmap itself is
+-        // ignored, but a read-only disk never reports one as done.
++        // Validate in sectors before converting the exclusive end to bytes.
+         if sector
+             .checked_add(count)
+             .is_none_or(|end| end > self.sector_count())
+@@ -299,12 +317,34 @@
+         if self.metadata.read_only {
+             return Err(DiskError::ReadOnly);
+         }
++        #[cfg(windows)]
++        if self.sparse && count != 0 {
++            let start = sector << self.sector_shift;
++            let end = (sector + count) << self.sector_shift;
++            let file = self.file.clone();
++            unblock(move || pal::windows::fs::sparse::zero_range(&file, start, end))
++                .await
++                .map_err(DiskError::Io)?;
++        }
+         Ok(())
+     }
+
+     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
++        #[cfg(windows)]
++        if self.sparse {
++            return disk_backend::UnmapBehavior::Zeroes;
++        }
+         disk_backend::UnmapBehavior::Ignored
+     }
++
++    fn optimal_unmap_sectors(&self) -> u32 {
++        // NTFS can release complete 64 KiB sparse allocation units.
++        #[cfg(windows)]
++        if self.sparse {
++            return 65536 >> self.sector_shift;
++        }
++        1
++    }
+ }
+
+ #[cfg(test)]
+@@ -328,6 +368,43 @@
+         Disk::new(FileDisk::open(file, false).unwrap()).unwrap()
+     }
+
++    #[cfg(windows)]
++    #[async_test]
++    async fn sparse_unmap() {
++        use disk_backend::UnmapBehavior;
++        use pal::windows::fs::sparse;
++        use std::io::{Read, Seek, Write};
++
++        let mut file = tempfile::tempfile().unwrap();
++        let plain = FileDisk::open(file.try_clone().unwrap(), false).unwrap();
++        assert_eq!(plain.unmap_behavior(), UnmapBehavior::Ignored);
++        sparse::set_sparse(&file).unwrap();
++        file.write_all(&vec![0xab; DISK_SIZE as usize]).unwrap();
++        file.sync_all().unwrap();
++        let before = sparse::allocation_size(&file).unwrap();
++
++        let base = FileDisk::open(file.try_clone().unwrap(), true).unwrap();
++        assert_eq!(base.unmap_behavior(), UnmapBehavior::Ignored);
++        assert!(matches!(base.unmap(0, 1, false).await, Err(DiskError::ReadOnly)));
++
++        let disk = Disk::new(FileDisk::open(file.try_clone().unwrap(), false).unwrap()).unwrap();
++        assert_eq!(disk.unmap_behavior(), UnmapBehavior::Zeroes);
++        assert!(disk.unmap(disk.sector_count() - 1, 2, false).await.is_err());
++        assert!(disk.unmap(u64::MAX, 2, false).await.is_err());
++        disk.unmap(0, 0, false).await.unwrap();
++        // Intentionally unaligned to an allocation unit, with live data on both sides.
++        disk.unmap(1, disk.sector_count() - 2, false).await.unwrap();
++        file.sync_all().unwrap();
++        assert!(sparse::allocation_size(&file).unwrap() < before);
++        file.rewind().unwrap();
++        let mut actual = Vec::new();
++        file.read_to_end(&mut actual).unwrap();
++        let mut expected = vec![0xab; DISK_SIZE as usize];
++        expected[SECTOR_SIZE..DISK_SIZE as usize - SECTOR_SIZE].fill(0);
++        assert_eq!(actual.len(), expected.len());
++        assert!(actual == expected);
++    }
++
+     #[async_test]
+     async fn short_read_returns_error() {
+         let file = tempfile::tempfile().unwrap();
+--- a/vm/devices/storage/scsidisk/src/inquiry.rs
++++ b/vm/devices/storage/scsidisk/src/inquiry.rs
+@@ -419,7 +419,10 @@
+         };
+
+         if self.scsi_parameters.support_unmap {
+-            page.flags = 0x80;
++            page.flags = 0x80; // LBPU
++            if self.disk.unmap_behavior() == disk_backend::UnmapBehavior::Zeroes {
++                page.flags |= 0x04; // LBPRZ, consistent with READ CAPACITY (16)
++            }
+         }
+
+         write_vpd_page(
+--- a/vm/devices/storage/scsidisk/src/lib.rs
++++ b/vm/devices/storage/scsidisk/src/lib.rs
+@@ -212,7 +212,8 @@
+                 identity: identity.unwrap_or_else(DiskIdentity::msft),
+                 serial_number,
+                 medium_rotation_rate: medium_rotation_rate.unwrap_or(1), // non-rotating media (SSD)
+-                optimal_unmap_sectors: optimal_unmap_sectors.unwrap_or(1),
++                optimal_unmap_sectors: optimal_unmap_sectors
++                    .unwrap_or_else(|| disk.optimal_unmap_sectors().max(1)),
+             }
+         };
+
+@@ -588,10 +589,9 @@
+                 };
+
+                 if self.scsi_parameters.support_unmap {
+-                    // report trim capabilities:
+-                    //  - trim is supported
+-                    //  - read zero after trim is not supported
+                     data.lbp_flags.set_lbpme(true);
++                    data.lbp_flags
++                        .set_lbprz(self.disk.unmap_behavior() == UnmapBehavior::Zeroes);
+                 }
+
+                 let tx = std::cmp::min(external_data.len(), size_of::<scsi::ReadCapacity16Data>());
+--- a/vm/devices/storage/scsidisk/src/tests/basic_tests.rs
++++ b/vm/devices/storage/scsidisk/src/tests/basic_tests.rs
+@@ -289,6 +289,56 @@
+     write_same(512, 4096, 512, false, true).await;
+ }
+
++/// Exercise the wire flags, descriptor translation and backend errors together.
++#[async_test]
++async fn zeroing_unmap() {
++    let (mut backing, state) = super::test_helpers::TestDisk::new(512, 4096, 32, false, true);
++    backing.discard = true;
++    let disk = SimpleScsiDisk::new(disk_backend::Disk::new(backing).unwrap(), Default::default());
++    let mut request = Request { cdb: [0; 16], srb_flags: 0 };
++    let memory = GuestMemory::allocate(32);
++    let response = OwnedRequestBuffers::linear(0, 32, true);
++
++    // INQUIRY, logical block provisioning VPD.
++    request.cdb[..6].copy_from_slice(&[0x12, 1, 0xb2, 0, 32, 0]);
++    check_execute_scsi_pass(&disk, &response.buffer(&memory), &request).await;
++    let mut bytes = [0; 32];
++    memory.read_at(0, &mut bytes).unwrap();
++    assert_eq!(bytes[5] & 0x84, 0x84);
++
++    // READ CAPACITY (16) must agree with the VPD.
++    request.cdb = [0; 16];
++    request.cdb[0] = 0x9e;
++    request.cdb[1] = 0x10;
++    request.cdb[13] = 32;
++    check_execute_scsi_pass(&disk, &response.buffer(&memory), &request).await;
++    memory.read_at(0, &mut bytes).unwrap();
++    assert_eq!(bytes[14] & 0xc0, 0xc0);
++
++    // UNMAP two sectors at LBA 1. Both neighboring sectors must survive.
++    let mut data = [0; 24];
++    data[1] = 22;
++    data[3] = 16;
++    data[15] = 1;
++    data[19] = 2;
++    request.cdb = [0; 16];
++    request.cdb[0] = ScsiOp::UNMAP.0;
++    request.cdb[8] = 24;
++    let input = make_guest_memory(&data);
++    let buffers = OwnedRequestBuffers::linear(0, data.len(), false);
++    state.lock().storage.fill(0xab);
++    check_execute_scsi_pass(&disk, &buffers.buffer(&input), &request).await;
++    {
++        let mut state = state.lock();
++        assert_eq!(&state.storage[..512], &[0xab; 512]);
++        assert_eq!(&state.storage[512..1536], &[0; 1024]);
++        assert_eq!(&state.storage[1536..2048], &[0xab; 512]);
++        state.storage.clear(); // Force the underlying unmap to fail.
++    }
++    let result = disk.execute_scsi(&buffers.buffer(&input), &request).await;
++    assert_eq!(result.scsi_status, ScsiStatus::CHECK_CONDITION);
++}
++
+ /// UNMAP on a read-only disk fails with the same sense as a write.
+ #[async_test]
+ async fn unmap_read_only_disk() {
+--- a/vm/devices/storage/scsidisk/src/tests/test_helpers.rs
++++ b/vm/devices/storage/scsidisk/src/tests/test_helpers.rs
+@@ -38,6 +38,7 @@
+     pub sector_size: u32,
+     pub physical_sector_size: u32,
+     pub read_only: bool,
++    pub discard: bool,
+     pub state: Arc<Mutex<TestDiskStorageState>>,
+ }
+
+@@ -68,6 +69,7 @@
+             TestDisk {
+                 sector_size: logical_sector_size,
+                 read_only,
++                discard: false,
+                 state: state.clone(),
+                 physical_sector_size,
+             },
+@@ -146,15 +148,26 @@
+
+     async fn unmap(
+         &self,
+-        _sector: u64,
+-        _count: u64,
++        sector: u64,
++        count: u64,
+         _block_level_only: bool,
+     ) -> Result<(), DiskError> {
++        if self.discard {
++            let start = (sector * u64::from(self.sector_size)) as usize;
++            let end = start + count as usize * self.sector_size as usize;
++            self.state.lock().storage.get_mut(start..end)
++                .ok_or(DiskError::IllegalBlock)?
++                .fill(0);
++        }
+         Ok(())
+     }
+
+     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
+-        disk_backend::UnmapBehavior::Ignored
++        if self.discard {
++            disk_backend::UnmapBehavior::Zeroes
++        } else {
++            disk_backend::UnmapBehavior::Ignored
++        }
+     }
+ }
+
+--- a/vm/devices/storage/scsidisk/src/unmap.rs
++++ b/vm/devices/storage/scsidisk/src/unmap.rs
+@@ -212,15 +212,15 @@
+                 lba_count,
+                 "dispatching inner unmap"
+             );
+
+-            if let Err(e) = self
+-                .disk
++            // With LBPRZ a failed discard must never be reported as zeroed.
++            self.disk
+                 .unmap(start_lba, lba_count, block_level_only)
+                 .await
+-            {
+-                tracing::debug!(error = ?e, "Unmap failures ignored")
+-            }
++                .map_err(ScsiError::Disk)?;
++            static FIRST_UNMAP: std::sync::Once = std::sync::Once::new();
++            FIRST_UNMAP.call_once(|| tracing::info!(start_lba, lba_count, "SCSI UNMAP completed"));
+         }
+     }
+
+     pub(crate) async fn handle_unmap(

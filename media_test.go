@@ -171,6 +171,12 @@ func TestPrivateMedia(t *testing.T) {
 
 	phases := []string{"recovery", "restage", "configure"}
 
+	stagingMarkers := []string{
+		`diskutil eraseVolume HFS+ MAGOSTAGE "$found"`,
+		`tar -xpf "$v/APP.TAR" -C "$stage"`,
+		`cat "$package"/PKG[0-9][0-9].BIN >"$ss"`,
+	}
+
 	for _, phase := range phases {
 		vm.work = t.TempDir()
 		vm.state.Phase = phase
@@ -253,6 +259,20 @@ func TestPrivateMedia(t *testing.T) {
 
 		if phase != "configure" && !bytes.Contains(data, []byte(vm.packageSHA)) {
 			t.Fatal("staging did not check the verified installer digest")
+		}
+
+		for _, marker := range stagingMarkers {
+			if bytes.Contains(data, []byte(marker)) != (phase != "configure") {
+				t.Fatalf("%s: wrong installer staging for %q", phase, marker)
+			}
+		}
+
+		if bytes.Contains(data, []byte(`$vol/.mago-`)) {
+			t.Fatal("staging installer on the target disk")
+		}
+
+		if phase == "recovery" && bytes.Index(data, []byte("state SIZE")) > bytes.Index(data, []byte("state FORMATTING")) {
+			t.Fatal("target format precedes staging checks")
 		}
 
 		if bytes.Contains(data, []byte("diskutil eraseDisk")) != (phase == "recovery") {

@@ -6,7 +6,6 @@ import (
 	"crypto/sha512"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,10 +209,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		return data
 	}
 
-	var (
-		parts  []extent
-		script string
-	)
+	var script string
 
 	if phase == "recovery" {
 		pkg, err := os.Open(filepath.Join(vm.cache, vm.state.Installer.filename()))
@@ -243,9 +239,15 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		fields["PKGSIZE"] = fmt.Sprint(size)
 		fields["PKGHASH"] = vm.packageSHA
 
-		for pos := int64(0); pos < size; pos += 3 * gib {
-			step := min(3*gib, size-pos)
-			parts = append(parts, extent{fmt.Sprintf("PKG%02d.BIN", len(parts)), step, io.NewSectionReader(pkg, pos, step)})
+		log.Subln("Mapping the verified installer read-only")
+
+		fields["PACKAGE"] = uuid()
+		fields["STAGE"] = uuid()
+		fields["STAGEBYTES"] = fmt.Sprint(stageSize(size))
+
+		err = installerDisks(ctx, work, pkg.Name(), size, fields["PACKAGE"], fields["STAGE"])
+		if err != nil {
+			return receipt{}, err
 		}
 
 		if store == "" && vm.state.Volume == "" {
@@ -256,9 +258,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 			return receipt{}, errors.New("cannot establish the formatted volume identity")
 		}
 
-		script += render("install.sh")
-
-		log.Subln("Staging the full installer on a private tools disk")
+		script = render("stage.sh") + script + render("install.sh")
 	} else {
 		if store == "" {
 			return receipt{}, errors.New("no installed APFS container")
@@ -299,7 +299,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		script = render("store.sh") + render("configure.sh")
 	}
 
-	offset, err := volume(ctx, filepath.Join(work, "tools.img"), "MAGOTOOLS", id, 0, files, parts...)
+	offset, err := volume(ctx, filepath.Join(work, "tools.img"), "MAGOTOOLS", id, 0, files)
 	if err != nil {
 		return receipt{}, err
 	}

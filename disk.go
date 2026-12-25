@@ -30,6 +30,9 @@ type extent struct {
 	name string
 	size int64
 	data io.Reader
+
+	// For external files, record the allocated offset so the disk descriptor can supply the contents.
+	external *int64
 }
 
 type fileTree struct {
@@ -70,6 +73,12 @@ func (writer *fatWriter) write(node *fileTree, parent int64, label string) (int6
 
 	offset := writer.first + (first-2)*block
 
+	if node.external != nil {
+		*node.external = offset
+
+		return first, nil
+	}
+
 	if node.data != nil {
 		if node.name == "STATUS.BIN" {
 			writer.statusOffset = offset
@@ -104,7 +113,7 @@ func (writer *fatWriter) write(node *fileTree, parent int64, label string) (int6
 
 		attr := byte(32)
 
-		if child.data == nil {
+		if child.data == nil && child.external == nil {
 			attr = 16
 		}
 
@@ -370,7 +379,7 @@ func longName(name, alias string) []byte {
 
 func volume(ctx context.Context, path, label, id string, capacity int64, content map[string][]byte, extra ...extent) (int64, error) {
 	for name, data := range content {
-		extra = append(extra, extent{name, int64(len(data)), bytes.NewReader(data)})
+		extra = append(extra, extent{name: name, size: int64(len(data)), data: bytes.NewReader(data)})
 	}
 
 	slices.SortFunc(extra, func(left, right extent) int {
@@ -400,6 +409,7 @@ func volume(ctx context.Context, path, label, id string, capacity int64, content
 
 		current.data = entry.data
 		current.size = entry.size
+		current.external = entry.external
 	}
 
 	count = max(66000, count+2048)

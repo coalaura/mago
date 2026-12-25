@@ -191,14 +191,34 @@ jobs:
       - name: Build standalone executable
         run: python3 native/build.py "$TARGET" --release-tag "$RELEASE_TAG"
 
-      - name: Test VirtIO Sound queues and timing
+      - name: Test VirtIO Sound, file disks and SCSI
         if: matrix.os == 'linux'
         run: |
           cd .build/openvmm-*
           # Override OpenVMM's default path to its private protobuf tools.
           PROTOC=$(command -v protoc)
           export PROTOC
-          cargo test --locked -p mago_sound
+          cargo test --locked -p mago_sound -p disk_file -p scsidisk --lib
+
+      - name: Cross-compile the NTFS discard test
+        if: matrix.os == 'windows'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          cd .build/openvmm-*
+          export PROTOC
+          PROTOC=$(command -v protoc)
+          target=x86_64-pc-windows-gnu
+          cargo test --locked -p disk_file --lib --target "$target" --target-dir ../storage-test --no-run
+          cp ../storage-test/"$target"/debug/deps/disk_file-*.exe "$RUNNER_TEMP/trim-test.exe"
+
+      - uses: actions/upload-artifact@v7 # v7
+        if: matrix.os == 'windows'
+        with:
+          name: windows-storage-test
+          path: ${{ runner.temp }}/trim-test.exe
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Stage the embedded graphics drivers
         run: go test -count=1 -run '^TestGPUDriverSet$' .
@@ -231,6 +251,14 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: unsigned-mago-windows-amd64
+      - uses: actions/download-artifact@v8 # v8
+        with:
+          name: windows-storage-test
+      - name: Check sparse allocation, zero reads and adjacent sectors on NTFS
+        run: |
+          $result = .\trim-test.exe --exact tests::sparse_unmap
+          $result
+          if ($LASTEXITCODE -ne 0 -or ($result -join " ") -notmatch '1 passed') { throw 'NTFS discard test failed or missing' }
       - name: Check Windows version and CLI
         run: |
           $expected = $env:RELEASE_TAG ? $env:RELEASE_TAG.Substring(1) : 'dev'

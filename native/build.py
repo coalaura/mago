@@ -92,6 +92,7 @@ def prepare():
         ("gpu.patch", SOURCE),
         ("sound.patch", SOURCE),
         ("login.patch", SOURCE),
+        ("storage.patch", SOURCE),
     )
     for patch, directory in patches:
         command("patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "native" / patch, cwd=directory)

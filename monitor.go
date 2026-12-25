@@ -46,21 +46,25 @@ var (
 	controller       = regexp.MustCompile(`Allocated data for CPU (\d+)\b`)
 	secondary        = regexp.MustCompile(`(?i)Started\s+cpu\s+(\d+)\b`)
 	acknowledgements = regexp.MustCompile(`OVM EOM from=(\d+) to=(\d+) on=(\d+)\b`)
-	labels           = map[string]string{
-		"LAUNCHD":    "Starting Recovery services",
-		"RECOVERY":   "Recovery is ready",
-		"GUARDED":    "Verified target disk",
-		"FORMATTING": "Formatting the new disk",
-		"FORMATTED":  "Created APFS volume",
-		"REUSED":     "Reusing the existing APFS volume",
-		"STAGING":    "Preparing the installer",
-		"EXTRACTING": "Extracting the installer app",
-		"COPYING":    "Copying SharedSupport",
-		"CHECKSUM":   "Checking installer integrity",
-		"INSTALLER":  "Running the Apple installer",
-		"VERSION":    "Checking the installed system",
-		"ACCOUNT":    "Configuring the guest account",
-		"CONFIGURED": "Account and SSH configured",
+
+	labels = map[string]string{
+		"LAUNCHD":     "Starting Recovery services",
+		"RECOVERY":    "Recovery is ready",
+		"GUARDED":     "Verified target disk",
+		"FORMATTING":  "Formatting the new disk",
+		"FORMATTED":   "Created APFS volume",
+		"REUSED":      "Reusing the existing APFS volume",
+		"PACKAGE":     "Checking the read-only installer disk",
+		"STAGING":     "Checking the disposable installer disk",
+		"STAGEFORMAT": "Formatting the disposable installer volume",
+		"STAGEMOUNT":  "Verifying the disposable installer volume",
+		"EXTRACTING":  "Extracting the installer app",
+		"COPYING":     "Copying SharedSupport to the disposable volume",
+		"CHECKSUM":    "Checking installer integrity",
+		"INSTALLER":   "Running the Apple installer",
+		"VERSION":     "Checking the installed system",
+		"ACCOUNT":     "Configuring the guest account",
+		"CONFIGURED":  "Account and SSH configured",
 	}
 )
 
