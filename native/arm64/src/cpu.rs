@@ -1,26 +1,23 @@
-//! Single-VP, MMU-off execution. OpenVMM's AArch64 instruction emulator
-//! implements load/store addressing, widths and register writeback. Its
-//! physical accesses go to the same GuestMemory and CpuIo as the devices.
+//! Single software VP. The translator operates on the same contiguous
+//! GuestMemory as OpenVMM. Device accesses exit to its AArch64 emulator.
 
-use crate::jit::{Block, Exit};
+use crate::decode::SP;
+use crate::jit::{Exit, Frame, Program, QUANTUM};
 use aarch64defs::smccc::SmcCall;
 use aarch64emu::{AccessCpuState, Cpu, Emulator, InterceptState};
 use anyhow::{Context, Result, bail, ensure};
 use guestmem::GuestMemory;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use virt::io::CpuIo;
 use virt::{VpHaltReason, VpIndex};
 
 pub struct Processor<'a, T> {
     ram: &'a GuestMemory,
     io: &'a T,
-    x: [u64; 31],
+    pub frame: Frame,
     q: [u128; 32],
-    pc: u64,
-    sp: u64,
     pub instructions: u64,
-    pub blocks: usize,
+    pub slow_memory: u64,
+    pub dispatches: u64,
 }
 
 impl<'a, T: CpuIo> Processor<'a, T> {
@@ -28,74 +25,58 @@ impl<'a, T: CpuIo> Processor<'a, T> {
         Self {
             ram,
             io,
-            x: [0; 31],
+            frame: Frame::default(),
             q: [0; 32],
-            pc: 0,
-            sp: 0,
             instructions: 0,
-            blocks: 0,
+            slow_memory: 0,
+            dispatches: 0,
         }
     }
 
-    pub async fn run(&mut self, length: u64, budget: u64) -> Result<VpHaltReason> {
-        let mut cache = BTreeMap::new();
-
+    pub async fn run(&mut self, program: &Program, budget: u64) -> Result<VpHaltReason> {
         loop {
-            let start = self.pc;
-            let block = match cache.entry(start) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let block = Block::translate(self.ram, start, length)?;
-                    self.blocks += 1;
-                    entry.insert(block)
+            let fuel = (budget - self.instructions).min(QUANTUM);
+            self.dispatches += 1;
+            let exit = program.run(&mut self.frame, self.ram, fuel)?;
+            self.instructions += fuel - self.frame.remaining;
+
+            match exit {
+                Exit::Yield => {
+                    ensure!(
+                        fuel == QUANTUM && self.frame.remaining < fuel,
+                        "instruction budget exhausted at {:#x}",
+                        self.frame.pc
+                    );
                 }
-            };
-
-            let passes = block.run(&mut self.x);
-            self.instructions += u64::from(passes) * ((block.end - start) / 4 + 1);
-
-            ensure!(
-                self.instructions <= budget,
-                "instruction budget exhausted at {start:#x}"
-            );
-
-            self.pc = block.end;
-            match block.exit {
-                Exit::Memory(opcode) => {
-                    let state = InterceptState {
-                        instruction_bytes: opcode.to_le_bytes(),
-                        instruction_byte_count: 4,
-                        ..Default::default()
-                    };
-
-                    Emulator::new(&mut *self, &state)
-                        .run()
-                        .await
-                        .map_err(|err| anyhow::anyhow!("{err:?}"))
-                        .with_context(|| {
-                            format!("memory instruction {opcode:#010x} at {:#x}", block.end)
-                        })?;
-                }
-                Exit::Jump(target) => self.pc = target,
-                Exit::Compare {
-                    reg,
-                    nonzero,
-                    target,
-                } => {
-                    self.pc = if (self.x[reg] != 0) == nonzero {
-                        target
-                    } else {
-                        self.pc + 4
-                    };
+                Exit::Memory => {
+                    self.slow_memory += 1;
+                    self.emulate_memory().await?;
                 }
                 Exit::Hypercall => {
-                    let call = SmcCall((self.x[0] as u32).into());
+                    let call = SmcCall((self.frame.x[0] as u32).into());
                     ensure!(call == SmcCall::SYSTEM_OFF, "unexpected PSCI call {call:?}");
-
                     return Ok(VpHaltReason::PowerOff);
                 }
             }
         }
+    }
+
+    async fn emulate_memory(&mut self) -> Result<()> {
+        let pc = self.frame.pc;
+        let opcode: u32 = self.ram.read_plain(pc)?;
+        let state = InterceptState {
+            instruction_bytes: opcode.to_le_bytes(),
+            instruction_byte_count: 4,
+            ..Default::default()
+        };
+
+        Emulator::new(self, &state)
+            .run()
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))
+            .with_context(|| format!("memory instruction {opcode:#010x} at {pc:#x}"))?;
+
+        Ok(())
     }
 }
 
@@ -175,11 +156,17 @@ impl<T> AccessCpuState for Processor<'_, T> {
     fn commit(&mut self) {}
 
     fn x(&mut self, index: u8) -> u64 {
-        self.x[index as usize]
+        if index == 31 {
+            0
+        } else {
+            self.frame.x[index as usize]
+        }
     }
 
     fn update_x(&mut self, index: u8, value: u64) {
-        self.x[index as usize] = value;
+        if index != 31 {
+            self.frame.x[index as usize] = value;
+        }
     }
 
     vector!(q, update_q, u128);
@@ -189,35 +176,35 @@ impl<T> AccessCpuState for Processor<'_, T> {
     vector!(b, update_b, u8);
 
     fn sp(&mut self) -> u64 {
-        self.sp
+        self.frame.x[SP]
     }
 
     fn update_sp(&mut self, value: u64) {
-        self.sp = value;
+        self.frame.x[SP] = value;
     }
 
     fn fp(&mut self) -> u64 {
-        self.x[29]
+        self.frame.x[29]
     }
 
     fn update_fp(&mut self, value: u64) {
-        self.x[29] = value;
+        self.frame.x[29] = value;
     }
 
     fn lr(&mut self) -> u64 {
-        self.x[30]
+        self.frame.x[30]
     }
 
     fn update_lr(&mut self, value: u64) {
-        self.x[30] = value;
+        self.frame.x[30] = value;
     }
 
     fn pc(&mut self) -> u64 {
-        self.pc
+        self.frame.pc
     }
 
     fn update_pc(&mut self, value: u64) {
-        self.pc = value;
+        self.frame.pc = value;
     }
 
     fn cpsr(&mut self) -> aarch64defs::Cpsr64 {

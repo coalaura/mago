@@ -21,12 +21,20 @@ func probeARM64(ctx context.Context, iterations int) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	log.Stepln(fmt.Sprintf("Testing ARM64 translation on OpenVMM (%d iterations)", iterations))
+	if !quiet {
+		log.Stepln(fmt.Sprintf("Testing ARM64 translation on OpenVMM (iterations per workload %d)", iterations))
+	}
 
-	cmd := exec.CommandContext(ctx, self, "--single-process", "--ovm-arm64-probe", strconv.Itoa(iterations))
+	args := []string{"--single-process", "--ovm-arm64-probe", strconv.Itoa(iterations)}
+
+	if verbose {
+		args = append(args, "--verbose")
+	}
+
+	cmd := exec.CommandContext(ctx, self, args...)
 	cmd.Env = append(os.Environ(), "MAGO_VMM_PROCESS=1")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

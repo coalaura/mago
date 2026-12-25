@@ -1,0 +1,349 @@
+//! Register allocation and scalar x86-64 lowering. Use a single allocation
+//! across linked blocks so edges never require shuffling registers.
+
+use crate::decode::{Alu, Instruction, Memory, Op, Operand, ZERO};
+use crate::jit::Frame;
+use anyhow::Result;
+use iced_x86::code_asm::{AsmRegister64 as Reg, *};
+use std::mem::offset_of;
+
+// Win64 nonvolatile registers, saved once on entry. RAX and R10 are scratch.
+const HOST: [Reg; 8] = [rbx, rbp, rsi, rdi, r12, r13, r14, r15];
+
+const N: i32 = offset_of!(Frame, nzcv) as i32;
+const Z: i32 = N + 1;
+const C: i32 = N + 2;
+const V: i32 = N + 3;
+
+pub struct Allocation {
+    slots: [Option<Reg>; 32],
+}
+
+fn slot(index: usize) -> AsmMemoryOperand {
+    qword_ptr(rcx + (offset_of!(Frame, x) + 8 * index) as i32)
+}
+
+impl Allocation {
+    pub fn new(code: &[Instruction]) -> Self {
+        let mut uses = [0; ZERO + 1];
+
+        for inst in code {
+            for index in inst.registers() {
+                uses[index] += 1;
+            }
+        }
+
+        let mut priority: [usize; 32] = std::array::from_fn(|index| index);
+        priority.sort_by_key(|&index| std::cmp::Reverse(uses[index]));
+        let mut slots = [None; 32];
+
+        for (index, host) in priority.into_iter().zip(HOST) {
+            if uses[index] != 0 {
+                slots[index] = Some(host);
+            }
+        }
+
+        Self { slots }
+    }
+
+    pub fn enter(&self, a: &mut CodeAssembler) -> Result<()> {
+        for (index, &host) in self.slots.iter().enumerate() {
+            if let Some(reg) = host {
+                a.push(reg)?;
+                a.mov(reg, slot(index))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn leave(&self, a: &mut CodeAssembler) -> Result<()> {
+        for (index, &host) in self.slots.iter().enumerate().rev() {
+            if let Some(reg) = host {
+                a.mov(slot(index), reg)?;
+                a.pop(reg)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, a: &mut CodeAssembler, dst: Reg, index: usize) -> Result<()> {
+        if index == ZERO {
+            a.mov(dst, 0u64)?;
+        } else if let Some(host) = self.slots[index] {
+            a.mov(dst, host)?;
+        } else {
+            a.mov(dst, slot(index))?;
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, a: &mut CodeAssembler, index: usize, src: Reg) -> Result<()> {
+        if index == ZERO {
+            return Ok(());
+        }
+
+        if let Some(host) = self.slots[index] {
+            a.mov(host, src)?;
+        } else {
+            a.mov(slot(index), src)?;
+        }
+
+        Ok(())
+    }
+
+    // Materialize the second operand in R10 without modifying the first.
+    fn operand(&self, a: &mut CodeAssembler, rhs: Operand, wide: bool) -> Result<()> {
+        match rhs {
+            Operand::Immediate(value) => a.mov(r10, value)?,
+            Operand::Extend {
+                reg,
+                bits,
+                signed,
+                amount,
+            } => {
+                self.read(a, r10, reg)?;
+                if bits == 32 && !signed {
+                    a.mov(r10d, r10d)?;
+                } else if bits < 64 {
+                    a.shl(r10, 64 - bits)?;
+                    if signed {
+                        a.sar(r10, 64 - bits)?;
+                    } else {
+                        a.shr(r10, 64 - bits)?;
+                    }
+                }
+                if amount != 0 {
+                    a.shl(r10, amount)?;
+                }
+            }
+            Operand::Shift {
+                reg,
+                kind,
+                amount,
+                invert,
+            } => {
+                self.read(a, r10, reg)?;
+                if amount != 0 {
+                    match (kind, wide) {
+                        (0, _) => a.shl(r10, amount)?,
+                        (1, true) => a.shr(r10, amount)?,
+                        (1, false) => a.shr(r10d, amount)?,
+                        (2, true) => a.sar(r10, amount)?,
+                        (2, false) => a.sar(r10d, amount)?,
+                        (_, true) => a.ror(r10, amount)?,
+                        (_, false) => a.ror(r10d, amount)?,
+                    }
+                }
+                if invert {
+                    a.not(r10)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scalar(&self, a: &mut CodeAssembler, inst: Instruction) -> Result<()> {
+        let Instruction { rd, rn, wide, op } = inst;
+        match op {
+            Op::Constant(value) => a.mov(rax, value)?,
+            Op::Keep { shift, value } => {
+                self.read(a, rax, rd)?;
+                a.mov(r10, !(0xffffu64 << shift))?;
+                a.and(rax, r10)?;
+                a.mov(r10, value)?;
+                a.or(rax, r10)?;
+            }
+            Op::Binary(op, rhs, flags) => {
+                self.read(a, rax, rn)?;
+                self.operand(a, rhs, wide)?;
+                match (op, wide) {
+                    (Alu::Add, true) => a.add(rax, r10)?,
+                    (Alu::Sub, true) => a.sub(rax, r10)?,
+                    (Alu::And, true) => a.and(rax, r10)?,
+                    (Alu::Or, true) => a.or(rax, r10)?,
+                    (Alu::Xor, true) => a.xor(rax, r10)?,
+                    (Alu::Add, false) => a.add(eax, r10d)?,
+                    (Alu::Sub, false) => a.sub(eax, r10d)?,
+                    (Alu::And, false) => a.and(eax, r10d)?,
+                    (Alu::Or, false) => a.or(eax, r10d)?,
+                    (Alu::Xor, false) => a.xor(eax, r10d)?,
+                }
+
+                if flags {
+                    save_flags(a, op)?;
+                }
+
+                return self.write(a, rd, rax);
+            }
+            Op::BitField {
+                right,
+                left,
+                bits,
+                signed,
+            } => {
+                self.read(a, rax, rn)?;
+                let shift = 64 - right - bits;
+                if shift != 0 {
+                    a.shl(rax, shift)?;
+                }
+                if bits < 64 {
+                    if signed {
+                        a.sar(rax, 64 - bits)?;
+                    } else {
+                        a.shr(rax, 64 - bits)?;
+                    }
+                }
+                if left != 0 {
+                    a.shl(rax, left)?;
+                }
+            }
+            Op::Multiply { rm, ra, sub } => {
+                self.read(a, rax, rn)?;
+                self.read(a, r10, rm)?;
+                a.imul_2(rax, r10)?;
+                if sub {
+                    a.neg(rax)?;
+                }
+                if ra != ZERO {
+                    self.read(a, r10, ra)?;
+                    a.add(rax, r10)?;
+                }
+            }
+            Op::Select {
+                rm,
+                cond,
+                invert,
+                increment,
+            } => {
+                self.read(a, r10, rm)?;
+                if invert {
+                    a.not(r10)?;
+                }
+                if increment {
+                    a.inc(r10)?;
+                }
+                condition(a, cond)?;
+                self.read(a, rax, rn)?; // MOV preserves the condition
+                a.cmovz(rax, r10)?;
+            }
+            Op::Nop => return Ok(()),
+            _ => unreachable!(),
+        }
+        if !wide {
+            a.mov(eax, eax)?;
+        }
+        self.write(a, rd, rax)
+    }
+
+    // Flat, contiguous OpenVMM RAM. Validate the entire transfer before any
+    // side effect, including both halves of a pair and base writeback.
+    pub fn memory(
+        &self,
+        a: &mut CodeAssembler,
+        inst: Instruction,
+        mem: Memory,
+        slow: CodeLabel,
+    ) -> Result<()> {
+        self.read(a, rax, inst.rn)?;
+        match mem.offset {
+            Operand::Immediate(0) => {}
+            Operand::Immediate(delta) => a.add(rax, delta as i32)?,
+            index => {
+                self.operand(a, index, true)?;
+                a.add(rax, r10)?;
+            }
+        }
+
+        let bytes = mem.size * if mem.pair.is_some() { 2 } else { 1 };
+        a.cmp(rax, (crate::RAM_SIZE - bytes as usize) as i32)?;
+        a.ja(slow)?;
+
+        if !mem.load {
+            a.cmp(rax, crate::DATA as i32)?;
+            a.jb(slow)?;
+        }
+
+        for (index, reg) in [Some(inst.rd), mem.pair].into_iter().flatten().enumerate() {
+            let ptr = rdx + rax + (index as i32 * mem.size as i32);
+
+            if mem.load {
+                match (mem.size, mem.signed) {
+                    (1, true) if inst.wide => a.movsx(r10, byte_ptr(ptr))?,
+                    (2, true) if inst.wide => a.movsx(r10, word_ptr(ptr))?,
+                    (1, true) => a.movsx(r10d, byte_ptr(ptr))?,
+                    (2, true) => a.movsx(r10d, word_ptr(ptr))?,
+                    (4, true) => a.movsxd(r10, dword_ptr(ptr))?,
+                    (1, false) => a.movzx(r10d, byte_ptr(ptr))?,
+                    (2, false) => a.movzx(r10d, word_ptr(ptr))?,
+                    (4, false) => a.mov(r10d, dword_ptr(ptr))?,
+                    (8, false) => a.mov(r10, qword_ptr(ptr))?,
+                    _ => unreachable!(),
+                }
+                self.write(a, reg, r10)?;
+            } else {
+                self.read(a, r10, reg)?;
+                match mem.size {
+                    1 => a.mov(byte_ptr(ptr), r10b)?,
+                    2 => a.mov(word_ptr(ptr), r10w)?,
+                    4 => a.mov(dword_ptr(ptr), r10d)?,
+                    8 => a.mov(qword_ptr(ptr), r10)?,
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        if mem.writeback != 0 {
+            self.read(a, rax, inst.rn)?;
+            a.add(rax, mem.writeback)?;
+            self.write(a, inst.rn, rax)?;
+        }
+
+        a.inc(r11)?;
+        Ok(())
+    }
+}
+
+fn save_flags(a: &mut CodeAssembler, op: Alu) -> Result<()> {
+    a.sets(byte_ptr(rcx + N))?;
+    a.setz(byte_ptr(rcx + Z))?;
+
+    // A64 C means no borrow after subtraction.
+    if matches!(op, Alu::Sub) {
+        a.setnc(byte_ptr(rcx + C))?;
+    } else {
+        a.setc(byte_ptr(rcx + C))?;
+    }
+
+    a.seto(byte_ptr(rcx + V))?;
+    Ok(())
+}
+
+// Leave ZF clear exactly when the A64 condition holds. Keep guest NZCV
+// separate from host flags clobbered by fuel and address checks.
+pub fn condition(a: &mut CodeAssembler, cond: u32) -> Result<()> {
+    match cond >> 1 {
+        0 => a.mov(al, byte_ptr(rcx + Z))?,
+        1 => a.mov(al, byte_ptr(rcx + C))?,
+        2 => a.mov(al, byte_ptr(rcx + N))?,
+        3 => a.mov(al, byte_ptr(rcx + V))?,
+        4 => {
+            a.mov(al, byte_ptr(rcx + Z))?;
+            a.xor(al, 1u32)?;
+            a.and(al, byte_ptr(rcx + C))?;
+        }
+        5 | 6 => {
+            a.mov(al, byte_ptr(rcx + N))?;
+            a.xor(al, byte_ptr(rcx + V))?;
+            if cond >> 1 == 6 {
+                a.or(al, byte_ptr(rcx + Z))?;
+            }
+            a.xor(al, 1u32)?;
+        }
+        _ => a.mov(al, 1u32)?,
+    }
+    if cond & 1 != 0 && cond != 15 {
+        a.xor(al, 1u32)?;
+    }
+    a.test(al, al)?;
+    Ok(())
+}

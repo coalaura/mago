@@ -277,9 +277,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Collect the artifacts directory into a new .tar file",
 	})
 
-	add("probe-arm64", "Run the built-in ARM64 translation test (experimental)", &cli.IntFlag{
+	add("probe-arm64", "Verify and benchmark the embedded ARM64 translator", &cli.IntFlag{
 		Name:  "iterations",
-		Usage: "Guest loop iterations (1-100000000)",
+		Usage: "Iterations per ARM64 workload (1-100000000)",
 		Value: 1_000_000,
 	})
 

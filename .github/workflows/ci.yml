@@ -225,6 +225,14 @@ jobs:
       - name: Stage the embedded graphics drivers
         run: go test -count=1 -run '^TestGPUDriverSet$' .
 
+      - name: Compare translated ARM64 guests with Unicorn
+        if: matrix.os == 'linux'
+        run: |
+          echo 'unicorn==2.1.4 --hash=sha256:9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239' > "$RUNNER_TEMP/unicorn.txt"
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/oracle" -r "$RUNNER_TEMP/unicorn.txt"
+          PYTHONPATH="$RUNNER_TEMP/oracle" python3 tools/test-arm64.py dist/mago-linux-amd64 \
+            .build/target/x86_64-unknown-linux-gnu/release/build/mago_arm64-*/out
+
       - name: Exercise embedded Linux engine
         if: matrix.os == 'linux'
         run: |
@@ -234,7 +242,8 @@ jobs:
           "$exe" --help
           probe=$("$exe" probe-arm64 --iterations 1000000)
           echo "$probe"
-          grep -Fx 'Verified result 163fbc7d9114a9cc | PSCI SYSTEM_OFF' <<< "$probe"
+          grep -E '^registers +.* 163fbc7d9114a9cc$' <<< "$probe"
+          grep -Fx 'Verified 6 workloads | 19 MMIO accesses each | PSCI SYSTEM_OFF' <<< "$probe"
           MAGO_VMM_PROCESS=1 "$exe" --single-process --ovm-display-check \
             --pcie-root-complex mago,start_bus=32,end_bus=63 --pcie-ecam-below-4gb --pcie-root-port mago:fs0,addr=1 \
             --pcie-root-port mago:audio,addr=31 --ovm-audio silent \
@@ -274,7 +283,8 @@ jobs:
         run: |
           $probe = .\mago-windows-amd64.exe probe-arm64 --iterations 1000000
           $probe
-          if ($LASTEXITCODE -ne 0 -or $probe -cnotcontains 'Verified result 163fbc7d9114a9cc | PSCI SYSTEM_OFF') {
+          if ($LASTEXITCODE -ne 0 -or !($probe -cmatch '^registers +.* 163fbc7d9114a9cc$') -or
+              $probe -cnotcontains 'Verified 6 workloads | 19 MMIO accesses each | PSCI SYSTEM_OFF') {
             throw 'ARM64 probe failed or returned an unexpected result'
           }
       - run: >-

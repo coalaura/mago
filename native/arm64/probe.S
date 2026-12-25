@@ -1,7 +1,15 @@
 // One AArch64 VP, identity mapped. Read the host-supplied loop count
 // and seed from the first writable page, then publish a 64-bit result.
 .text
+.globl _start
+_start:
     mov     x0, #0x4000
+#ifdef KERNEL
+    mov     sp, #0x8000
+    bl      KERNEL
+    mov     x2, x0
+    mov     x0, #0x4000
+#else
     ldr     x1, [x0]
     ldr     x2, [x0, #8]
 1:
@@ -9,8 +17,17 @@
     eor     x2, x2, x2, lsl #13
     eor     x2, x2, x2, lsr #7
     eor     x2, x2, x2, lsl #17
+#ifdef SPLIT
+    b       5f
+5:  b       6f
+6:
+#elif defined(MEMORY)
+    str     x2, [x0, #24]
+    ldr     x2, [x0, #24]
+#endif
     sub     x1, x1, #1
     cbnz    x1, 1b
+#endif
     str     x2, [x0, #16]
 
 // Read the PL011 peripheral ID before sending the greeting.
@@ -30,5 +47,7 @@
     hvc     #0                  // PSCI SYSTEM_OFF
 4:
     brk     #1
+
+.section .rodata
 greeting:
     .asciz  "Hello from ARM64!\n"
