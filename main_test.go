@@ -14,6 +14,11 @@ type vendorCase struct {
 	want string
 }
 
+type diskCapacityCase struct {
+	flags string
+	want  int
+}
+
 type cliCase struct {
 	command   string
 	mode      string
@@ -107,6 +112,38 @@ func TestProbeChunkOffset(t *testing.T) {
 		err := capture.decode([]byte(probe))
 		if err == nil || !strings.Contains(err.Error(), "out of order DSDT") {
 			t.Errorf("unexpected result for offset %s: %v", offset, err)
+		}
+	}
+}
+
+func TestCreateDiskCapacity(t *testing.T) {
+	tests := []diskCapacityCase{
+		{"", 64},
+		{"--disk 32", 32},
+		{"--disk 128", 128},
+		{"--disk 1024", 1024},
+		{"--disk 0", 0},
+		{"--disk 31", 0},
+		{"--disk 1025", 0},
+	}
+
+	for _, test := range tests {
+		var spec config
+
+		args := strings.Fields("mago create tahoe --accept-license " + test.flags)
+
+		err := cliRun(args, func(_ context.Context, opts options) error {
+			spec = newMachine(opts).initialConfig()
+
+			return spec.validate()
+		})
+
+		if test.want == 0 {
+			if err == nil {
+				t.Errorf("accepted %s", test.flags)
+			}
+		} else if err != nil || spec.Disk != test.want {
+			t.Errorf("create %q: got %d GiB, %v, want %d GiB", test.flags, spec.Disk, err, test.want)
 		}
 	}
 }

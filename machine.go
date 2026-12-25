@@ -22,7 +22,13 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const alphabet = "abcdefghijkmnpqrstuvwxABCDEFGHJKLMNPQRSTUVWX23456789"
+const (
+	alphabet = "abcdefghijkmnpqrstuvwxABCDEFGHJKLMNPQRSTUVWX23456789"
+
+	minDiskGiB     = 32
+	defaultDiskGiB = 64
+	maxDiskGiB     = 1024
+)
 
 type config struct {
 	Version    int    `json:"version"`
@@ -114,8 +120,8 @@ func (spec config) validate() error {
 		return errors.New("unsupported machine format or OS")
 	}
 
-	if spec.CPUs < 1 || spec.CPUs > 32 || spec.Memory < 8 || spec.Memory > 128 || spec.Disk < 80 || spec.Disk > 1024 {
-		return errors.New("expected 1-32 CPUs, 8-128 GiB RAM and an 80-1024 GiB disk")
+	if spec.CPUs < 1 || spec.CPUs > 32 || spec.Memory < 8 || spec.Memory > 128 || spec.Disk < minDiskGiB || spec.Disk > maxDiskGiB {
+		return fmt.Errorf("expected 1-32 CPUs, 8-128 GiB RAM and a %d-%d GiB disk", minDiskGiB, maxDiskGiB)
 	}
 
 	if _, ok := resolutions[spec.Resolution]; !ok {
@@ -215,7 +221,15 @@ func (vm *machine) load() error {
 }
 
 func (vm *machine) initialConfig() config {
-	return vm.overrides(config{Version: 1, OS: "tahoe", CPUs: 4, Memory: 8, Disk: 128, User: "mago", Resolution: "1280x800"})
+	return vm.overrides(config{
+		Version:    1,
+		OS:         "tahoe",
+		CPUs:       4,
+		Memory:     8,
+		Disk:       defaultDiskGiB,
+		User:       "mago",
+		Resolution: "1280x800",
+	})
 }
 
 func (vm *machine) initialize(selected installer) error {

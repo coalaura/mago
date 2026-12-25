@@ -228,7 +228,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	}, &cli.IntFlag{
 		Name:        "disk",
 		HideDefault: true,
-		Usage:       "Sparse disk capacity in GiB (80-1024)",
+		Usage:       fmt.Sprintf("Sparse disk capacity in GiB (%d-%d, default %d)", minDiskGiB, maxDiskGiB, defaultDiskGiB),
 	}, &cli.StringFlag{
 		Name:  "user",
 		Usage: "Guest account name",

@@ -81,9 +81,11 @@ mago start tahoe --cpus 6 --memory 12 --resolution 1920x1080
 | --- | --- | --- |
 | `--cpus` | `4` | `1`-`32` |
 | `--memory` | `8` GiB | `8`-`128` GiB |
-| `--disk` | `128` GiB (sparse) | `80`-`1024` GiB (set at creation) |
+| `--disk` | `64` GiB (sparse) | `32`-`1024` GiB (set at creation) |
 | `--resolution` | `1280x800` | `1024x768`, `1280x720`, `1280x800`, `1440x900`, `1600x900`, `1920x1080` |
 | `--user` | `mago` | Set at creation |
+
+Mago accepts disks as small as 32 GiB. Installation and macOS updates may need more space.
 
 Flags passed to `start` apply to a single boot. To change defaults permanently, edit `mago.json` while the VM is stopped.
 

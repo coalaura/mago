@@ -140,7 +140,7 @@ func TestGuardAndReceipt(t *testing.T) {
 	id := uuid()
 	content := map[string][]byte{"STATUS.BIN": bytes.Repeat([]byte{7}, 512), "SomeLongDirectory/file.data": []byte("file")}
 
-	offset, err := volume(t.Context(), path, "MAGONEW", id, 80*gib, content)
+	offset, err := volume(t.Context(), path, "MAGONEW", id, 32*gib, content)
 	if err != nil {
 		t.Fatal(err)
 	}
