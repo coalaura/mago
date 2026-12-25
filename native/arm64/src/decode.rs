@@ -1,4 +1,4 @@
-//! Scalar A64 subset for the immutable probe images. Resolve register 31
+//! Scalar A64 instructions shared by both translation paths. Resolve register 31
 //! here, where the encoding determines whether it denotes SP or the zero register.
 
 use anyhow::{Result, bail, ensure};
@@ -49,6 +49,12 @@ pub struct Memory {
     pub offset: Operand,
     pub writeback: i32,
     pub pair: Option<usize>,
+}
+
+impl Memory {
+    pub fn bytes(self) -> u32 {
+        self.size * if self.pair.is_some() { 2 } else { 1 }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,12 +340,14 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
                 increment: bit(10),
             },
         ),
-        // Integer LDP/STP, LDR/STR (including byte/halfword) with immediate,
+        // Integer LDP/STP, LDPSW, LDR/STR (including byte/halfword) with immediate,
         // register, pre- or post-indexed addressing. No SIMD or atomics.
-        _ if raw & 0x7e000000 == 0x28000000 || raw & 0x3e000000 == 0x38000000 => {
+        _ if matches!(raw & 0x3e000000, 0x28000000 | 0x38000000) => {
             let pair = !bit(28);
-            let signed_load = !pair && bit(23);
-            let load = bit(22) || signed_load;
+            // LDPSW sets bit 30 and the load bit. Single signed loads use
+            // bit 23 for sign extension and bit 22 for the destination width.
+            let signed_load = if pair { bit(30) } else { bit(23) };
+            let load = bit(22) || (!pair && signed_load);
             let size = if pair {
                 if wide { 8 } else { 4 }
             } else {
@@ -349,7 +357,7 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
             let second = pair.then(|| zero(reg(10)));
 
             ensure!(
-                !signed_load || size < 4 || (size == 4 && !bit(22)),
+                !signed_load || size < 4 || (size == 4 && bit(22) == pair),
                 "reserved load or prefetch"
             );
             ensure!(!load || second != Some(zero(rd)), "overlapping load pair");
@@ -359,7 +367,11 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
             );
 
             Ok(Instruction {
-                wide: if signed_load { !bit(22) } else { size == 8 },
+                wide: if signed_load {
+                    pair || !bit(22)
+                } else {
+                    size == 8
+                },
                 rd: zero(rd),
                 rn,
                 op: Op::Memory(Memory {

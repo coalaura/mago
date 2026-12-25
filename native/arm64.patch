@@ -1,6 +1,6 @@
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -4795,2 +4795,26 @@
+@@ -4795,2 +4795,30 @@
  [[package]]
 +name = "mago_arm64"
 +version = "0.0.0"
@@ -9,15 +9,19 @@
 + "aarch64emu",
 + "anyhow",
 + "chipset_device",
++ "fdt",
 + "futures",
++ "getrandom 0.4.2",
 + "guestmem",
 + "iced-x86",
 + "memmap2",
++ "memory_range",
 + "pal_async",
 + "serial_core",
 + "serial_pl011",
 + "state_unit",
 + "virt",
++ "virt_support_gic",
 + "vm_resource",
 + "vmcore",
 + "vmm_core",
@@ -27,7 +31,7 @@
 +
 +[[package]]
  name = "mago_gpu"
-@@ -6380,2 +6404,3 @@
+@@ -6380,2 +6408,3 @@
   "embed-resource",
 + "mago_arm64",
   "ms-tcg-tpm-sys",
@@ -37,3 +41,13 @@
  [dependencies]
 +mago_arm64 = { path = "../mago_arm64" }
  openvmm_entry.workspace = true
+--- a/vmm_core/virt_support_gic/src/lib.rs
++++ b/vmm_core/virt_support_gic/src/lib.rs
+@@ -3795,3 +3795,7 @@
++        pub fn set_ppi_irq(&self, intid: u32, asserted: bool) -> bool {
++            self.shared.set_ppi_irq(intid, asserted)
++        }
++
+         pub fn raise(&mut self, intid: u32) {
+             self.shared.raise(intid);
+         }

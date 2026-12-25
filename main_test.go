@@ -26,6 +26,12 @@ type cliCase struct {
 	fail      bool
 }
 
+type arm64SystemCase struct {
+	args   []string
+	kernel string
+	initrd string
+}
+
 func TestEmbeddedFirmware(t *testing.T) {
 	marker := asset("common/EFI/OC/ACPI/OVM.aml")
 	if !validTable(Table{Name: "SSDT", Size: len(marker), Data: marker}) {
@@ -193,17 +199,21 @@ func TestCLI(t *testing.T) {
 	}
 }
 
-func TestARM64ProbeCLI(t *testing.T) {
+func TestARM64BenchCLI(t *testing.T) {
 	tests := map[string]int{
-		"probe-arm64":                        1_000_000,
-		"probe-arm64 --iterations 1":         1,
-		"probe-arm64 --iterations 100000000": 100_000_000,
-		"probe-arm64 --iterations 0":         0,
-		"probe-arm64 --iterations -1":        0,
-		"probe-arm64 --iterations 100000001": 0,
-		"probe-arm64 tahoe":                  0,
-		"probe-arm64 -- ./image":             0,
-		"start tahoe --iterations 1":         0,
+		"arm64 --bench 1000000":           1_000_000,
+		"arm64 --kernel Image --bench 10": 0,
+		"arm64 --initrd initrd":           0,
+		"arm64 --kernel=":                 0,
+		"arm64 --kernel Image --initrd=":  0,
+		"arm64 --bench 1":                 1,
+		"arm64 --bench 100000000":         100_000_000,
+		"arm64 --bench 0":                 0,
+		"arm64 --bench -1":                0,
+		"arm64 --bench 100000001":         0,
+		"arm64 tahoe":                     0,
+		"arm64 -- ./image":                0,
+		"start tahoe --bench 1":           0,
 	}
 
 	for command, want := range tests {
@@ -224,8 +234,36 @@ func TestARM64ProbeCLI(t *testing.T) {
 				return
 			}
 
-			if err != nil || parsed.action != "probe-arm64" || parsed.dir != "" || parsed.iterations != want {
-				t.Fatalf("unexpected probe: %+v %v", parsed, err)
+			if err != nil || parsed.action != "arm64" || parsed.dir != "" || parsed.iterations != want {
+				t.Fatalf("unexpected benchmark: %+v %v", parsed, err)
+			}
+		})
+	}
+}
+
+func TestARM64SystemCLI(t *testing.T) {
+	tests := []arm64SystemCase{
+		{args: []string{"mago", "arm64"}},
+		{args: []string{"mago", "arm64", "--kernel", "Image"}, kernel: "Image"},
+		{args: []string{"mago", "arm64", "--kernel", "my Image", "--initrd", "init.cpio"}, kernel: "my Image", initrd: "init.cpio"},
+	}
+
+	for _, test := range tests {
+		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
+			var parsed options
+
+			err := cliRun(test.args, func(_ context.Context, opts options) error {
+				parsed = opts
+
+				return nil
+			})
+
+			if err != nil || parsed.action != "arm64" || parsed.iterations != 0 || parsed.dir != "" {
+				t.Fatalf("unexpected command: %+v %v", parsed, err)
+			}
+
+			if parsed.kernel != test.kernel || parsed.initrd != test.initrd {
+				t.Fatalf("unexpected kernel or initrd: %+v", parsed)
 			}
 		})
 	}

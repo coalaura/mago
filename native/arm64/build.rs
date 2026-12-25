@@ -34,6 +34,7 @@ fn extract(out: &Path, section: &str, name: &str) {
 fn main() {
     println!("cargo:rerun-if-changed=probe.S");
     println!("cargo:rerun-if-changed=bench.c");
+    println!("cargo:rerun-if-changed=check.S");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let root = Command::new(env::var_os("RUSTC").unwrap())
@@ -80,6 +81,19 @@ fn main() {
         extract(&out, ".text", name);
     }
 
-    // All guests link the same greeting at 0x3000.
+    // All benchmarks link the same greeting at 0x3000.
     extract(&out, ".rodata", "greeting");
+
+    run(clang().args(["check.S", "-o"]).arg(out.join("check.o")));
+    run(Command::new(&linker).current_dir(&out).args([
+        "-flavor",
+        "gnu",
+        "-m",
+        "aarch64elf",
+        "-Ttext=0x40000000",
+        "check.o",
+        "-o",
+        "guest.elf",
+    ]));
+    extract(&out, ".text", "check");
 }

@@ -14,6 +14,7 @@ use std::mem::offset_of;
 pub struct Frame {
     pub x: [u64; 32], // slot 31 holds SP
     pub nzcv: [u8; 4],
+    pub instruction: u32, // original word on a system-mode assist
     pub pc: u64,
     pub remaining: u64,
     pub fast_memory: u64,
@@ -99,7 +100,7 @@ fn link(a: &mut CodeAssembler, regs: &Allocation, pc: u64) -> Result<()> {
     regs.write(a, 30, r10)
 }
 
-fn branch(
+pub(crate) fn branch(
     a: &mut CodeAssembler,
     regs: &Allocation,
     inst: Instruction,
@@ -304,7 +305,7 @@ impl Program {
     }
 }
 
-fn executable(bytes: &[u8]) -> Result<Mmap> {
+pub(crate) fn executable(bytes: &[u8]) -> Result<Mmap> {
     let mut page = MmapMut::map_anon(bytes.len())?;
     page.copy_from_slice(bytes);
     let page = page.make_exec()?;

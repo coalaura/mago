@@ -68,7 +68,7 @@ def probe_results(output):
 
 def verify(executable, folder):
     for iterations in (1, 257, 4097):
-        output = subprocess.check_output([executable, "probe-arm64", "--iterations", str(iterations)], text=True)
+        output = subprocess.check_output([executable, "arm64", "--bench", str(iterations)], text=True)
         actual = probe_results(output)
 
         for name in WORKLOADS:

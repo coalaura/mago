@@ -1,4 +1,4 @@
-//! An in-memory test machine for the embedded OpenVMM engine. The architecture
+//! A single-core ARM64 machine for the embedded OpenVMM engine. The architecture
 //! of virt::Processor's saved state is fixed at build time, so use OpenVMM's
 //! architecture-independent CPU/device interface for this single software VP.
 
@@ -7,12 +7,13 @@ mod cpu;
 mod decode;
 mod emit;
 mod jit;
+mod system;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context as _, Result, ensure};
 use chipset_device::poll_device::PollDevice;
-use futures::io::Cursor;
+use futures::io::AllowStdIo;
 use guestmem::GuestMemory;
 use pal_async::{DefaultDriver, DefaultPool};
 use serial_core::serial_io::{Connected, detachable};
@@ -32,12 +33,19 @@ use vmm_core::vmtime_unit::run_vmtime;
 use vmotherboard::options::{BaseChipsetDevices, BaseChipsetFoundation};
 use vmotherboard::{BaseChipsetBuilder, PowerEvent, PowerEventHandler};
 
+pub use system::{check, linux};
+
 const RODATA: u64 = 0x3000;
 const DATA: u64 = 0x4000;
 const RAM_SIZE: usize = 0x8000;
 const UART: u64 = 0x0900_0000;
 const SEED: u64 = 0x0123_4567_89ab_cdef;
 const GREETING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/greeting.bin"));
+
+enum Guest<'a> {
+    Benchmark { image: &'a [u8], budget: u64 },
+    System(system::Boot),
+}
 
 pub struct Measurement {
     pub name: &'static str,
@@ -122,6 +130,10 @@ async fn boot(driver: DefaultDriver, image: &[u8], iterations: u64, budget: u64)
     ram.write_plain(DATA, &iterations)?;
     ram.write_plain(DATA + 8, &SEED)?;
 
+    machine(driver, ram, Guest::Benchmark { image, budget }).await
+}
+
+async fn machine(driver: DefaultDriver, ram: GuestMemory, guest: Guest<'_>) -> Result<Report> {
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
     let mut units = StateUnits::new();
     let mut keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
@@ -147,7 +159,9 @@ async fn boot(driver: DefaultDriver, image: &[u8], iterations: u64, budget: u64)
         .await?
         .chipset_builder;
 
-    let (serial, output) = detachable(Connected::new(Cursor::new(Vec::with_capacity(GREETING.len()))));
+    let live = matches!(&guest, Guest::System(boot) if boot.linux);
+    let console = system::Console::new(live);
+    let (serial, output) = detachable(Connected::new(AllowStdIo::new(console)));
     let uart = builder.arc_mutex_device("pl011").try_add(|_| {
         SerialPl011::new(
             "console".into(),
@@ -160,6 +174,22 @@ async fn boot(driver: DefaultDriver, image: &[u8], iterations: u64, budget: u64)
 
     let (chipset, _devices) = builder.build()?;
     let cpu_io = AdaptedChipset::new(chipset, FatalErrorPolicy::Panic(Arc::new(|| {})));
+    let poll_uart = || uart.lock().poll_device(&mut Context::from_waker(Waker::noop()));
+
+    let (image, budget) = match guest {
+        Guest::Benchmark { image, budget } => (image, budget),
+        Guest::System(boot) => {
+            let mut vp = system::Vp::new(boot)?;
+            units.start().await;
+            let outcome = vp.run(&ram, &cpu_io, poll_uart);
+            poll_uart();
+            units.stop().await;
+            outcome?;
+
+            halt.on_power_event(PowerEvent::PowerOff);
+            return vp.report(output.detach().into_inner().into_inner().bytes);
+        }
+    };
     let mut processor = cpu::Processor::new(&ram, &cpu_io);
 
     let start = Instant::now();
@@ -182,12 +212,11 @@ async fn boot(driver: DefaultDriver, image: &[u8], iterations: u64, budget: u64)
     });
 
     // Drain queued bytes synchronously before detaching the in-memory sink.
-    uart.lock()
-        .poll_device(&mut Context::from_waker(Waker::noop()));
+    poll_uart();
     units.stop().await;
     shutdown?;
 
-    let serial = String::from_utf8(output.detach().into_inner().into_inner())?;
+    let serial = String::from_utf8(output.detach().into_inner().into_inner().bytes)?;
     Ok(Report {
         serial,
         result: ram.read_plain(DATA + 16)?,

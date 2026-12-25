@@ -23,7 +23,7 @@ type options struct {
 	mounts                                                 []mount
 	temporary, license, clt, stdin, force, json, autoLogin bool
 	cpus, memory, disk, iterations                         int
-	user, resolution, macos                                string
+	user, resolution, macos, kernel, initrd                string
 	timeout                                                time.Duration
 }
 
@@ -100,7 +100,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		argUsage := "[directory]"
 
 		switch name {
-		case "probe-arm64":
+		case "arm64":
 			argUsage = ""
 		case "run":
 			argUsage += " -- program [args...]"
@@ -277,10 +277,16 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Collect the artifacts directory into a new .tar file",
 	})
 
-	add("probe-arm64", "Verify and benchmark the embedded ARM64 translator", &cli.IntFlag{
-		Name:  "iterations",
-		Usage: "Iterations per ARM64 workload (1-100000000)",
-		Value: 1_000_000,
+	add("arm64", "Check the ARM64 engine or boot a Linux kernel (experimental)", &cli.StringFlag{
+		Name:  "kernel",
+		Usage: "Boot an uncompressed ARM64 Linux Image",
+	}, &cli.StringFlag{
+		Name:  "initrd",
+		Usage: "Load an initramfs with the kernel",
+	}, &cli.IntFlag{
+		Name:        "bench",
+		HideDefault: true,
+		Usage:       "Run benchmarks with N iterations per workload (1-100000000)",
 	})
 
 	return command.Run(context.Background(), argv)
@@ -289,17 +295,32 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 func parse(cmd *cli.Command, tail []string) (options, error) {
 	args := cmd.Args().Slice()
 
-	if cmd.Name == "probe-arm64" {
+	if cmd.Name == "arm64" {
 		if len(args) != 0 || len(tail) != 0 {
-			return options{}, errors.New("probe-arm64 runs only the embedded guest and takes no positional arguments")
+			return options{}, errors.New("arm64 takes no positional arguments")
 		}
 
-		iterations := cmd.Int("iterations")
-		if iterations < 1 || iterations > 100_000_000 {
-			return options{}, errors.New("--iterations must be 1-100000000")
+		opts := options{
+			action:     cmd.Name,
+			kernel:     cmd.String("kernel"),
+			initrd:     cmd.String("initrd"),
+			iterations: cmd.Int("bench"),
 		}
 
-		return options{action: cmd.Name, iterations: iterations}, nil
+		bench := cmd.IsSet("bench")
+
+		switch {
+		case cmd.IsSet("kernel") && opts.kernel == "":
+			return options{}, errors.New("--kernel requires a Linux Image path")
+		case cmd.IsSet("initrd") && (opts.kernel == "" || opts.initrd == ""):
+			return options{}, errors.New("--initrd requires --kernel and a nonempty initramfs path")
+		case bench && opts.kernel != "":
+			return options{}, errors.New("--bench and --kernel cannot be combined")
+		case bench && (opts.iterations < 1 || opts.iterations > 100_000_000):
+			return options{}, errors.New("--bench requires 1-100000000 iterations")
+		}
+
+		return opts, nil
 	}
 
 	directory := "."
@@ -459,8 +480,8 @@ func execute(ctx context.Context, opts options) error {
 		return errors.New("this development build has no embedded OpenVMM, run the native build first")
 	}
 
-	if opts.action == "probe-arm64" {
-		return probeARM64(ctx, opts.iterations)
+	if opts.action == "arm64" {
+		return runARM64(ctx, opts)
 	}
 
 	_, err := bootFiles()

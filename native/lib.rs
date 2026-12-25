@@ -4,6 +4,7 @@ extern crate openvmm_hypervisors as _;
 extern crate openvmm_resources as _;
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::process;
 
 crypto::ensure_single_backend!();
@@ -11,35 +12,45 @@ crypto::ensure_single_backend!();
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn mago_openvmm() {
-    // The probe needs the engine process but no OpenVMM CLI configuration.
+    // The software VP uses OpenVMM devices directly.
     let mut args = std::env::args_os().skip(2);
-    if args.next().as_deref() == Some(OsStr::new("--ovm-arm64-probe")) {
-        run_arm64_probe(args);
+    if args.next().as_deref() == Some(OsStr::new("--ovm-arm64")) {
+        run_arm64(args);
     }
 
     openvmm_entry::openvmm_main()
 }
 
-fn run_arm64_probe(mut args: impl Iterator<Item = OsString>) -> ! {
-    let iterations = args.next().and_then(|value| value.to_str()?.parse().ok());
+fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
     let mut args = args.peekable();
     let verbose = args.next_if(|arg| arg == "--verbose").is_some();
+    let mode = args.next();
+    let mode = mode.as_deref().and_then(OsStr::to_str);
+    let first = args.next();
+    let second = args.next();
 
-    let Some(iterations) = iterations.filter(|_| args.next().is_none()) else {
-        eprintln!("Expected an ARM64 probe iteration count");
-        process::exit(1);
-    };
-
-    let suite = match mago_arm64::probe(iterations) {
-        Ok(result) => result,
-        Err(err) => {
-            eprintln!("ARM64 probe failed: {err:#}");
-            process::exit(1);
+    let result = match (mode, first, second, args.next()) {
+        (Some("bench"), Some(count), None, None) => count
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .map(|iterations| {
+                mago_arm64::probe(iterations).map(|suite| print_arm64_probe(&suite, verbose))
+            }),
+        (Some("check"), None, None, None) => Some(mago_arm64::check(verbose)),
+        (Some("linux"), Some(image), initrd, None) => {
+            let initrd = initrd.as_deref().map(Path::new);
+            Some(mago_arm64::linux(Path::new(&image), initrd, verbose))
         }
+        _ => None,
     };
 
-    print_arm64_probe(&suite, verbose);
-    process::exit(0);
+    match result {
+        Some(Ok(())) => process::exit(0),
+        Some(Err(err)) => eprintln!("ARM64: {err:#}"),
+        None => eprintln!("Invalid ARM64 engine arguments"),
+    }
+
+    process::exit(1)
 }
 
 fn print_arm64_probe(suite: &[mago_arm64::Measurement], verbose: bool) {

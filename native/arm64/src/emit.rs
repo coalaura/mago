@@ -244,6 +244,21 @@ impl Allocation {
         mem: Memory,
         slow: CodeLabel,
     ) -> Result<()> {
+        self.address(a, inst, mem)?;
+        a.cmp(rax, (crate::RAM_SIZE - mem.bytes() as usize) as i32)?;
+        a.ja(slow)?;
+
+        if !mem.load {
+            a.cmp(rax, crate::DATA as i32)?;
+            a.jb(slow)?;
+        }
+
+        self.transfer(a, inst, mem)?;
+        a.inc(r11)?;
+        Ok(())
+    }
+
+    pub fn address(&self, a: &mut CodeAssembler, inst: Instruction, mem: Memory) -> Result<()> {
         self.read(a, rax, inst.rn)?;
         match mem.offset {
             Operand::Immediate(0) => {}
@@ -254,15 +269,10 @@ impl Allocation {
             }
         }
 
-        let bytes = mem.size * if mem.pair.is_some() { 2 } else { 1 };
-        a.cmp(rax, (crate::RAM_SIZE - bytes as usize) as i32)?;
-        a.ja(slow)?;
+        Ok(())
+    }
 
-        if !mem.load {
-            a.cmp(rax, crate::DATA as i32)?;
-            a.jb(slow)?;
-        }
-
+    pub fn transfer(&self, a: &mut CodeAssembler, inst: Instruction, mem: Memory) -> Result<()> {
         for (index, reg) in [Some(inst.rd), mem.pair].into_iter().flatten().enumerate() {
             let ptr = rdx + rax + (index as i32 * mem.size as i32);
 
@@ -298,7 +308,6 @@ impl Allocation {
             self.write(a, inst.rn, rax)?;
         }
 
-        a.inc(r11)?;
         Ok(())
     }
 }

@@ -240,7 +240,8 @@ jobs:
           expected=${RELEASE_TAG#v}
           test "$("$exe" --version)" = "mago version ${expected:-dev}"
           "$exe" --help
-          probe=$("$exe" probe-arm64 --iterations 1000000)
+          "$exe" arm64
+          probe=$("$exe" arm64 --bench 1000000)
           echo "$probe"
           grep -E '^registers +.* 163fbc7d9114a9cc$' <<< "$probe"
           grep -Fx 'Verified 6 workloads | 19 MMIO accesses each | PSCI SYSTEM_OFF' <<< "$probe"
@@ -256,9 +257,32 @@ jobs:
           path: dist/mago-*
           if-no-files-found: error
 
+  arm64-guest:
+    name: Build ARM64 Linux test guest
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7 # v7
+        with:
+          persist-credentials: false
+      - name: Build the ARM64 kernel and initramfs
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends clang llvm lld flex bison bc libelf-dev
+          bash tools/arm64-linux.sh "$RUNNER_TEMP/arm64"
+      - uses: actions/upload-artifact@v7 # v7
+        with:
+          name: arm64-test-guest
+          path: |
+            ${{ runner.temp }}/arm64/Image
+            ${{ runner.temp }}/arm64/initramfs.cpio
+          if-no-files-found: error
+          retention-days: 1
+
   windows:
     name: Exercise embedded Windows engine
-    needs: build
+    needs: [build, arm64-guest]
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
@@ -279,9 +303,21 @@ jobs:
           $actual = .\mago-windows-amd64.exe --version
           if ($LASTEXITCODE -ne 0 -or $actual -cne "mago version $expected") { throw "Unexpected version '$actual'" }
           .\mago-windows-amd64.exe --help
-      - name: Run the embedded ARM64 guest
+      - uses: actions/download-artifact@v8 # v8
+        with:
+          name: arm64-test-guest
+          path: guest
+      - name: Boot ARM64 Linux through PID 1 and power off
         run: |
-          $probe = .\mago-windows-amd64.exe probe-arm64 --iterations 1000000
+          $log = .\mago-windows-amd64.exe arm64 --kernel guest\Image --initrd guest\initramfs.cpio
+          $log
+          if ($LASTEXITCODE -ne 0 -or $log -cnotcontains 'Hello from Linux ARM64 PID 1' -or
+              $log -cnotcontains 'PSCI SYSTEM_OFF') { throw 'Linux failed to boot or shut down' }
+      - name: Run the embedded ARM64 checks and benchmarks
+        run: |
+          .\mago-windows-amd64.exe arm64
+          if ($LASTEXITCODE -ne 0) { throw 'ARM64 system check failed' }
+          $probe = .\mago-windows-amd64.exe arm64 --bench 1000000
           $probe
           if ($LASTEXITCODE -ne 0 -or !($probe -cmatch '^registers +.* 163fbc7d9114a9cc$') -or
               $probe -cnotcontains 'Verified 6 workloads | 19 MMIO accesses each | PSCI SYSTEM_OFF') {
