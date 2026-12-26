@@ -30,7 +30,10 @@ type firmware struct {
 }
 
 func cpuTerms(count int) []byte {
-	var result []byte
+	var (
+		result []byte
+		device []byte
+	)
 
 	for cpu := 1; cpu <= count; cpu++ {
 		uid := []byte{10, byte(cpu)}
@@ -39,7 +42,7 @@ func cpuTerms(count int) []byte {
 			uid = []byte{1}
 		}
 
-		device := []byte(fmt.Sprintf("P%03d\x08_HID\x0dACPI0007\x00\x08_UID", cpu))
+		device = fmt.Appendf(device[:0], "P%03d\x08_HID\x0dACPI0007\x00\x08_UID", cpu)
 		device = append(device, uid...)
 		device = append(device, "\x14\x09_STA\x00\xa4\x0a\x0f"...)
 

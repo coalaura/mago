@@ -370,6 +370,7 @@ func TestConsoleWatch(t *testing.T) {
 	// The first local read sees no prompt. Only watch may sample again.
 	script := strings.Replace(consoleFixtures, "ioreg() {", `ioreg() {
     if [ "$remaining" = 10 ] || [ "$remaining" = 1 ]; then return 0; fi`, 1)
+
 	script += string(asset("guest/console.sh"))
 
 	for _, test := range tests {

@@ -115,11 +115,11 @@ func TestReleaseCatalog(t *testing.T) {
 		dist := "https://swdist.apple.com/content/downloads/" + row.build + ".dist"
 		pkg := "https://swcdn.apple.com/content/downloads/" + row.build + "/InstallAssistant.pkg"
 
-		files[dist] = []byte(fmt.Sprintf(`<installer-gui-script>
+		files[dist] = fmt.Appendf(nil, `<installer-gui-script>
    <auxinfo><dict><key>VERSION</key><string>%s</string><key>BUILD</key><string>%s</string></dict></auxinfo>
    <tags><tag>%s</tag></tags><script><![CDATA[var supportedBoardIDs = ['%s'];]]></script>
    <pkg-ref id="InstallAssistant" version="%s.%s">InstallAssistant.pkg</pkg-ref>
-   </installer-gui-script>`, row.version, row.build, row.channel, row.board, row.series, row.build[3:]))
+   </installer-gui-script>`, row.version, row.build, row.channel, row.board, row.series, row.build[3:])
 
 		files[pkg+".integrityDataV1"] = testChunkMap([]byte("test"))
 

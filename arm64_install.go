@@ -140,9 +140,14 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 		}
 	case "CheckpointMsg":
 		name, _ := message["CHECKPOINT_NAME"].(string)
-
-		result, _ := message["CHECKPOINT_RESULT"].(uint64)
 		complete, _ := message["CHECKPOINT_COMPLETE"].(bool)
+
+		// plist decodes negative checkpoint results as int64.
+		result, signed := message["CHECKPOINT_RESULT"].(int64)
+		if !signed {
+			unsigned, _ := message["CHECKPOINT_RESULT"].(uint64)
+			result = int64(unsigned)
+		}
 
 		if complete && result != 0 && session.failure == "" {
 			detail, _ := message["CHECKPOINT_ERROR"].(string)
@@ -161,14 +166,15 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			return nil, errors.New("incomplete restore object transfer")
 		}
 
-		code, ok := message["Status"].(uint64)
+		status := message["Status"]
 
 		if session.failure != "" {
-			return nil, fmt.Errorf("restore failed at %s (status %d)", session.failure, code)
+			return nil, fmt.Errorf("restore failed at %s (status %v)", session.failure, status)
 		}
 
+		code, ok := status.(uint64)
 		if !ok || code != 0 || message["AMRError"] != nil || message["Error"] != nil {
-			return nil, fmt.Errorf("restore failed (status %v, AMRError %v)", message["Status"], message["AMRError"])
+			return nil, fmt.Errorf("restore failed (status %v, AMRError %v)", status, message["AMRError"])
 		}
 
 		session.finished = true

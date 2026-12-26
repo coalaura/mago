@@ -90,6 +90,7 @@ func runARM64(ctx context.Context, opts options) error {
 			log.Subf("Private restore disks in %s (64 GiB sparse system, 32 MiB AUX)\n", machine.dir)
 		}
 
+		mode := "restore"
 		message = "Starting macOS restore on OpenVMM (direct kernel entry, 1 CPU, 4 GiB, no installation)"
 
 		if opts.install {
@@ -102,6 +103,7 @@ func runARM64(ctx context.Context, opts options) error {
 				return fmt.Errorf("VMApple DFU: %w", err)
 			}
 
+			mode = "install"
 			diskDir = machine.dir
 			message = "Starting macOS 27 restore on OpenVMM (experimental, 1 CPU, 4 GiB)"
 		}
@@ -110,7 +112,7 @@ func runARM64(ctx context.Context, opts options) error {
 			args = append(args, "--watch")
 		}
 
-		args = append(args, "restore", dir, machine.dir)
+		args = append(args, mode, dir, machine.dir)
 	case opts.firmware != "":
 		path, err := prepareFirmware(ctx, opts.firmware)
 		if err != nil {
@@ -193,6 +195,11 @@ func arm64Command(ctx context.Context, self string, args ...string) *exec.Cmd {
 }
 
 func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
+	hash, err := session.bootManifestHash()
+	if err != nil {
+		return fmt.Errorf("personalizing restore boot: %w", err)
+	}
+
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -208,6 +215,18 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 	err = cmd.Start()
 	if err != nil {
 		return err
+	}
+
+	// Install boots consume the SHA-384 digest before the first USB transfer.
+	if hash != nil {
+		_, err = input.Write(hash)
+		if err != nil {
+			input.Close()
+			output.Close()
+			_ = cmd.Wait()
+
+			return fmt.Errorf("sending boot manifest hash: %w", err)
+		}
 	}
 
 	protocolErr := serveRestore(output, input, session)

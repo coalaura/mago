@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/binary"
@@ -144,6 +145,45 @@ func TestRestoreProtocol(t *testing.T) {
 	_, err = session.handle(dict{"MsgType": "StatusMsg", "Status": uint64(10)})
 	if err == nil || session.finished || !strings.Contains(err.Error(), "is_host_compatible") {
 		t.Fatal("lost failing checkpoint")
+	}
+}
+
+func TestSignedRestoreFailure(t *testing.T) {
+	session := restoreSession{started: true}
+
+	checkpoint := dict{
+		"MsgType":             "CheckpointMsg",
+		"CHECKPOINT_NAME":     "update_ticket",
+		"CHECKPOINT_RESULT":   int64(-1),
+		"CHECKPOINT_COMPLETE": true,
+		"CHECKPOINT_ERROR":    "failed to request root ticket",
+	}
+
+	encoded, err := plist.Marshal(checkpoint, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var message dict
+
+	_, err = plist.Unmarshal(encoded, &message)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = session.handle(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = session.handle(dict{"MsgType": "StatusMsg", "Status": int64(-1)})
+	if err == nil || session.finished {
+		t.Fatal("accepted failed restore")
+	}
+
+	failure := err.Error()
+	if !strings.Contains(failure, `"update_ticket" (-1)`) || !strings.Contains(failure, "status -1") {
+		t.Fatal("lost signed checkpoint or status", err)
 	}
 }
 
@@ -309,25 +349,7 @@ func TestDFUTicket(t *testing.T) {
 		}
 	}
 
-	session := restoreSession{nonces: nonces, ecid: 0xf0123456789abcde, media: testRestoreMedia(t)}
-
-	identity := session.media.erase
-	identity["ApSecurityDomain"] = "0x1"
-
-	fields := [...]string{"Ap,OSLongVersion", "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform", "Ap,Target", "Ap,TargetType"}
-
-	for _, key := range fields {
-		identity[key] = "fixture"
-	}
-
-	identity["UniqueBuildID"] = []byte{1, 2}
-
-	secure := dict{"Conditions": dict{"ApRequiresImage4": true, "ApRawSecurityMode": true}, "Actions": dict{"ESEC": true}}
-	prod := dict{"Conditions": dict{"ApCurrentProductionMode": true}, "Actions": dict{"EPRO": true}}
-	other := dict{"Conditions": dict{"ApRawProductionMode": false}, "Actions": dict{"EPRO": false}}
-	component := dict{"Digest": make([]byte, 48), "Trusted": true, "Info": dict{"RestoreRequestRules": []any{secure, prod, other}}}
-
-	identity["Manifest"] = dict{"OS": component, "RestoreKernelCache": component, "BaseSystem": component}
+	session, component := testSigningSession(t, nonces)
 
 	variants := [...]bool{false, true}
 
@@ -363,6 +385,83 @@ func TestDFUTicket(t *testing.T) {
 	_, _, err = session.policyRequest(args)
 	if err == nil {
 		t.Fatal("missing recovery UUID")
+	}
+}
+
+func TestRestoreBootManifest(t *testing.T) {
+	probe := restoreSession{}
+
+	hash, err := probe.bootManifestHash()
+	if err != nil || hash != nil {
+		t.Fatal("probe requested personalization", err)
+	}
+
+	// Give the system and RecoveryOS distinct IM4Ms so a cache mix-up is observable.
+	var tickets [2][]byte
+
+	for index := range tickets {
+		tickets[index], err = asn1.Marshal(testManifest{Magic: "IM4M", Version: index})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	calls := 0
+
+	transport := restoreTransport(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var request dict
+
+		_, err = plist.Unmarshal(body, &request)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		system := request["RestoreKernelCache"] != nil
+		if calls >= len(tickets) || system != (calls == 0) {
+			t.Fatal("wrong request order or duplicate signing")
+		}
+
+		reply := testTicketReply(t, tickets[calls])
+		calls++
+
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})
+
+	nonces := firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20)}
+	session, _ := testSigningSession(t, nonces)
+	session.signing = &http.Client{Transport: transport}
+
+	expected := sha512.Sum384(tickets[0])
+
+	hash, err = session.bootManifestHash()
+	if err != nil || calls != 1 || !bytes.Equal(hash, expected[:]) {
+		t.Fatal("wrong system boot measurement", err)
+	}
+
+	requests := [...]string{"RecoveryOSRootTicketData", "RootTicket", "RootTicket"}
+
+	for _, name := range requests {
+		reply, err := session.dataRequest(dict{"DataType": name})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := tickets[0]
+
+		if name == "RecoveryOSRootTicketData" {
+			want = tickets[1]
+		}
+
+		if calls != 2 || !bytes.Equal(reply["RootTicketData"].([]byte), want) {
+			t.Fatal("wrong ticket for", name)
+		}
 	}
 }
 
@@ -451,12 +550,7 @@ func TestSigningTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	encoded, err := plist.Marshal(dict{"ApImg4Ticket": fixture}, plist.XMLFormat)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	reply := "STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=" + string(encoded)
+	reply := testTicketReply(t, fixture)
 	status := 200
 
 	transport := restoreTransport(func(req *http.Request) (*http.Response, error) {
@@ -670,6 +764,54 @@ func TestRestoreFileTransfer(t *testing.T) {
 	}
 
 	t.Fatal("missing terminal file message")
+}
+
+func testSigningSession(t *testing.T, nonces firmwareNonces) (*restoreSession, dict) {
+	t.Helper()
+
+	session := &restoreSession{
+		ctx:    t.Context(),
+		nonces: nonces,
+		ecid:   0xf0123456789abcde,
+		media:  testRestoreMedia(t),
+	}
+
+	identity := session.media.erase
+	identity["ApSecurityDomain"] = "0x1"
+	identity["UniqueBuildID"] = []byte{1, 2}
+
+	fields := [...]string{"Ap,OSLongVersion", "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform", "Ap,Target", "Ap,TargetType"}
+
+	for _, key := range fields {
+		identity[key] = "fixture"
+	}
+
+	rules := []any{
+		dict{"Conditions": dict{"ApRequiresImage4": true, "ApRawSecurityMode": true}, "Actions": dict{"ESEC": true}},
+		dict{"Conditions": dict{"ApCurrentProductionMode": true}, "Actions": dict{"EPRO": true}},
+		dict{"Conditions": dict{"ApRawProductionMode": false}, "Actions": dict{"EPRO": false}},
+	}
+
+	component := dict{
+		"Digest":  make([]byte, sha512.Size384),
+		"Trusted": true,
+		"Info":    dict{"RestoreRequestRules": rules},
+	}
+
+	identity["Manifest"] = dict{"OS": component, "RestoreKernelCache": component, "BaseSystem": component}
+
+	return session, component
+}
+
+func testTicketReply(t *testing.T, ticket []byte) string {
+	t.Helper()
+
+	encoded, err := plist.Marshal(dict{"ApImg4Ticket": ticket}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return "STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=" + string(encoded)
 }
 
 func testRestoreMedia(t *testing.T) *restoreMedia {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
@@ -162,14 +163,35 @@ func (session *restoreSession) ticketRequest(recovery bool) (dict, error) {
 	return data, nil
 }
 
+// XNU needs the digest of the same system IM4M later used for RootTicket
+// and boot objects. RecoveryOS gets a separate ticket on demand.
+func (session *restoreSession) bootManifestHash() ([]byte, error) {
+	if session.media == nil {
+		return nil, nil
+	}
+
+	ticket, err := session.ticket(false)
+	if err != nil {
+		return nil, err
+	}
+
+	hash := sha512.Sum384(ticket)
+
+	return hash[:], nil
+}
+
 func (session *restoreSession) ticket(recovery bool) ([]byte, error) {
 	dst := &session.systemTicket
+	name := "system"
 
 	if recovery {
 		dst = &session.recoveryTicket
+		name = "RecoveryOS"
 	}
 
 	if *dst != nil {
+		debug("VMApple | reusing %s ticket (%d bytes)", name, len(*dst))
+
 		return *dst, nil
 	}
 
@@ -179,7 +201,7 @@ func (session *restoreSession) ticket(recovery bool) ([]byte, error) {
 	}
 
 	if !quiet {
-		log.Subln("Requesting a personalized Image4 ticket from Apple")
+		log.Subf("Requesting a personalized %s Image4 ticket from Apple\n", name)
 	}
 
 	ticket, err := requestTicket(session.ctx, session.signing, data)

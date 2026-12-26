@@ -82,7 +82,9 @@ func pinImage(path string, temporary bool) (*os.File, string, error) {
 		return nil, "", errors.New("hard-linked VM disk")
 	}
 
-	return file, digest([]byte(fmt.Sprintf("%d:%d", info.Dev, info.Ino))), nil
+	identity := fmt.Appendf(nil, "%d:%d", info.Dev, info.Ino)
+
+	return file, digest(identity), nil
 }
 
 func prepareChild(cmd *exec.Cmd) {

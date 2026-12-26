@@ -1,5 +1,5 @@
 //! Direct EL1 entry for the VirtualMac2,1 restore kernel. The boot uses
-//! an APFS ramdisk with private VirtIO storage. No personalized firmware.
+//! an APFS ramdisk with private VirtIO storage and a per-install manifest.
 use super::{Boot, Devices, RAM, Target};
 use anyhow::{Context, Result, ensure};
 use guestmem::GuestMemory;
@@ -11,6 +11,7 @@ use std::path::Path;
 const VIRT: u64 = 0xffff_fe00_0000_0000;
 const PAGE: u64 = 0x4000;
 const NVRAM_BANK_SIZE: u32 = 16 << 10;
+const BOOT_HASH_SIZE: usize = 48;
 const VIDEO_WIDTH: u64 = 1024;
 const VIDEO_HEIGHT: u64 = 768;
 const VIDEO_STRIDE: u64 = VIDEO_WIDTH * 4;
@@ -207,7 +208,38 @@ fn restore_bank(mut data: Vec<u8>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn device_tree(mut data: &[u8], base: u64, id: u64, bank: Vec<u8>) -> Result<Vec<u8>> {
+// The supervisor prefixes the USB stream with a SHA-384 digest only on install.
+fn read_boot_hash(mut input: impl Read) -> Result<[u8; BOOT_HASH_SIZE]> {
+    let mut hash = [0; BOOT_HASH_SIZE];
+    input
+        .read_exact(&mut hash)
+        .context("reading boot manifest hash")?;
+    ensure!(hash != [0; BOOT_HASH_SIZE], "empty boot manifest hash");
+    Ok(hash)
+}
+
+// Fill only the reserved slot. Never replace a manifest supplied by firmware.
+fn set_boot_hash(chosen: &mut Node, hash: &[u8; BOOT_HASH_SIZE]) -> Result<()> {
+    let mut fields = chosen
+        .props
+        .iter_mut()
+        .filter(|(key, _)| key == "boot-manifest-hash");
+    let (_, field) = fields.next().context("missing boot manifest hash")?;
+    ensure!(
+        fields.next().is_none() && field.as_slice() == [0; BOOT_HASH_SIZE],
+        "unexpected boot manifest hash in restore template"
+    );
+    field.copy_from_slice(hash);
+    Ok(())
+}
+
+fn device_tree(
+    mut data: &[u8],
+    base: u64,
+    id: u64,
+    bank: Vec<u8>,
+    boot_hash: Option<&[u8; BOOT_HASH_SIZE]>,
+) -> Result<Vec<u8>> {
     let mut root = Node::parse(&mut data, 0)?;
     ensure!(data.is_empty(), "trailing data after device tree");
 
@@ -234,6 +266,10 @@ fn device_tree(mut data: &[u8], base: u64, id: u64, bank: Vec<u8>) -> Result<Vec
         .set("reg", range(base + PRAM, RAM as u64 - PRAM));
 
     let chosen = root.child("chosen")?;
+    if let Some(hash) = boot_hash {
+        set_boot_hash(chosen, hash)?;
+    }
+
     let mut seed = [0; 256];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("boot entropy: {e}"))?;
     chosen.set("unique-chip-id", id.to_le_bytes());
@@ -459,7 +495,13 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn xnu(dir: &Path, state: &Path, verbose: bool, watch: bool) -> Result<()> {
+pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) -> Result<()> {
+    let boot_hash = if install {
+        Some(read_boot_hash(std::io::stdin().lock())?)
+    } else {
+        None
+    };
+
     ensure!(
         is_x86_feature_detected!("aes"),
         "the restore kernel requires host AES-NI"
@@ -476,7 +518,17 @@ pub fn xnu(dir: &Path, state: &Path, verbose: bool, watch: bool) -> Result<()> {
 
     let kernel = component(dir, "kernel", ARGS - KERNEL)?;
     let pc = base + entry(&kernel)?;
-    let tree = device_tree(&component(dir, "devicetree", 1 << 20)?, base, id, bank)?;
+    let tree = device_tree(
+        &component(dir, "devicetree", 1 << 20)?,
+        base,
+        id,
+        bank,
+        boot_hash.as_ref(),
+    )?;
+    if verbose && boot_hash.is_some() {
+        eprintln!("VMApple | system ticket digest supplied to XNU (SHA-384)");
+    }
+
     let trust = component(dir, "trustcache", KERNEL - TRUST - 8)?;
     ensure!(
         u32_at(&trust, 0)? == 1 && 24 + u32_at(&trust, 20)? as usize * 22 == trust.len(),
@@ -580,20 +632,71 @@ mod tests {
         node
     }
 
-    #[test]
-    fn restore_map_and_boot_args_agree() {
-        let base = super::super::Board::apple(RAM).base;
-        let root = node(
+    fn restore_template() -> Node {
+        node(
             "root",
             vec![
                 node("cpus", vec![node("cpu0", vec![]), node("cpu1", vec![])]),
                 node("pram", vec![]),
                 node("chosen", vec![node("memory-map", vec![])]),
             ],
-        );
+        )
+    }
+
+    #[test]
+    fn install_reads_exactly_one_manifest_hash() {
+        let hash: [u8; BOOT_HASH_SIZE] = std::array::from_fn(|index| index as u8);
+        let mut pipe = Read::chain(hash.as_slice(), &[0xfe][..]);
+        assert_eq!(read_boot_hash(&mut pipe).unwrap(), hash);
+
+        let mut next = [0];
+        pipe.read_exact(&mut next).unwrap();
+        assert_eq!(next, [0xfe]);
+        assert!(read_boot_hash(&hash[..BOOT_HASH_SIZE - 1]).is_err());
+        assert!(read_boot_hash(&[0; BOOT_HASH_SIZE][..]).is_err());
+    }
+
+    #[test]
+    fn install_manifest_requires_one_empty_slot() {
+        let hash: [u8; BOOT_HASH_SIZE] = std::array::from_fn(|index| index as u8);
+        let empty = [0; BOOT_HASH_SIZE];
+        let base = super::super::Board::apple(RAM).base;
+        let build = |fields: &[&[u8]], digest| {
+            let mut root = restore_template();
+            let chosen = root.child("chosen").unwrap();
+            for field in fields {
+                chosen
+                    .props
+                    .push(("boot-manifest-hash".into(), field.to_vec()));
+            }
+
+            let mut bytes = Vec::new();
+            root.encode(&mut bytes);
+            device_tree(&bytes, base, 42, nvram_bank(), digest)
+        };
+
+        assert!(build(&[], Some(&hash)).is_err());
+        assert!(build(&[&[0; 32]], Some(&hash)).is_err());
+        assert!(build(&[&[1; BOOT_HASH_SIZE]], Some(&hash)).is_err());
+        assert!(build(&[&empty, &empty], Some(&hash)).is_err());
+
+        for digest in [None, Some(&hash)] {
+            let bytes = build(&[&empty], digest).unwrap();
+            let mut tree = Node::parse(&mut bytes.as_slice(), 0).unwrap();
+            let chosen = tree.child("chosen").unwrap();
+            let expected = digest.unwrap_or(&empty);
+            assert!(chosen.props.iter().any(|(key, value)| {
+                key == "boot-manifest-hash" && value.as_slice() == expected
+            }));
+        }
+    }
+
+    #[test]
+    fn restore_map_and_boot_args_agree() {
+        let base = super::super::Board::apple(RAM).base;
         let mut bytes = Vec::new();
-        root.encode(&mut bytes);
-        let rebuilt = device_tree(&bytes, base, 42, nvram_bank()).unwrap();
+        restore_template().encode(&mut bytes);
+        let rebuilt = device_tree(&bytes, base, 42, nvram_bank(), None).unwrap();
         let mut data = rebuilt.as_slice();
         let mut tree = Node::parse(&mut data, 0).unwrap();
         assert!(data.is_empty());
@@ -635,7 +738,7 @@ mod tests {
         assert_eq!(u64_at(&args, 96).unwrap(), VIRT + TREE);
         assert_eq!(u64_at(&args, 0x478).unwrap(), RAM as u64);
         bytes.pop();
-        assert!(device_tree(&bytes, base, 42, nvram_bank()).is_err());
+        assert!(device_tree(&bytes, base, 42, nvram_bank(), None).is_err());
         let deep = [0, 0, 0, 0, 1, 0, 0, 0u8].repeat(33);
         assert!(Node::parse(&mut deep.as_slice(), 0).is_err());
     }

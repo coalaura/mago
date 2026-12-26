@@ -35,6 +35,7 @@ func TestFirmwareRangeRejected(t *testing.T) {
 			Header:     make(http.Header),
 			Body:       io.NopCloser(io.LimitReader(input, int64(test.size))),
 		}
+
 		response.Header.Set("Content-Range", test.header)
 
 		_, err := readFirmwareRange(response)

@@ -38,9 +38,10 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
                 mago_arm64::probe(iterations).map(|suite| print_arm64_probe(&suite, verbose))
             }),
         (Some("check"), None, None, None) => Some(mago_arm64::check(verbose)),
-        (Some("restore"), Some(dir), Some(state), None) => Some(mago_arm64::xnu(
+        (Some("restore" | "install"), Some(dir), Some(state), None) => Some(mago_arm64::xnu(
             Path::new(&dir),
             Path::new(&state),
+            mode == Some("install"),
             verbose,
             watch,
         )),

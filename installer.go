@@ -413,6 +413,7 @@ func appArchive(raw []byte) ([]byte, error) {
 			}
 		}
 	}
+
 	// Close pads the last file and appends the two end-of-archive blocks.
 	err = writer.Close()
 	if err != nil {
