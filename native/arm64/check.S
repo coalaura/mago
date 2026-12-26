@@ -53,6 +53,21 @@ user:
     fcvtzs w8, s0
     cmn w8, #3
     b.ne fail
+
+    // The APFS formatter uses TRN2 in place: [0, 5, 0, 7] -> [5, 0, 7, 0].
+    mov x8, #5
+    movk x8, #7, lsl #32
+    fmov d0, x8
+    ushll v0.2d, v0.2s, #0
+    rev64 v0.4s, v0.4s
+    movi v1.2d, #0
+    trn2 v0.4s, v0.4s, v1.4s
+    fmov x8, d0
+    umov x9, v0.d[1]
+    cmp x8, #5
+    b.ne fail
+    cmp x9, #7
+    b.ne fail
     svc #7
 fail:
     brk #1

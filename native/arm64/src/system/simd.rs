@@ -289,22 +289,23 @@ impl Vp {
                 }
                 sum & narrow
             }
-            _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e003800) => {
-                // UZP1/2 or ZIP1/2
+            _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e002800 | 0x0e003800) => {
                 ensure!(q || bits < 64, "invalid shuffle width");
                 let half = lanes / bits / 2;
-                let high = w >> 14 & 1;
-                let zip = w & (1 << 13) != 0;
+                let shuffle = w >> 12 & 3;
+                let part = w >> 14 & 1;
                 let mut out = 0;
-                for i in 0..half {
-                    for (j, reg) in [(0, a), (1, b)] {
-                        let (src, dst) = if zip {
-                            (i + high * half, 2 * i + j)
-                        } else {
-                            (2 * i + high, i + j * half)
-                        };
-                        out |= ((reg >> (src * bits)) & narrow) << (dst * bits);
-                    }
+
+                for lane in 0..half {
+                    let pair = 2 * lane;
+                    let (src, dst_a, dst_b) = match shuffle {
+                        1 => (pair + part, lane, lane + half),     // UZP1/2
+                        2 => (pair + part, pair, pair + 1),        // TRN1/2
+                        _ => (lane + part * half, pair, pair + 1), // ZIP1/2
+                    };
+                    let shift = src * bits;
+                    out |= ((a >> shift) & narrow) << (dst_a * bits);
+                    out |= ((b >> shift) & narrow) << (dst_b * bits);
                 }
                 out
             }
@@ -941,6 +942,25 @@ mod tests {
     }
 
     #[test]
+    fn transpose_with_overlapping_registers() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.vectors[0] = pack([1, 2, 3, 4]);
+        vp.vectors[1] = pack([5, 6, 7, 8]);
+
+        vp.simd(0x4e816800).unwrap(); // trn2 v0.4s,v0.4s,v1.4s
+        assert_eq!(words(vp.vectors[0]), [2, 6, 4, 8]);
+
+        vp.simd(0x0e812801).unwrap(); // trn1 v1.2s,v0.2s,v1.2s
+        assert_eq!(words(vp.vectors[1]), [2, 5, 0, 0]);
+
+        let before = vp.vectors;
+        for opcode in [0x0ec12800, 0x0ec16800] {
+            assert!(vp.simd(opcode).is_err(), "reserved 1D opcode {opcode:#x}");
+            assert_eq!(vp.vectors, before, "opcode {opcode:#x}");
+        }
+    }
+
+    #[test]
     fn immediate_and_shift_encodings_are_distinct() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.simd(0x2f000420).unwrap(); // mvni v0.2s,#1
@@ -1067,6 +1087,20 @@ mod tests {
             (0x4eb1b820, 0x000000000000000000000000c5b1cf1d),
             (0x4e821820, 0xfe13fabc9b005a5a21c201b98ed1c848),
             (0x4e825820, 0x91c7c89305c1dcdc0678498e0ea5bb8e),
+            (0x4e022820, 0xc778938e13c2bcb9c1a5dc8e00d15a48),
+            (0x4e026820, 0x9106c849fe21fa01050edcbb9b8e5ac8),
+            (0x4e422820, 0xc893498efabc01b9dcdcbb8e5a5ac848),
+            (0x4e426820, 0x91c70678fe1321c205c10ea59b008ed1),
+            (0x4e822820, 0xfe13fabc21c201b99b005a5a8ed1c848),
+            (0x4e826820, 0x91c7c8930678498e05c1dcdc0ea5bb8e),
+            (0x4ec22820, 0x05c1dcdc9b005a5a0ea5bb8e8ed1c848),
+            (0x4ec26820, 0x91c7c893fe13fabc0678498e21c201b9),
+            (0x0e022820, 0x0000000000000000c1a5dc8e00d15a48),
+            (0x0e026820, 0x0000000000000000050edcbb9b8e5ac8),
+            (0x0e422820, 0x0000000000000000dcdcbb8e5a5ac848),
+            (0x0e426820, 0x000000000000000005c10ea59b008ed1),
+            (0x0e822820, 0x00000000000000009b005a5a8ed1c848),
+            (0x0e826820, 0x000000000000000005c1dcdc0ea5bb8e),
             (0x4e823820, 0x05c1dcdc0ea5bb8e9b005a5a8ed1c848),
             (0x4e827820, 0x91c7c8930678498efe13fabc21c201b9),
             (0x4f3a8420, 0x388708063a3b47210788d7783f004332),
