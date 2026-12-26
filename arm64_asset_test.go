@@ -15,6 +15,8 @@ import (
 const (
 	testAssetID   = "public-test-asset_01=="
 	testAssetPort = 23456
+	testAssetURL  = restoreAssetBase + testAssetID
+	testAssetCDN  = "https://fcs-keys-pub-prod.cdn-apple.com/fcs-keys/" + testAssetID
 )
 
 type restoreAssetCase struct {
@@ -23,8 +25,15 @@ type restoreAssetCase struct {
 	body   string
 }
 
+type assetRedirectCase struct {
+	name      string
+	locations []string
+	reason    string
+}
+
 func TestRestoreAssetDestinations(t *testing.T) {
 	targets := []string{
+		testAssetCDN,
 		"http://wkms-public.apple.com/fcs-keys/test",
 		"https://wkms-public.apple.com.evil.example/fcs-keys/1234567890123456",
 		"https://wkms-public.apple.com/fcs-keys/../0123456789012345",
@@ -73,8 +82,13 @@ func TestRestoreAssetPolicy(t *testing.T) {
 
 		client.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
 			calls++
-			if calls != 1 || req.URL.String() != restoreAssetBase+testAssetID {
-				t.Fatal("followed a redirect")
+
+			if calls == 1 && req.URL.String() == testAssetURL {
+				return assetRedirectResponse(http.StatusMovedPermanently, testAssetCDN), nil
+			}
+
+			if calls != 2 || req.URL.String() != testAssetCDN {
+				t.Fatal("followed an unapproved redirect")
 			}
 
 			return &http.Response{
@@ -88,7 +102,7 @@ func TestRestoreAssetPolicy(t *testing.T) {
 		session := restoreSession{started: true, ctx: t.Context(), download: client}
 		reply, err := session.handle(assetRequest(testAssetPort))
 
-		if err == nil || reply != nil || len(session.services) != 0 || calls != 1 || strings.Contains(err.Error(), testAssetID) {
+		if err == nil || reply != nil || len(session.services) != 0 || calls != 2 || strings.Contains(err.Error(), testAssetID) {
 			t.Fatal("bad response accepted or logged", test.status, test.length, err)
 		}
 	}
@@ -128,8 +142,17 @@ func TestAssetDuringASR(t *testing.T) {
 		session := restoreSession{started: true, ctx: t.Context(), download: mediaClient()}
 
 		session.download.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
-			if req.Method != http.MethodGet || req.URL.String() != restoreAssetBase+testAssetID || req.Header.Get("Authorization") != "" || req.Body != nil {
+			if req.Method != http.MethodGet || req.Header.Get("Authorization") != "" || req.Header.Get("Referer") != "" || req.Body != nil {
 				t.Error("unexpected asset request")
+			}
+
+			target := req.URL.String()
+			if target == testAssetURL {
+				return assetRedirectResponse(http.StatusMovedPermanently, testAssetCDN), nil
+			}
+
+			if target != testAssetCDN {
+				return nil, errors.New("unexpected asset destination")
 			}
 
 			return &http.Response{
@@ -237,13 +260,127 @@ func TestAssetDuringASR(t *testing.T) {
 	}
 }
 
+func TestAssetRedirectChain(t *testing.T) {
+	client := mediaClient()
+	chain := [...]string{testAssetURL, testAssetCDN, testAssetCDN + "?first", testAssetCDN + "?second"}
+	calls := 0
+
+	client.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
+		if calls >= len(chain) || req.URL.String() != chain[calls] || req.Method != http.MethodGet {
+			t.Fatal("wrong asset destination", calls)
+		}
+
+		if req.Header.Get("Referer") != "" || req.Header.Get("Cookie") != "" || req.Header.Get("Accept-Encoding") != "identity" {
+			t.Fatal("unexpected redirect headers")
+		}
+
+		calls++
+
+		switch calls {
+		case 1:
+			return assetRedirectResponse(http.StatusFound, testAssetCDN), nil
+		case 2:
+			return assetRedirectResponse(http.StatusTemporaryRedirect, "?first"), nil
+		case 3:
+			return assetRedirectResponse(http.StatusPermanentRedirect, "?second"), nil
+		}
+
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: 4,
+			Body:          io.NopCloser(strings.NewReader("data")),
+		}, nil
+	})
+
+	reply, err := restoreAsset(t.Context(), client, testAssetURL)
+	if err != nil || calls != len(chain) || string(reply["ResponseBody"].([]byte)) != "data" {
+		t.Fatal("redirect chain", err)
+	}
+
+	// The same client serves IPSW ranges and must still stop at redirects.
+	calls = 0
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, testAssetURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req.Header.Set("Accept-Encoding", "identity")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp.Body.Close()
+
+	if calls != 1 || resp.StatusCode != http.StatusFound {
+		t.Fatal("asset redirect policy leaked to media client")
+	}
+}
+
+func TestAssetRedirectRejections(t *testing.T) {
+	secrets := [...]string{testAssetID, "secret", "private", "https://"}
+
+	tests := []assetRedirectCase{
+		{"downgrade", []string{"http://fcs-keys-pub-prod.cdn-apple.com/fcs-keys/" + testAssetID}, "invalid redirect"},
+		{"different service", []string{"https://gs.apple.com/fcs-keys/" + testAssetID}, "unapproved"},
+		{"suffix", []string{"https://fcs-keys-pub-prod.cdn-apple.com.invalid/fcs-keys/" + testAssetID}, "unapproved"},
+		{"port", []string{"https://wkms-public.apple.com:444/fcs-keys/" + testAssetID}, "unapproved"},
+		{"credentials", []string{"https://private:secret@wkms-public.apple.com/fcs-keys/" + testAssetID}, "invalid redirect"},
+		{"other asset", []string{"/fcs-keys/different_private_id"}, "changed the asset"},
+		{"other path", []string{"/other/" + testAssetID}, "changed the asset"},
+		{"fragment", []string{testAssetCDN + "#private"}, "invalid redirect"},
+		{"malformed", []string{"https://private.invalid/%zz"}, "failed to contact"},
+		{"missing location", []string{""}, "HTTP 301"},
+		{"second hop", []string{testAssetCDN, "//private.invalid/" + testAssetID}, "unapproved"},
+		{"loop", []string{testAssetCDN, testAssetURL}, "redirect loop"},
+		{"limit", []string{testAssetCDN, "?private1", "?private2", "?private3"}, "limit"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := mediaClient()
+			calls := 0
+
+			client.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
+				if calls >= len(test.locations) {
+					t.Fatal("contacted rejected destination")
+				}
+
+				location := test.locations[calls]
+				calls++
+
+				return assetRedirectResponse(http.StatusMovedPermanently, location), nil
+			})
+
+			reply, err := restoreAsset(t.Context(), client, testAssetURL)
+			if err == nil || reply != nil || calls != len(test.locations) {
+				t.Fatal("unexpected redirect result", calls, err)
+			}
+
+			message := err.Error()
+
+			for _, secret := range secrets {
+				if strings.Contains(message, secret) {
+					t.Fatal("disclosed asset data")
+				}
+			}
+
+			if !strings.Contains(message, test.reason) {
+				t.Fatal("unexpected redirect error", message)
+			}
+		})
+	}
+}
+
 func assetRequest(port uint64) dict {
 	request := dict{
 		"MsgType":  "DataRequestMsg",
 		"DataType": "URLAsset",
 		"Arguments": dict{
 			"RequestMethod":            http.MethodGet,
-			"RequestURL":               restoreAssetBase + testAssetID,
+			"RequestURL":               testAssetURL,
 			"RequestAdditionalHeaders": dict{"Authorization": "private"},
 		},
 	}
@@ -270,6 +407,17 @@ func assetRequestFrame(t *testing.T, port uint16) []byte {
 	}
 
 	return restoreFrame(t, asyncAssetRequest(uint64(port)))
+}
+
+func assetRedirectResponse(status int, location string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header: http.Header{
+			"Location":   {location},
+			"Set-Cookie": {"private=secret"},
+		},
+		Body: io.NopCloser(strings.NewReader("redirect")),
+	}
 }
 
 func checkAssetReply(t *testing.T, wire, body []byte, format int) {

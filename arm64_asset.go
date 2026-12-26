@@ -11,9 +11,12 @@ import (
 )
 
 const (
-	restoreAssetBase  = "https://wkms-public.apple.com/fcs-keys/"
-	restoreAssetChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_="
-	restoreAssetLimit = 1 << 20
+	restoreAssetHost      = "wkms-public.apple.com"
+	restoreAssetCDN       = "fcs-keys-pub-prod.cdn-apple.com"
+	restoreAssetBase      = "https://" + restoreAssetHost + "/fcs-keys/"
+	restoreAssetRedirects = 3
+	restoreAssetChars     = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_="
+	restoreAssetLimit     = 1 << 20
 )
 
 // A worker only fetches the HTTP response. The USBMux loop remains
@@ -23,6 +26,21 @@ type assetFetch struct {
 	done   chan struct{}
 	reply  dict
 	err    error
+}
+
+// Keep redirect failures independent of the URL and signed query.
+type assetRedirectError struct {
+	hop    int
+	status int
+	cause  error
+}
+
+func (failure *assetRedirectError) Error() string {
+	return fmt.Sprintf("Apple URLAsset redirect %d (HTTP %d): %v", failure.hop, failure.status, failure.cause)
+}
+
+func (failure *assetRedirectError) Unwrap() error {
+	return failure.cause
 }
 
 // A nonzero DataPort is a one-shot guest service, never a host TCP
@@ -104,9 +122,8 @@ func startAssetFetch(ctx context.Context, client *http.Client, target string) *a
 	return fetch
 }
 
-// RestoreOS can request a public Apple asset for the encrypted image.
-// Restrict this to the 26C91 WKMS service and an opaque asset ID. Do not
-// forward guest headers, credentials, query strings, or follow redirects.
+// The guest can only request a WKMS asset by ID. Only a redirect from
+// Apple can supply a CDN address or signed query string.
 func assetURL(args dict) (string, error) {
 	target, _ := args["RequestURL"].(string)
 
@@ -118,6 +135,50 @@ func assetURL(args dict) (string, error) {
 	return target, nil
 }
 
+func checkAssetRedirect(next *http.Request, via []*http.Request) error {
+	reject := func(reason string) error {
+		return &assetRedirectError{
+			hop:    len(via),
+			status: next.Response.StatusCode,
+			cause:  errors.New(reason),
+		}
+	}
+
+	if len(via) > restoreAssetRedirects {
+		return reject("redirect limit exceeded")
+	}
+
+	target := next.URL
+	if next.Method != http.MethodGet || target.Scheme != "https" || target.User != nil || target.Opaque != "" || target.Fragment != "" {
+		return reject("invalid redirect URL")
+	}
+
+	host := strings.ToLower(strings.TrimSuffix(target.Host, ":443"))
+	if host != restoreAssetHost && host != restoreAssetCDN {
+		return reject("unapproved redirect host or port")
+	}
+
+	if target.EscapedPath() != via[0].URL.EscapedPath() {
+		return reject("redirect changed the asset path")
+	}
+
+	for _, previous := range via {
+		if strings.EqualFold(previous.URL.Hostname(), host) && previous.URL.RawQuery == target.RawQuery {
+			return reject("redirect loop")
+		}
+	}
+
+	// Send exactly the approved host, including on a case-insensitive match.
+	target.Host = host
+
+	// net/http adds Referer before CheckRedirect, including the previous query.
+	next.Header.Del("Referer")
+
+	debug("VMApple | Apple URLAsset redirect %d (HTTP %d, %s -> %s)", len(via), next.Response.StatusCode, via[len(via)-1].URL.Hostname(), host)
+
+	return nil
+}
+
 func restoreAsset(ctx context.Context, client *http.Client, target string) (dict, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -126,9 +187,25 @@ func restoreAsset(ctx context.Context, client *http.Client, target string) (dict
 
 	req.Header.Set("Accept-Encoding", "identity")
 
-	resp, err := client.Do(req)
+	// Share the transport and one timeout across the chain without
+	// changing the redirect policy of concurrent IPSW range requests.
+	assets := http.Client{
+		Transport:     client.Transport,
+		Timeout:       client.Timeout,
+		CheckRedirect: checkAssetRedirect,
+	}
+
+	resp, err := assets.Do(req)
 	if err != nil {
-		// net/http errors can contain the complete asset URL.
+		// Only CheckRedirect failures return both a response and an error.
+		// The outer error can contain the complete URL or Location.
+		if resp != nil {
+			blocked, ok := errors.AsType[*assetRedirectError](err)
+			if ok {
+				return nil, blocked
+			}
+		}
+
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
