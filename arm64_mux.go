@@ -9,8 +9,8 @@ import (
 	"howett.net/plist"
 )
 
-// The OpenVMM child owns the USB endpoints. It yields one bulk IN transfer
-// at a time, then accepts up to four OUT transfers before resuming the VP.
+// The OpenVMM child owns the USB endpoints. It yields one bulk IN transfer,
+// then accepts a batch of OUT transfers before resuming the VP.
 // Keep restore traffic private to these pipes, including on Windows.
 const (
 	endSession    = 255
@@ -20,7 +20,7 @@ const (
 	muxHeader     = 36
 	muxLimit      = 1 << 20
 	muxChunk      = 12 << 10
-	muxBatchSize  = 4
+	muxWindow     = 128 << 10
 	muxTCP        = 6
 	muxSYN        = 2
 	muxFIN        = 1
@@ -30,6 +30,12 @@ const (
 	restorePort   = 62078
 	restoreLocal  = 49152
 	plistLimit    = 8 << 20
+
+	norLogInterval = 512 << 10
+
+	// Reserve one extra transfer for a short ASR tail or an ACK.
+	// Keep in sync with MAX_TRANSFERS in usb.rs.
+	muxBatchSize = (muxWindow+muxChunk-1)/muxChunk + 1
 )
 
 type restoreMux struct {
@@ -40,6 +46,7 @@ type restoreMux struct {
 	sent, received, acknowledged uint32
 	connected                    bool
 	incoming, outgoing           []byte
+	norStart, norSize            uint32
 }
 
 // All ports share USB transfer sequence numbers. Each connection owns
@@ -79,7 +86,7 @@ func (mux *restoreMux) packet(flags byte, data []byte) []byte {
 	order.PutUint32(packet[24:], mux.received)
 	packet[28] = 0x50
 	packet[29] = flags
-	order.PutUint16(packet[30:], 512)
+	order.PutUint16(packet[30:], muxWindow>>8)
 	copy(packet[muxHeader:], data)
 
 	mux.sent += uint32(len(data))
@@ -111,10 +118,34 @@ func (mux *restoreMux) enqueue(message dict) error {
 		return errors.New("oversized outgoing restore plist")
 	}
 
+	if message["NorImageData"] != nil {
+		mux.norStart = mux.sent + uint32(len(mux.outgoing))
+		mux.norSize = uint32(4 + len(data))
+
+		debug("VMApple | queued NORData (%d bytes)", mux.norSize)
+	}
+
 	mux.outgoing = binary.BigEndian.AppendUint32(mux.outgoing, uint32(len(data)))
 	mux.outgoing = append(mux.outgoing, data...)
 
 	return nil
+}
+
+func (mux *restoreMux) acknowledgeNOR(ack uint32) {
+	// Cumulative ACKs can cover adjacent plists and wrap the sequence number.
+	after := int32(ack - mux.norStart)
+	if after >= int32(mux.norSize) {
+		debug("VMApple | USBMux acknowledged NORData (%d bytes)", mux.norSize)
+
+		mux.norSize = 0
+
+		return
+	}
+
+	before := max(0, int32(mux.acknowledged-mux.norStart))
+	if after > before && (before == 0 || after/norLogInterval != before/norLogInterval) {
+		debug("VMApple | NORData acknowledged %d of %d bytes", after, mux.norSize)
+	}
 }
 
 // An IN transfer can contain a partial length, part of a plist, or
@@ -227,6 +258,10 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 			return nil, errors.New("unexpected USBMux acknowledgement")
 		}
 
+		if mux.norSize != 0 {
+			mux.acknowledgeNOR(ack)
+		}
+
 		fileQueued := mux.image == nil && session.fileName != "" && session.fileData == nil
 		if fileQueued && len(mux.outgoing) == 0 && ack == mux.sent {
 			debug("VMApple | USBMux acknowledged %s through FileDataDone", session.fileName)
@@ -269,19 +304,11 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		return [][]byte{mux.packet(flags, nil)}, nil
 	}
 
-	if mux.image != nil && !mux.closing && len(mux.outgoing) == 0 && mux.image.stream != nil {
-		if mux.image.offset == mux.image.size && mux.sent == ack {
-			mux.closing = true
+	streaming := mux.image != nil && !mux.closing && mux.image.stream != nil
+	if streaming && len(mux.outgoing) == 0 && mux.image.offset == mux.image.size && mux.sent == ack {
+		mux.closing = true
 
-			return [][]byte{mux.packet(muxACK|muxFIN, nil)}, nil
-		}
-
-		var err error
-
-		mux.outgoing, err = mux.image.next()
-		if err != nil {
-			return nil, err
-		}
+		return [][]byte{mux.packet(muxACK|muxFIN, nil)}, nil
 	}
 
 	// USBMux advertises its receive window in 256-byte units.
@@ -291,6 +318,17 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		room := min(muxChunk, window-int(mux.sent-ack))
 		if room <= 0 {
 			break
+		}
+
+		// A checksum can leave a short tail at the start of a window.
+		// Keep sending across ASR chunk boundaries without waiting for an ACK.
+		if streaming && len(mux.outgoing) == 0 {
+			var err error
+
+			mux.outgoing, err = mux.image.next()
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// The peer may wait for FileDataDone before sending another ACK.

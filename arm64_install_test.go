@@ -226,7 +226,7 @@ func TestRestoreTransport(t *testing.T) {
 func TestRestoreFlowControl(t *testing.T) {
 	var session restoreSession
 
-	mux := restoreMux{connected: true, sent: 1, outgoing: make([]byte, 6*muxChunk)}
+	mux := restoreMux{connected: true, sent: 1, outgoing: make([]byte, 2*muxWindow)}
 
 	packet := deviceTCP(muxACK, 0, 1, nil)
 	binary.BigEndian.PutUint16(packet[30:], 1)
@@ -237,8 +237,13 @@ func TestRestoreFlowControl(t *testing.T) {
 	}
 
 	batch, err = mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
-	if err != nil || len(batch) != 4 {
-		t.Fatal("incorrect bulk OUT count")
+	if err != nil || len(batch) > muxBatchSize || mux.sent-mux.acknowledged != muxWindow {
+		t.Fatal("did not fill the advertised window", err)
+	}
+
+	batch, err = mux.accept(deviceTCP(muxACK, 0, mux.acknowledged, nil), &session)
+	if err != nil || len(batch) != 0 {
+		t.Fatal("duplicate ACK opened a full window", err)
 	}
 
 	_, err = mux.accept(deviceTCP(muxACK, 0, mux.sent+1, nil), &session)
@@ -745,6 +750,54 @@ func TestRestoreNORRequest(t *testing.T) {
 	}
 }
 
+func TestRestoreLargeReply(t *testing.T) {
+	var session restoreSession
+
+	// RestoreOS can wait for a full window before acknowledging. Make the
+	// first window cross the TCP sequence number wrap.
+	start := ^uint32(0) - 64000
+	mux := restoreMux{connected: true, sent: start, acknowledged: start}
+	image := bytes.Repeat([]byte{1, 2, 3}, 450000)
+
+	err := mux.enqueue(dict{"NorImageData": []any{image}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expected := bytes.Clone(mux.outgoing)
+	wire := make([]byte, 0, len(expected))
+
+	for len(wire) < len(expected) {
+		packets, err := mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
+		if err != nil || len(packets) > muxBatchSize || mux.norSize == 0 {
+			t.Fatal("invalid reply batch", err)
+		}
+
+		before := len(wire)
+
+		for _, frame := range packets {
+			if len(frame) > 16<<10 || binary.BigEndian.Uint32(frame[20:]) != start+uint32(len(wire)) {
+				t.Fatalf("invalid USB transfer at byte %d", len(wire))
+			}
+
+			wire = append(wire, frame[muxHeader:]...)
+		}
+
+		if len(wire)-before != min(muxWindow, len(expected)-before) {
+			t.Fatalf("short or excessive batch at byte %d", before)
+		}
+	}
+
+	packets, err := mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
+	if err != nil || len(packets) != 0 || mux.sent != mux.acknowledged || mux.norSize != 0 {
+		t.Fatal("invalid final acknowledgement", err)
+	}
+
+	if !bytes.Equal(wire, expected) {
+		t.Fatal("corrupt NOR reply")
+	}
+}
+
 func TestASR(t *testing.T) {
 	source := bytes.Repeat([]byte{9, 7}, asrChunk+5)
 
@@ -833,6 +886,16 @@ func TestASR(t *testing.T) {
 	}
 
 	data := command(dict{"Command": "Payload"})
+	if len(data) != muxWindow {
+		t.Fatal("short first payload window")
+	}
+
+	second := send(muxACK, nil)
+	if len(second) != muxWindow {
+		t.Fatal("stream stalled at a checksum boundary")
+	}
+
+	data = append(data, second...)
 
 	for attempt := 0; attempt < 30 && !mux.closing; attempt++ {
 		data = append(data, send(muxACK, nil)...)

@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 // Supervisor pipe framing, shared with arm64_mux.go.
 const CONFIRM_WRITES: u8 = 254;
 const END_SESSION: u8 = 255;
-const MAX_TRANSFERS: u8 = 4;
+const MAX_TRANSFERS: u8 = 12;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 enum Stage {
@@ -167,7 +167,11 @@ impl Usb {
         let (&[kind, ep], data) = reply
             .split_first_chunk::<2>()
             .context("short USB response")?;
-        ensure!(self.requests.len() < 8, "too many queued USB requests");
+        // Each batch of OUT transfers queues one trailing bulk IN request.
+        ensure!(
+            self.requests.len() <= usize::from(MAX_TRANSFERS) + 1,
+            "too many queued USB requests"
+        );
         if kind == 4 {
             *self = Self::default();
             self.send(0, &[128, 6, 0, 1, 0, 0, 18, 0]);
@@ -250,6 +254,7 @@ impl Usb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MUX_HEADER: usize = 36;
     const CONFIG: [u8; 32] = [
         9, 2, 32, 0, 1, 1, 5, 192, 250, 9, 4, 0, 0, 2, 255, 254, 2, 10, 7, 5, 3, 2, 0, 2, 0, 7, 5,
         132, 2, 0, 2, 0,
@@ -295,7 +300,10 @@ mod tests {
         assert!(!usb.done);
 
         assert!(usb.exchange(&[], &[1, 0, 1, 0, 0][..], Vec::new()).is_err());
-        assert!(usb.exchange(&[], &[5][..], Vec::new()).is_err());
+        let error = usb
+            .exchange(&[], &[MAX_TRANSFERS + 1][..], Vec::new())
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid restore transfer count");
         assert!(usb.exchange(&[], &[][..], Vec::new()).is_err());
         usb.exchange(&[], &[255][..], Vec::new()).unwrap();
         assert!(usb.done);
@@ -304,6 +312,39 @@ mod tests {
         let mut installed = Usb::default();
         installed.exchange(&[], &[254][..], Vec::new()).unwrap();
         assert!(installed.done && installed.confirm_writes);
+    }
+
+    #[test]
+    fn full_window_precedes_the_next_bulk_read() {
+        let mut usb = Usb {
+            stage: Stage::Session,
+            endpoints: endpoints(&CONFIG).unwrap(),
+            ..Default::default()
+        };
+
+        // A checksum tail, ten full chunks and the remainder of a 128 KiB window.
+        let mut sizes = [12 * 1024; 12];
+        sizes[0] = 20;
+        sizes[11] = 8 * 1024 - sizes[0];
+
+        let mut frames = Vec::with_capacity(1 + sizes.len() * (4 + MUX_HEADER) + 128 * 1024);
+        frames.push(sizes.len() as u8);
+        for (index, &size) in sizes.iter().enumerate() {
+            let len = MUX_HEADER + size;
+            frames.extend((len as u32).to_be_bytes());
+            frames.resize(frames.len() + len, index as u8);
+        }
+
+        usb.exchange(&[], frames.as_slice(), Vec::new()).unwrap();
+        for (index, &size) in sizes.iter().enumerate() {
+            let request = usb.next().unwrap();
+            assert_eq!(request.len(), 6 + MUX_HEADER + size);
+            assert_eq!(request[4..7], [3, 1, index as u8]);
+            usb.response(&[1, 3], false).unwrap();
+        }
+
+        assert_eq!(usb.next().unwrap(), [0, 64, 0, 0, 132, 1]);
+        assert!(usb.next().is_none());
     }
 
     #[test]
