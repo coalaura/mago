@@ -7,7 +7,7 @@ mod float;
 mod fp;
 mod integer;
 
-const CPACR_EL1: u32 = 0xc082;
+pub(super) const CPACR_EL1: u32 = 0xc082;
 const FPCR: u32 = 0xda20;
 const FPSR: u32 = 0xda21;
 const FPCR_FZ16: u64 = 1 << 19;
@@ -175,8 +175,8 @@ impl Vp {
         );
         let rd = w & 31;
         let rn = w >> 5 & 31;
-        let a = self.vectors[rn as usize];
-        let b = self.vectors[(w >> 16 & 31) as usize];
+        let a = self.frame.vectors[rn as usize];
+        let b = self.frame.vectors[(w >> 16 & 31) as usize];
         let q = w >> 30 & 1 != 0;
 
         // Scalar D compares and add/sub use the vector opcodes with one lane.
@@ -299,13 +299,13 @@ impl Vp {
                 out
             }
             _ if w & 0xbfe0fc00 == 0x2e601c00 => {
-                let select = self.vectors[rd as usize];
+                let select = self.frame.vectors[rd as usize];
                 ((a & select) | (b & !select)) & mask
             }
             _ if w & 0x9ff81c00 == 0x0f001400 && w >> 12 & 15 < 12 => {
                 // ORR / BIC immediate
                 let imm = vector_immediate(w & !(1 << 12))?;
-                let dst = self.vectors[rd as usize];
+                let dst = self.frame.vectors[rd as usize];
                 if w & (1 << 29) != 0 {
                     (dst & imm) & mask
                 } else {
@@ -320,7 +320,7 @@ impl Vp {
                 let dst = (imm * 4) & !(bits - 1);
                 let src = ((w >> 11 & 15) * 8) & !(bits - 1);
                 let field = ((1u128 << bits) - 1) << dst;
-                (self.vectors[rd as usize] & !field) | (((a >> src) << dst) & field)
+                (self.frame.vectors[rd as usize] & !field) | (((a >> src) << dst) & field)
             }
             _ if w & 0xbfbffc00 == 0x2ea0f800 => {
                 // FNEG
@@ -330,7 +330,7 @@ impl Vp {
             _ if w & 0xbfa0fc00 == 0x2ea01c00 => {
                 // BIT / BIF
                 let select = if w & (1 << 22) == 0 { b } else { !b };
-                ((a & select) | (self.vectors[rd as usize] & !select)) & mask
+                ((a & select) | (self.frame.vectors[rd as usize] & !select)) & mask
             }
             0x5ef1b800 => u128::from((a as u64).wrapping_add((a >> 64) as u64)), // ADDP
             _ if w & 0xbffffc00 == 0x2e200800 => {
@@ -343,23 +343,23 @@ impl Vp {
             0x5e280800 => u128::from((a as u32).rotate_right(2)), // SHA1H
             0x5e281800 => {
                 // SHA1SU1
-                let t = self.vectors[rd as usize] ^ (a >> 32);
+                let t = self.frame.vectors[rd as usize] ^ (a >> 32);
                 let mut words = words(t).map(|x| x.rotate_left(1));
                 words[3] ^= words[0].rotate_left(1);
                 pack(words)
             }
             _ if w & 0xffe0fc00 == 0x5e003000 => {
                 // SHA1SU0
-                let dst = self.vectors[rd as usize];
+                let dst = self.frame.vectors[rd as usize];
                 dst ^ b ^ ((dst >> 64) | (a << 64))
             }
             _ if matches!(w & 0xffe0fc00, 0x5e000000 | 0x5e001000 | 0x5e002000) => {
-                sha1_rounds(w >> 12 & 3, self.vectors[rd as usize], a as u32, b)
+                sha1_rounds(w >> 12 & 3, self.frame.vectors[rd as usize], a as u32, b)
             }
             0x5e282800 => {
                 // SHA256SU0
-                let mut dst = words(self.vectors[rd as usize]);
-                let next = words((self.vectors[rd as usize] >> 32) | (a << 96));
+                let mut dst = words(self.frame.vectors[rd as usize]);
+                let next = words((self.frame.vectors[rd as usize] >> 32) | (a << 96));
                 for (d, x) in dst.iter_mut().zip(next) {
                     *d = d.wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3));
                 }
@@ -367,7 +367,7 @@ impl Vp {
             }
             _ if w & 0xffe0fc00 == 0x5e006000 => {
                 // SHA256SU1
-                let mut dst = words(self.vectors[rd as usize]);
+                let mut dst = words(self.frame.vectors[rd as usize]);
                 let next = words((a >> 32) | (b << 96));
                 let prev = words(b);
                 for i in 0..4 {
@@ -379,10 +379,10 @@ impl Vp {
                 pack(dst)
             }
             _ if w & 0xffe0ec00 == 0x5e004000 => {
-                sha256_rounds(w & (1 << 12) != 0, self.vectors[rd as usize], a, b)
+                sha256_rounds(w & (1 << 12) != 0, self.frame.vectors[rd as usize], a, b)
             }
             _ if w & 0xffffcc00 == 0x4e284800 => {
-                aes_round(w >> 12 & 3, self.vectors[rd as usize], a)?
+                aes_round(w >> 12 & 3, self.frame.vectors[rd as usize], a)?
             }
             _ if w & 0xffe0fc00 == 0x5e000400 => {
                 // DUP scalar (MOV from a vector element)
@@ -408,7 +408,7 @@ impl Vp {
                 let mut out = 0;
                 for i in (0..lanes).step_by(bits as usize) {
                     let product = ((a >> i) & narrow) * ((b >> i) & narrow);
-                    let dst = (self.vectors[rd as usize] >> i) & narrow;
+                    let dst = (self.frame.vectors[rd as usize] >> i) & narrow;
                     let result = if w & (1 << 11) != 0 {
                         product
                     } else if w & (1 << 29) != 0 {
@@ -426,7 +426,7 @@ impl Vp {
             0x1e20c000 => a & i32::MAX as u128,
             _ if matches!(w & 0xffe08000, 0xce000000 | 0xce200000) => {
                 // EOR3 / BCAX
-                let c = self.vectors[(w >> 10 & 31) as usize];
+                let c = self.frame.vectors[(w >> 10 & 31) as usize];
                 if w & (1 << 21) == 0 {
                     a ^ b ^ c
                 } else {
@@ -474,7 +474,7 @@ impl Vp {
                 let bits = 8 << imm.trailing_zeros();
                 let shift = (imm * 4) & !(bits - 1);
                 let field = ((1u128 << bits) - 1) << shift;
-                (self.vectors[rd as usize] & !field)
+                (self.frame.vectors[rd as usize] & !field)
                     | ((u128::from(self.read(rn)) << shift) & field)
             }
             _ if w & 0xbfe08400 == 0x2e000000 => {
@@ -493,7 +493,7 @@ impl Vp {
                 let low = (0..64 / bits)
                     .fold(0, |v, i| v | ((a >> (i * bits * 2)) & narrow) << (i * bits));
                 if q {
-                    low << 64 | self.vectors[rd as usize] & (u64::MAX as u128)
+                    low << 64 | self.frame.vectors[rd as usize] & (u64::MAX as u128)
                 } else {
                     low
                 }
@@ -514,7 +514,7 @@ impl Vp {
                 // TBL zeroes out-of-range bytes; TBX keeps the destination byte.
                 let count = 1 + (w >> 13 & 3);
                 let fallback = if w & 0x1000 != 0 {
-                    self.vectors[rd as usize]
+                    self.frame.vectors[rd as usize]
                 } else {
                     0
                 };
@@ -522,7 +522,7 @@ impl Vp {
                 for i in 0..lanes / 8 {
                     let index = (b >> (8 * i)) as u32 & 255;
                     let byte = if index < 16 * count {
-                        let reg = self.vectors[((rn + index / 16) & 31) as usize];
+                        let reg = self.frame.vectors[((rn + index / 16) & 31) as usize];
                         reg >> (8 * (index % 16))
                     } else {
                         fallback >> (8 * i)
@@ -562,7 +562,7 @@ impl Vp {
                 self.write(rd, (a >> 64) as u64);
                 return Ok(());
             }
-            0x9eaf0000 => write_half(self.vectors[rd as usize], self.read(rn).into(), true),
+            0x9eaf0000 => write_half(self.frame.vectors[rd as usize], self.read(rn).into(), true),
             0x9ee60000 | 0x1ee60000 => {
                 self.write(rd, u64::from(a as u16));
                 return Ok(());
@@ -623,7 +623,7 @@ impl Vp {
             },
         };
 
-        self.vectors[rd as usize] = value;
+        self.frame.vectors[rd as usize] = value;
         Ok(())
     }
 }
@@ -650,34 +650,34 @@ mod tests {
         let mut vp = Vp::for_test(BASE, 4);
         vp.frame.x[9] = u64::MAX;
         vp.simd(0x4e080d20).unwrap(); // dup v0.2d,x9
-        assert_eq!(vp.vectors[0], u128::MAX);
+        assert_eq!(vp.frame.vectors[0], u128::MAX);
         vp.simd(0x4ee08400).unwrap(); // add v0.2d,v0.2d,v0.2d
-        assert_eq!(vp.vectors[0], repeat((u64::MAX - 1).into(), 64));
+        assert_eq!(vp.frame.vectors[0], repeat((u64::MAX - 1).into(), 64));
         vp.simd(0x4e183c00).unwrap(); // umov x0,v0.d[1]
         assert_eq!(vp.frame.x[0], u64::MAX - 1);
         vp.simd(0x0e205800).unwrap(); // cnt v0.8b,v0.8b
-        assert_eq!(vp.vectors[0], 0x0808080808080807);
+        assert_eq!(vp.frame.vectors[0], 0x0808080808080807);
         vp.simd(0x2e303800).unwrap(); // uaddlv h0,v0.8b
-        assert_eq!(vp.vectors[0], 63);
+        assert_eq!(vp.frame.vectors[0], 63);
         assert!(vp.simd(0x4e000c00).is_err());
     }
 
     #[test]
     fn transpose_with_overlapping_registers() {
         let mut vp = Vp::for_test(BASE, 4);
-        vp.vectors[0] = pack([1, 2, 3, 4]);
-        vp.vectors[1] = pack([5, 6, 7, 8]);
+        vp.frame.vectors[0] = pack([1, 2, 3, 4]);
+        vp.frame.vectors[1] = pack([5, 6, 7, 8]);
 
         vp.simd(0x4e816800).unwrap(); // trn2 v0.4s,v0.4s,v1.4s
-        assert_eq!(words(vp.vectors[0]), [2, 6, 4, 8]);
+        assert_eq!(words(vp.frame.vectors[0]), [2, 6, 4, 8]);
 
         vp.simd(0x0e812801).unwrap(); // trn1 v1.2s,v0.2s,v1.2s
-        assert_eq!(words(vp.vectors[1]), [2, 5, 0, 0]);
+        assert_eq!(words(vp.frame.vectors[1]), [2, 5, 0, 0]);
 
-        let before = vp.vectors;
+        let before = vp.frame.vectors;
         for opcode in [0x0ec12800, 0x0ec16800] {
             assert!(vp.simd(opcode).is_err(), "reserved 1D opcode {opcode:#x}");
-            assert_eq!(vp.vectors, before, "opcode {opcode:#x}");
+            assert_eq!(vp.frame.vectors, before, "opcode {opcode:#x}");
         }
     }
 
@@ -685,17 +685,17 @@ mod tests {
     fn immediate_and_shift_encodings_are_distinct() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.simd(0x2f000420).unwrap(); // mvni v0.2s,#1
-        assert_eq!(vp.vectors[0], 0xfffffffefffffffe);
+        assert_eq!(vp.frame.vectors[0], 0xfffffffefffffffe);
         vp.simd(0x2f3f0401).unwrap(); // ushr v1.2s,v0.2s,#1
-        assert_eq!(vp.vectors[1], 0x7fffffff7fffffff);
+        assert_eq!(vp.frame.vectors[1], 0x7fffffff7fffffff);
         vp.simd(0x0f215422).unwrap(); // shl v2.2s,v1.2s,#1
-        assert_eq!(vp.vectors[2], vp.vectors[0]);
+        assert_eq!(vp.frame.vectors[2], vp.frame.vectors[0]);
     }
 
     #[test]
     fn signed_move_respects_destination_width() {
         let mut vp = Vp::for_test(BASE, 4);
-        vp.vectors[1] = 0x8001_0000_0000_00fe;
+        vp.frame.vectors[1] = 0x8001_0000_0000_00fe;
         vp.simd(0x0e012c20).unwrap(); // smov w0, v1.b[0]
         assert_eq!(vp.frame.x[0], 0xffff_fffe);
         vp.simd(0x4e0e2c20).unwrap(); // smov x0, v1.h[3]
@@ -708,11 +708,11 @@ mod tests {
         let mut vp = Vp::for_test(BASE, 4);
         vp.regs.insert(FPCR, 3 << 22); // Explicit conversions ignore FPCR.RMode.
 
-        vp.vectors[8] = 1_000_000_000.5f64.to_bits().into();
+        vp.frame.vectors[8] = 1_000_000_000.5f64.to_bits().into();
         vp.simd(0x9e640114).unwrap(); // fcvtas x20,d8
         assert_eq!(vp.frame.x[20], 1_000_000_001);
 
-        vp.vectors[0] = (-2.5f64).to_bits().into();
+        vp.frame.vectors[0] = (-2.5f64).to_bits().into();
         vp.simd(0x9e640016).unwrap(); // fcvtas x22,d0
         assert_eq!(vp.frame.x[22], (-3i64) as u64);
 
@@ -733,17 +733,17 @@ mod tests {
     #[test]
     fn float_to_integer_limits_and_lanes() {
         let mut vp = Vp::for_test(BASE, 4);
-        vp.vectors[1] = pack([2.5, -1.0, f32::NAN, f32::INFINITY].map(f32::to_bits));
+        vp.frame.vectors[1] = pack([2.5, -1.0, f32::NAN, f32::INFINITY].map(f32::to_bits));
         vp.simd(0x6e21c821).unwrap(); // fcvtau v1.4s,v1.4s
-        assert_eq!(words(vp.vectors[1]), [3, 0, 0, u32::MAX]);
+        assert_eq!(words(vp.frame.vectors[1]), [3, 0, 0, u32::MAX]);
         assert_eq!(vp.regs[&FPSR], 0x11); // IXC and IOC
 
-        vp.vectors[1] = pack([2.5, -2.5, 1.0, 1.0].map(f32::to_bits));
+        vp.frame.vectors[1] = pack([2.5, -2.5, 1.0, 1.0].map(f32::to_bits));
         vp.simd(0x0e21c821).unwrap(); // fcvtas v1.2s,v1.2s
-        assert_eq!(words(vp.vectors[1]), [3, (-3i32) as u32, 0, 0]);
+        assert_eq!(words(vp.frame.vectors[1]), [3, (-3i32) as u32, 0, 0]);
         assert!(vp.simd(0x0e61c821).is_err()); // reserved 1D
 
-        vp.vectors[1] = 1; // smallest positive subnormal
+        vp.frame.vectors[1] = 1; // smallest positive subnormal
         vp.regs.insert(FPCR, 1 << 24); // FZ
         vp.simd(0x1e290020).unwrap(); // fcvtpu w0,s1
         assert_eq!(vp.frame.x[0], 0);
@@ -754,58 +754,61 @@ mod tests {
     fn integer_to_float_scalar_sources() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.frame.x[1] = 17;
-        vp.vectors[1] = (-7i128) as u128;
+        vp.frame.vectors[1] = (-7i128) as u128;
         vp.simd(0x5e21d821).unwrap(); // scvtf s1,s1
-        assert_eq!(vp.vectors[1], u128::from((-7f32).to_bits()));
+        assert_eq!(vp.frame.vectors[1], u128::from((-7f32).to_bits()));
         assert_eq!(vp.frame.x[1], 17);
 
-        vp.vectors[1] = u128::MAX;
+        vp.frame.vectors[1] = u128::MAX;
         vp.simd(0x7e21d820).unwrap(); // ucvtf s0,s1
-        assert_eq!(vp.vectors[0], u128::from(4_294_967_296f32.to_bits()));
+        assert_eq!(vp.frame.vectors[0], u128::from(4_294_967_296f32.to_bits()));
         vp.simd(0x5e61d820).unwrap(); // scvtf d0,d1
-        assert_eq!(vp.vectors[0], u128::from((-1f64).to_bits()));
+        assert_eq!(vp.frame.vectors[0], u128::from((-1f64).to_bits()));
         vp.simd(0x7e61d820).unwrap(); // ucvtf d0,d1
-        assert_eq!(vp.vectors[0], u128::from((u64::MAX as f64).to_bits()));
+        assert_eq!(vp.frame.vectors[0], u128::from((u64::MAX as f64).to_bits()));
 
         // One above a halfway point. Going through f64 would round down.
         vp.frame.x[1] = (1 << 63) + (1 << 39) + 1;
         vp.simd(0x9e230020).unwrap(); // ucvtf s0,x1
-        assert_eq!(vp.vectors[0], 0x5f000001);
+        assert_eq!(vp.frame.vectors[0], 0x5f000001);
         vp.simd(0x1e230020).unwrap(); // ucvtf s0,w1
-        assert_eq!(vp.vectors[0], u128::from(1f32.to_bits()));
+        assert_eq!(vp.frame.vectors[0], u128::from(1f32.to_bits()));
     }
 
     #[test]
     fn integer_to_float_vector_lanes() {
         let mut vp = Vp::for_test(BASE, 4);
-        vp.vectors[1] = pack([u32::MAX, 16_777_217, 16_777_219, 0x80000000]);
+        vp.frame.vectors[1] = pack([u32::MAX, 16_777_217, 16_777_219, 0x80000000]);
         vp.simd(0x0e21d820).unwrap(); // scvtf v0.2s,v1.2s
-        assert_eq!(words(vp.vectors[0]), [0xbf800000, 0x4b800000, 0, 0]);
+        assert_eq!(words(vp.frame.vectors[0]), [0xbf800000, 0x4b800000, 0, 0]);
         vp.simd(0x6e21d821).unwrap(); // ucvtf v1.4s,v1.4s
         assert_eq!(
-            words(vp.vectors[1]),
+            words(vp.frame.vectors[1]),
             [0x4f800000, 0x4b800000, 0x4b800002, 0x4f000000]
         );
 
-        vp.vectors[1] = (1 << 127) | 3;
+        vp.frame.vectors[1] = (1 << 127) | 3;
         vp.simd(0x4e61d820).unwrap(); // scvtf v0.2d,v1.2d
-        assert_eq!(vp.vectors[0], 0xc3e0000000000000_4008000000000000);
+        assert_eq!(vp.frame.vectors[0], 0xc3e0000000000000_4008000000000000);
         vp.simd(0x6e61d820).unwrap(); // ucvtf v0.2d,v1.2d
-        assert_eq!(vp.vectors[0], 0x43e0000000000000_4008000000000000);
+        assert_eq!(vp.frame.vectors[0], 0x43e0000000000000_4008000000000000);
 
-        let before = vp.vectors;
+        let before = vp.frame.vectors;
         assert!(vp.simd(0x0e61d820).is_err()); // reserved 1D
         assert!(vp.simd(0x2e61d820).is_err());
-        assert_eq!(vp.vectors, before);
+        assert_eq!(vp.frame.vectors, before);
 
         vp.regs.insert(FPCR, 1 << 22); // Round toward positive infinity.
-        vp.vectors[1] = 16_777_217;
+        vp.frame.vectors[1] = 16_777_217;
         vp.simd(0x5e21d821).unwrap(); // scvtf s1,s1
-        assert_eq!(vp.vectors[1], u128::from(16_777_218f32.to_bits()));
+        assert_eq!(vp.frame.vectors[1], u128::from(16_777_218f32.to_bits()));
 
-        vp.vectors[1] = (1 << 53) + 1;
+        vp.frame.vectors[1] = (1 << 53) + 1;
         vp.simd(0x4e61d820).unwrap(); // scvtf v0.2d,v1.2d
-        assert_eq!(vp.vectors[0], u128::from(9_007_199_254_740_994f64.to_bits()));
+        assert_eq!(
+            vp.frame.vectors[0],
+            u128::from(9_007_199_254_740_994f64.to_bits())
+        );
     }
 
     #[test]
@@ -813,23 +816,23 @@ mod tests {
         let mut vp = Vp::for_test(BASE, 4);
         vp.frame.x[1] = (-7i32) as u32 as u64;
         vp.simd(0x1e220020).unwrap(); // scvtf s0,w1
-        assert_eq!(vp.vectors[0], u128::from((-7f32).to_bits()));
+        assert_eq!(vp.frame.vectors[0], u128::from((-7f32).to_bits()));
         vp.simd(0x1e620020).unwrap(); // scvtf d0,w1
         vp.simd(0x1e602008).unwrap(); // fcmp d0,#0.0
         assert_eq!(vp.frame.nzcv, [1, 0, 0, 0]);
-        vp.vectors[1] = 2f64.to_bits().into();
+        vp.frame.vectors[1] = 2f64.to_bits().into();
         vp.simd(0x1e604c22).unwrap(); // fcsel d2,d1,d0,mi
-        assert_eq!(vp.vectors[2], vp.vectors[1]);
+        assert_eq!(vp.frame.vectors[2], vp.frame.vectors[1]);
         vp.simd(0x1f418800).unwrap(); // fmsub d0,d0,d1,d2
-        assert_eq!(vp.vectors[0], 16f64.to_bits() as u128);
+        assert_eq!(vp.frame.vectors[0], 16f64.to_bits() as u128);
         vp.simd(0x9e780009).unwrap();
         assert_eq!(vp.frame.x[9], 16);
-        vp.vectors[1] = f64::NAN.to_bits().into();
+        vp.frame.vectors[1] = f64::NAN.to_bits().into();
         vp.simd(0x1e612000).unwrap();
         assert_eq!(vp.frame.nzcv, [0, 0, 1, 1]);
-        vp.vectors[1] = pack([2.9, -3.7, 99.9, 1.0].map(f32::to_bits));
+        vp.frame.vectors[1] = pack([2.9, -3.7, 99.9, 1.0].map(f32::to_bits));
         vp.simd(0x0ea1b820).unwrap();
-        assert_eq!(words(vp.vectors[0]), [2, (-3i32) as u32, 0, 0]);
+        assert_eq!(words(vp.frame.vectors[0]), [2, (-3i32) as u32, 0, 0]);
     }
 
     #[test]
@@ -842,12 +845,12 @@ mod tests {
             (f64::NAN, 1.0, [0, 0, 1, 1]),
         ] {
             vp.frame.nzcv = [0; 4];
-            vp.vectors[0] = lhs.to_bits().into();
-            vp.vectors[1] = rhs.to_bits().into();
-            let before = vp.vectors;
+            vp.frame.vectors[0] = lhs.to_bits().into();
+            vp.frame.vectors[1] = rhs.to_bits().into();
+            let before = vp.frame.vectors;
             vp.simd(0x1e611400).unwrap(); // update_iBoot: fccmp d0,d1,#0,ne
             assert_eq!(vp.frame.nzcv, flags);
-            assert_eq!(vp.vectors, before);
+            assert_eq!(vp.frame.vectors, before);
             assert_eq!(vp.regs.get(&FPSR).copied().unwrap_or(0), 0);
         }
 
@@ -855,8 +858,8 @@ mod tests {
         // subnormal operand, even with exceptions enabled.
         vp.regs.insert(FPCR, FPCR_FZ | 0x9f00);
         vp.regs.insert(FPSR, FPSR_IXC);
-        vp.vectors[0] = 0x7f800001;
-        vp.vectors[1] = 1;
+        vp.frame.vectors[0] = 0x7f800001;
+        vp.frame.vectors[1] = 1;
         for imm in 0..16 {
             vp.frame.nzcv = [0; 4];
             vp.simd(0x1e210410 | imm).unwrap(); // fccmpe s0,s1,#imm,eq
@@ -876,12 +879,12 @@ mod tests {
         assert_eq!(vp.regs[&FPSR], FPSR_IOC | FPSR_IXC | FPSR_IDC);
 
         vp.regs.insert(FPSR, 0);
-        vp.vectors[0] = f64::NAN.to_bits().into();
-        vp.vectors[1] = 0;
+        vp.frame.vectors[0] = f64::NAN.to_bits().into();
+        vp.frame.vectors[1] = 0;
         vp.simd(0x1e611413).unwrap(); // FCCMPE signals even on qNaN
         assert_eq!(vp.regs[&FPSR], FPSR_IOC);
 
-        vp.vectors[0] = 0xbc00; // -1 in binary16
+        vp.frame.vectors[0] = 0xbc00; // -1 in binary16
         vp.simd(0x1ee1140a).unwrap();
         assert_eq!(vp.frame.nzcv, [1, 0, 0, 0]);
         assert!(vp.simd(0x1ea11400).is_err()); // reserved FP type
@@ -890,26 +893,26 @@ mod tests {
     #[test]
     fn fp_indexed_and_fused_operands() {
         let mut vp = Vp::for_test(BASE, 4);
-        vp.vectors[0] = 1f32.to_bits().into();
-        vp.vectors[1] = 2f32.to_bits().into();
-        vp.vectors[18] = 3f32.to_bits().into();
+        vp.frame.vectors[0] = 1f32.to_bits().into();
+        vp.frame.vectors[1] = 2f32.to_bits().into();
+        vp.frame.vectors[18] = 3f32.to_bits().into();
         vp.simd(0x1f120020).unwrap(); // fmadd s0,s1,s18,s0
-        assert_eq!(vp.vectors[0], u128::from(7f32.to_bits()));
+        assert_eq!(vp.frame.vectors[0], u128::from(7f32.to_bits()));
 
-        vp.vectors[0] = pack([1.0, 2.0, 3.0, 4.0].map(f32::to_bits));
-        vp.vectors[1] = pack([2.0f32.to_bits(); 4]);
+        vp.frame.vectors[0] = pack([1.0, 2.0, 3.0, 4.0].map(f32::to_bits));
+        vp.frame.vectors[1] = pack([2.0f32.to_bits(); 4]);
         vp.simd(0x4fa01820).unwrap(); // fmla v0.4s,v1.4s,v0.s[3]
         assert_eq!(
-            words(vp.vectors[0]),
+            words(vp.frame.vectors[0]),
             [9.0, 10.0, 11.0, 12.0].map(f32::to_bits)
         );
 
-        vp.vectors[0] = 0;
-        vp.vectors[1] = pack([1.0, 2.0, 3.0, 4.0].map(f32::to_bits));
-        vp.vectors[2] = pack([3.0, 4.0, 5.0, 6.0].map(f32::to_bits));
+        vp.frame.vectors[0] = 0;
+        vp.frame.vectors[1] = pack([1.0, 2.0, 3.0, 4.0].map(f32::to_bits));
+        vp.frame.vectors[2] = pack([3.0, 4.0, 5.0, 6.0].map(f32::to_bits));
         vp.simd(0x6f823820).unwrap(); // fcmla v0.4s,v1.4s,v2.s[1],#90
         assert_eq!(
-            words(vp.vectors[0]),
+            words(vp.frame.vectors[0]),
             [-12.0, 10.0, -24.0, 20.0].map(f32::to_bits)
         );
         assert_eq!(vp.regs.get(&FPSR).copied().unwrap_or(0), 0);
@@ -918,24 +921,24 @@ mod tests {
     #[test]
     fn fp_estimates_and_half_conversions() {
         let mut vp = Vp::for_test(BASE, 4);
-        vp.vectors[1] = 1f32.to_bits().into();
+        vp.frame.vectors[1] = 1f32.to_bits().into();
         vp.simd(0x5ea1d820).unwrap(); // frecpe s0,s1
-        assert_eq!(vp.vectors[0], 0x3f7f8000);
+        assert_eq!(vp.frame.vectors[0], 0x3f7f8000);
         vp.simd(0x7ea1d820).unwrap(); // frsqrte s0,s1
-        assert_eq!(vp.vectors[0], 0x3f7f8000);
+        assert_eq!(vp.frame.vectors[0], 0x3f7f8000);
 
         vp.regs.insert(FPCR, FPCR_FZ16); // FZ16 does not flush FCVT
-        vp.vectors[1] = 1;
+        vp.frame.vectors[1] = 1;
         vp.simd(0x1ee24020).unwrap(); // fcvt s0,h1
-        assert_eq!(vp.vectors[0], 0x33800000);
+        assert_eq!(vp.frame.vectors[0], 0x33800000);
 
-        vp.vectors[1] = 0xbc00;
+        vp.frame.vectors[1] = 0xbc00;
         vp.simd(0x5f14fc20).unwrap(); // fcvtzs h0,h1,#12
-        assert_eq!(vp.vectors[0], 0xf000);
+        assert_eq!(vp.frame.vectors[0], 0xf000);
 
-        vp.vectors[1] = 0x3f818000;
+        vp.frame.vectors[1] = 0x3f818000;
         vp.simd(0x1e634020).unwrap(); // bfcvt h0,s1, tie to even
-        assert_eq!(vp.vectors[0], 0x3f82);
+        assert_eq!(vp.frame.vectors[0], 0x3f82);
         assert_eq!(vp.regs[&FPSR], FPSR_IXC);
     }
 
@@ -943,23 +946,23 @@ mod tests {
     fn saturating_and_widening_writes() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.regs.insert(FPSR, FPSR_IXC);
-        vp.vectors[0] = 0x1234;
-        vp.vectors[1] = pack([0x8000, 0xffff7fff, 3, 0xffffffff]);
+        vp.frame.vectors[0] = 0x1234;
+        vp.frame.vectors[1] = pack([0x8000, 0xffff7fff, 3, 0xffffffff]);
         vp.simd(0x4e614820).unwrap(); // sqxtn2 v0.8h,v1.4s
-        assert_eq!(vp.vectors[0], 0xffff000380007fff_0000000000001234);
+        assert_eq!(vp.frame.vectors[0], 0xffff000380007fff_0000000000001234);
         assert_eq!(vp.regs[&FPSR], FPSR_QC | FPSR_IXC);
 
-        vp.vectors[0] = pack([10; 4]);
-        vp.vectors[1] = 0xfffefffefffefffe_0000000000000000;
-        vp.vectors[2] = 0x0003000300030003_0000000000000000;
+        vp.frame.vectors[0] = pack([10; 4]);
+        vp.frame.vectors[1] = 0xfffefffefffefffe_0000000000000000;
+        vp.frame.vectors[2] = 0x0003000300030003_0000000000000000;
         vp.simd(0x4e628020).unwrap(); // smlal2 v0.4s,v1.8h,v2.8h
-        assert_eq!(words(vp.vectors[0]), [4; 4]);
+        assert_eq!(words(vp.frame.vectors[0]), [4; 4]);
         assert_eq!(vp.regs[&FPSR], FPSR_QC | FPSR_IXC);
 
-        vp.vectors[1] = pack([0x80000000; 4]);
-        vp.vectors[2] = vp.vectors[1];
+        vp.frame.vectors[1] = pack([0x80000000; 4]);
+        vp.frame.vectors[2] = vp.frame.vectors[1];
         vp.simd(0x6ea2b420).unwrap(); // sqrdmulh v0.4s,v1.4s,v2.4s
-        assert_eq!(words(vp.vectors[0]), [0x7fffffff; 4]);
+        assert_eq!(words(vp.frame.vectors[0]), [0x7fffffff; 4]);
     }
 
     #[test]
@@ -969,13 +972,13 @@ mod tests {
         vp.simd(0x1e201001).unwrap(); // fmov s1,#2
         vp.simd(0x1e22c021).unwrap(); // fcvt d1,s1
         vp.simd(0x1e610802).unwrap(); // fmul d2,d0,d1
-        assert_eq!(vp.vectors[2], u128::from(3.0f64.to_bits()));
+        assert_eq!(vp.frame.vectors[2], u128::from(3.0f64.to_bits()));
 
         vp.regs.insert(FPCR, 1 << 22);
-        vp.vectors[0] = 1.0f64.to_bits().into();
-        vp.vectors[1] = 1;
+        vp.frame.vectors[0] = 1.0f64.to_bits().into();
+        vp.frame.vectors[1] = 1;
         vp.simd(0x1e612802).unwrap(); // fadd d2,d0,d1
-        assert_eq!(vp.vectors[2], u128::from(1f64.to_bits() + 1));
+        assert_eq!(vp.frame.vectors[2], u128::from(1f64.to_bits() + 1));
         assert_eq!(vp.regs[&FPSR], FPSR_IXC);
     }
 
@@ -1091,13 +1094,13 @@ mod tests {
             if opcode & 0xffffcc00 == 0x4e284800 && !is_x86_feature_detected!("aes") {
                 continue;
             }
-            vp.vectors[..3].copy_from_slice(&[
+            vp.frame.vectors[..3].copy_from_slice(&[
                 0x17a7913c56d009af0788d7783f004332,
                 0x0678498e21c201b90ea5bb8e8ed1c848,
                 0x91c7c893fe13fabc05c1dcdc9b005a5a,
             ]);
             vp.simd(opcode).unwrap();
-            assert_eq!(vp.vectors[0], expected, "opcode {opcode:#x}");
+            assert_eq!(vp.frame.vectors[0], expected, "opcode {opcode:#x}");
         }
     }
 }

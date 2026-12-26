@@ -1,8 +1,10 @@
 //! Single-VP block cache. Generated code is immutable after publication.
 //! Only private, tagged slots can link blocks. The dispatcher owns every
 //! executable mapping and unlinks it before eviction.
+mod neon;
+
 use super::{Access, Board, Fault, Mmu, PAGE};
-use crate::decode::{Op, Test, decode};
+use crate::decode::{Instruction, Op, Test, decode};
 use crate::emit::Allocation;
 use crate::jit::{Frame, branch, executable};
 use anyhow::{Result, ensure};
@@ -17,9 +19,12 @@ const LINES: usize = 256;
 const LINKS: usize = 16384;
 const RETURNS: usize = 512;
 const LIMIT: usize = 65536;
+const SPARSE_LIMIT: usize = 1024;
+const _: () = assert!(LINKS.is_multiple_of(RETURNS));
 const PC: i32 = offset_of!(Frame, pc) as i32;
 const INSTRUCTION: i32 = offset_of!(Frame, instruction) as i32;
 const LEFT: i32 = offset_of!(Frame, remaining) as i32;
+const FP_ENABLED: i32 = offset_of!(Frame, fp_enabled) as i32;
 const SLOW: u32 = 1;
 const MISS: u32 = 2;
 
@@ -60,6 +65,7 @@ pub struct Cache {
     pub translation: Duration,
     pub evicted: usize,
     tables: Box<Tables>,
+    touched: Vec<usize>,
 }
 
 impl Default for Tables {
@@ -79,6 +85,11 @@ pub enum Stop {
     Fault(Fault),
 }
 
+enum Lowered {
+    Scalar(Instruction),
+    Vector(neon::Vector),
+}
+
 impl Cache {
     // One active address space. Switching TTBRs, ASIDs, exception levels or
     // invalidating translations drops all shortcuts, but retains compiled
@@ -86,8 +97,31 @@ impl Cache {
     pub fn flush(&mut self) {
         self.tables.load.fill(EMPTY);
         self.tables.store.fill(EMPTY);
-        self.tables.links.fill(EMPTY);
-        self.tables.returns.fill(EMPTY);
+
+        // Short kernel entries often touch very few slots. Avoid writing
+        // 264 KiB on every privilege change. Dense tables clear in bulk.
+        if self.touched.len() == SPARSE_LIMIT {
+            self.tables.links.fill(EMPTY);
+            self.tables.returns.fill(EMPTY);
+        } else {
+            for &index in &self.touched {
+                self.tables.links[index] = EMPTY;
+                self.tables.returns[index % RETURNS] = EMPTY;
+            }
+        }
+        self.touched.clear();
+    }
+
+    fn link(&mut self, slot: Slot) {
+        let index = slot.tag as usize / 4 % LINKS;
+
+        // A collided slot is already tracked. Page invalidation can add
+        // duplicates, but the list is bounded and clearing twice is safe.
+        if self.touched.len() < SPARSE_LIMIT && self.tables.links[index].tag == EMPTY.tag {
+            self.touched.push(index);
+        }
+        self.tables.links[index] = slot;
+        self.tables.returns[index % RETURNS] = slot;
     }
 
     pub fn clear_stores(&mut self) {
@@ -208,8 +242,7 @@ impl Cache {
             tag: pc,
             value: code as u64,
         };
-        self.tables.links[index % LINKS] = slot;
-        self.tables.returns[index % RETURNS] = slot;
+        self.link(slot);
         self.enter(frame, ram, mmu.board, fuel, code)
     }
 
@@ -302,7 +335,8 @@ fn chain(a: &mut CodeAssembler, direct: Option<u64>, ret: bool, miss: CodeLabel)
 fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap> {
     let limit = ((PAGE - offset % PAGE) / 4).min(48);
     let mut code = Vec::with_capacity(limit as usize);
-    let mut memory_ops = 0;
+    let mut slow_paths = 0;
+    let mut first_vector = None;
     let mut assist = None;
 
     for i in 0..limit {
@@ -314,11 +348,19 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
             assist = Some(raw);
             break;
         }
+        if let Some(vector) = neon::decode(raw) {
+            if first_vector.is_none() || vector.is_memory() {
+                slow_paths += 1;
+            }
+            first_vector.get_or_insert(code.len());
+            code.push((Lowered::Vector(vector), raw));
+            continue;
+        }
         match decode(raw, pc) {
             Ok(inst) if !matches!(inst.op, Op::Hypercall | Op::Break) => {
-                code.push((inst, raw));
+                code.push((Lowered::Scalar(inst), raw));
                 match inst.op {
-                    Op::Memory(_) => memory_ops += 1,
+                    Op::Memory(_) => slow_paths += 1,
                     Op::Branch { .. } | Op::Indirect { .. } => break,
                     _ => {}
                 }
@@ -335,16 +377,35 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
     let mut a = CodeAssembler::new(64)?;
     let mut miss = a.create_label();
     let mut suspend = a.create_label();
-    let mut slow = Vec::with_capacity(memory_ops);
+    let mut slow = Vec::with_capacity(slow_paths);
 
-    // Charge the block up front. Memory assists refund the unexecuted suffix.
+    // Charge the block up front. Assists refund the unexecuted suffix.
     let cost = code.len() as i32 + i32::from(assist.is_some());
     a.sub(r8, cost)?;
     a.js(suspend)?;
 
     let mut terminated = false;
-    for (i, &(inst, raw)) in code.iter().enumerate() {
+    let next = start.wrapping_add(code.len() as u64 * 4);
+    for (i, (op, raw)) in code.into_iter().enumerate() {
         let pc = start.wrapping_add(4 * i as u64);
+        let inst = match op {
+            Lowered::Scalar(inst) => inst,
+            Lowered::Vector(vector) => {
+                // CPACR changes and exception returns terminate blocks. Check
+                // once, at the first vector PC, even on a linked entry.
+                let fault = a.create_label();
+                let check_fp = first_vector == Some(i);
+                if check_fp {
+                    a.cmp(byte_ptr(rcx + FP_ENABLED), 0)?;
+                    a.je(fault)?;
+                }
+                if check_fp || vector.is_memory() {
+                    slow.push((fault, pc, raw, cost - i as i32 - 1));
+                }
+                vector.emit(&mut a, &regs, raw, fault)?;
+                continue;
+            }
+        };
         match inst.op {
             Op::Memory(mem) => {
                 let fault = a.create_label();
@@ -380,7 +441,6 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
         }
     }
 
-    let next = start.wrapping_add(code.len() as u64 * 4);
     if let Some(raw) = assist {
         a.mov(dword_ptr(rcx + INSTRUCTION), raw)?;
         a.mov(rax, next)?;
@@ -485,6 +545,30 @@ mod tests {
         assert!(cache.written(BASE));
         assert!(cache.written(BASE + 2 * PAGE));
         assert_eq!(cache.resident, 0);
+    }
+
+    #[test]
+    fn flush_revokes_sparse_and_dense_links_including_collisions() {
+        let mut cache = Cache::default();
+        for count in [1, SPARSE_LIMIT - 1, SPARSE_LIMIT + 10, 2] {
+            for i in 0..count {
+                for index in [i, i + LINKS] {
+                    cache.link(Slot {
+                        tag: index as u64 * 4,
+                        value: 1,
+                    });
+                }
+            }
+            assert_eq!(cache.touched.len(), count.min(SPARSE_LIMIT));
+            cache.flush();
+            assert!(cache.touched.is_empty());
+
+            let slots = cache.tables.links.iter().chain(&cache.tables.returns);
+            for slot in slots {
+                assert_eq!(slot.tag, EMPTY.tag);
+                assert_eq!(slot.value, 0);
+            }
+        }
     }
 
     #[test]

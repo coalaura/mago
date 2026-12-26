@@ -10,6 +10,7 @@ mod image;
 mod memory;
 mod mmu;
 mod pauth;
+mod profile;
 mod registers;
 mod scalar;
 mod simd;
@@ -132,7 +133,7 @@ struct Timer {
     pending: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct AssistCounts {
     memory: u64,
     atomics: u64,
@@ -154,7 +155,6 @@ pub struct Vp {
     start: Instant,
     boot: Boot,
     frame: Frame,
-    vectors: [u128; 32],
     mmu: Mmu,
     cache: Cache,
     pac: pauth::Memo,
@@ -213,7 +213,6 @@ impl Vp {
 
         Ok(Self {
             frame,
-            vectors: [0; 32],
             boot,
             start: Instant::now(),
             mmu: Mmu {
@@ -368,6 +367,9 @@ impl Vp {
         }
 
         self.pstate = value & (0x3cf | PAN | UAO | DIT | BTYPE);
+        if changed & 12 != 0 {
+            self.frame.fp_enabled = self.fp_enabled();
+        }
         self.mmu.pan = self.pstate & PAN != 0;
         self.frame.nzcv = std::array::from_fn(|i| ((value >> (31 - i)) & 1) as u8);
     }
@@ -484,7 +486,6 @@ impl Vp {
             ensure!(
                 match self.boot.target {
                     Target::Apple(_) => self.start.elapsed() < apple::PROBE_TIMEOUT,
-                    Target::Xnu(_) => self.start.elapsed() < apple::RESTORE_TIMEOUT,
                     _ => true,
                 },
                 "VMApple stalled waiting for interrupt"
@@ -556,6 +557,8 @@ impl Vp {
         poll: &mut impl FnMut(),
     ) -> Result<()> {
         let mut progress = Instant::now();
+        let mut profile = (self.boot.verbose && matches!(self.boot.target, Target::Xnu(_)))
+            .then(profile::Profile::new);
         let mut irq_poll = 0;
 
         loop {
@@ -581,6 +584,8 @@ impl Vp {
                     "firmware probe timed out before completing the storage probe"
                 );
             }
+            // The supervisor bounds both XNU probes and cold boots. Installs
+            // have an inactivity watchdog covering execution and WFI alike.
             if let Target::Xnu(dev) = &mut self.boot.target {
                 if !dev.disk_boot
                     && self.entries.is_multiple_of(256)
@@ -593,12 +598,6 @@ impl Vp {
                     }
                     self.exclusive = None;
                     irq_poll = 0;
-                }
-                if self.entries.is_multiple_of(4096) {
-                    ensure!(
-                        self.start.elapsed() < apple::RESTORE_TIMEOUT,
-                        "restore engine timed out"
-                    );
                 }
             }
             let index = self.entries as usize % self.history.len();
@@ -645,10 +644,14 @@ impl Vp {
                 continue;
             }
 
+            let entry = self.frame.pc;
             let user = self.user();
             let stop = self
                 .cache
                 .run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?;
+            if let Some(profile) = &mut profile {
+                profile.observe(entry, self, &stop);
+            }
             if let Stop::Fault(fault) = stop {
                 self.abort(fault)?;
                 continue;

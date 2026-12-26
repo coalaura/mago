@@ -113,7 +113,7 @@ impl Vp {
         let high = w >> 11 & 1;
         if bits == 16 {
             // Indexed H instructions use the M bit as part of the element number.
-            let src = self.vectors[(w >> 16 & 15) as usize];
+            let src = self.frame.vectors[(w >> 16 & 15) as usize];
             lane(src, 4 * high + (w >> 20 & 3), 16, signed)
         } else {
             lane(b, 2 * high + (w >> 21 & 1), 32, signed)
@@ -127,7 +127,7 @@ impl Vp {
         let bits = 8 << (w >> 22 & 3);
         let width = if q { 128 } else { 64 };
         let count = if scalar { 1 } else { width / bits };
-        let dst = self.vectors[(w & 31) as usize];
+        let dst = self.frame.vectors[(w & 31) as usize];
         let mut sat = Saturation::default();
 
         let imm = (w >> 16) & 127;

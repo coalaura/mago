@@ -51,7 +51,10 @@ type restoreSession struct {
 	serial                       string
 	media                        *restoreMedia
 	started, finished            bool
+	monitor                      *restoreMonitor
+	lastOperation, lastPercent   uint64
 	lastCheckpoint               string
+	checkpointComplete           bool
 	failure                      string
 }
 
@@ -135,6 +138,7 @@ func (session *restoreSession) start(response dict) (dict, error) {
 	debug("VMApple | SupportedAsyncDataTypes=%v", opts["SupportedAsyncDataTypes"])
 
 	session.started = true
+	session.monitor.advance()
 
 	if !quiet {
 		log.Stepln("Requesting an erase install on the new ARM64 disks")
@@ -161,16 +165,29 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 
 	switch kind {
 	case "ProgressMsg":
-		operation, _ := message["Operation"].(uint64)
-
 		percent, ok := message["Progress"].(uint64)
-		if !quiet && ok && percent <= 100 {
+		if !ok || percent > 100 {
+			return nil, nil
+		}
+
+		operation, _ := message["Operation"].(uint64)
+		if operation != session.lastOperation || percent > session.lastPercent {
+			session.lastOperation = operation
+			session.lastPercent = percent
+			session.monitor.advance()
+		}
+
+		if !quiet {
 			log.Subf("Restore operation %d  %d%%\n", operation, percent)
 		}
 	case "CheckpointMsg":
 		name, _ := message["CHECKPOINT_NAME"].(string)
-		if name != "" {
+		complete, _ := message["CHECKPOINT_COMPLETE"].(bool)
+
+		if name != "" && (name != session.lastCheckpoint || complete && !session.checkpointComplete) {
 			session.lastCheckpoint = name
+			session.checkpointComplete = complete
+			session.monitor.advance()
 		}
 
 		// plist decodes negative checkpoint results as int64.
@@ -180,7 +197,6 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			result = int64(unsigned)
 		}
 
-		complete, _ := message["CHECKPOINT_COMPLETE"].(bool)
 		if complete && result != 0 && session.failure == "" {
 			detail, _ := message["CHECKPOINT_ERROR"].(string)
 			session.failure = fmt.Sprintf("%.100q (%d) %.240q", name, result, detail)

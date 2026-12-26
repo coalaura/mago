@@ -279,6 +279,12 @@ func (mux *restoreMux) recordSentAssets(before uint32, session *restoreSession) 
 }
 
 func (mux *restoreMux) acknowledge(ack uint32, session *restoreSession) {
+	// Only new ACKs during a transfer count toward the install watchdog.
+	assetOrFirmware := mux.assetPort != 0 || len(mux.firmware) != 0
+	if ack != mux.acknowledged && (assetOrFirmware || mux.controlChannel() && session.fileName != "") {
+		session.monitor.advance()
+	}
+
 	mux.acknowledgeFirmware(ack)
 	mux.acknowledged = ack
 

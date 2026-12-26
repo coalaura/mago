@@ -108,6 +108,18 @@ var restoreParts = [...]restorePart{
 }
 
 func (extent *appleExtent) Read(data []byte) (int, error) {
+	err := extent.fill()
+	if err != nil {
+		return 0, err
+	}
+
+	count := copy(data, extent.unread)
+	extent.unread = extent.unread[count:]
+
+	return count, nil
+}
+
+func (extent *appleExtent) fill() error {
 	// fetch publishes bytes and advances the offset only after validating
 	// the entire range. Retrying here cannot duplicate a partial ASR chunk.
 	for attempt := 0; len(extent.unread) == 0; attempt++ {
@@ -117,22 +129,19 @@ func (extent *appleExtent) Read(data []byte) (int, error) {
 		}
 
 		if attempt >= extent.retries || !retryableRangeError(err) {
-			return 0, err
+			return err
 		}
 
 		debug("VMApple | retrying IPSW range at %d (%d/%d): %v", extent.offset, attempt+1, extent.retries, err)
 
 		select {
 		case <-extent.ctx.Done():
-			return 0, extent.ctx.Err()
+			return extent.ctx.Err()
 		case <-time.After(time.Second << attempt):
 		}
 	}
 
-	count := copy(data, extent.unread)
-	extent.unread = extent.unread[count:]
-
-	return count, nil
+	return nil
 }
 
 func (extent *appleExtent) fetch() error {

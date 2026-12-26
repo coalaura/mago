@@ -133,13 +133,10 @@ func runARM64(ctx context.Context, opts options) error {
 		args = append(args, "check")
 	}
 
-	if opts.kernel == "" {
+	if opts.kernel == "" && !opts.install {
 		limit := 2 * time.Minute
 
-		switch {
-		case opts.restore != "" && opts.install:
-			limit = 12 * time.Hour
-		case opts.restore != "":
+		if opts.restore != "" {
 			limit = 21 * time.Minute
 		}
 
@@ -153,7 +150,15 @@ func runARM64(ctx context.Context, opts options) error {
 		log.Stepln(message)
 	}
 
-	cmd := arm64Command(ctx, self, args...)
+	var stopMonitor func()
+
+	child := ctx
+
+	if session != nil && opts.install {
+		child, stopMonitor = session.monitorInstall(ctx)
+	}
+
+	cmd := arm64Command(child, self, args...)
 
 	if opts.kernel != "" {
 		cmd.Stdin = os.Stdin
@@ -162,9 +167,19 @@ func runARM64(ctx context.Context, opts options) error {
 	prepareChild(cmd)
 
 	if session != nil {
-		session.ctx = ctx
+		session.ctx = child
 
 		err = runRestoreChild(cmd, session)
+
+		if stopMonitor != nil {
+			cause := context.Cause(child)
+			stopMonitor()
+
+			if cause != nil {
+				return fmt.Errorf("install at checkpoint %.100q: %w", session.lastCheckpoint, cause)
+			}
+		}
+
 		if err == nil && opts.install {
 			err = bootRestoredMachine(ctx, self, diskDir)
 		}
@@ -260,6 +275,9 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 // Enter the ROM in a new OpenVMM process, retaining the machine lock
 // across both stages. No restore media is passed to the second process.
 func bootRestoredMachine(ctx context.Context, self, dir string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+
 	rom, err := cachedFirmware(ctx)
 	if err != nil {
 		return err
@@ -281,6 +299,12 @@ func bootRestoredMachine(ctx context.Context, self, dir string) error {
 	prepareChild(cmd)
 
 	err = cmd.Run()
+
+	contextErr := ctx.Err()
+	if contextErr != nil {
+		err = contextErr
+	}
+
 	if err != nil {
 		return fmt.Errorf("firmware boot of %s: %w", dir, err)
 	}

@@ -152,6 +152,9 @@ impl Vp {
                     }
                     _ if stored(raw) => {
                         self.regs.insert(raw, value);
+                        if raw == super::simd::CPACR_EL1 {
+                            self.frame.fp_enabled = self.fp_enabled();
+                        }
                     }
                     _ => bail!("unsupported MSR {reg:?} ({raw:#x})"),
                 },

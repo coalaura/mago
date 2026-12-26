@@ -28,7 +28,6 @@ pub(super) use xnu::{RestoreWatch, booted, waiting_for_host};
 pub use xnu::{cold_boot, xnu};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
-pub(super) const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 const RAM: usize = 4 << 30;
 const AUX_SIZE: u64 = 32 << 20;
 const ROOT_SIZE: u64 = 64 << 30;

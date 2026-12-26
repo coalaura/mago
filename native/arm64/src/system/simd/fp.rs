@@ -114,7 +114,7 @@ impl Vp {
             }
             _ if w >> 24 == 0x1f => {
                 // FMADD, FMSUB, FNMADD, FNMSUB negate before rounding.
-                let acc = f.lane(self.vectors[(w >> 10 & 31) as usize], 0);
+                let acc = f.lane(self.frame.vectors[(w >> 10 & 31) as usize], 0);
                 let negate = w & (1 << 21) != 0;
                 let subtract = w & 0x8000 != 0;
                 let op = if negate != subtract { Op::Fms } else { Op::Fma };
@@ -169,7 +169,7 @@ impl Vp {
         };
 
         self.fp_commit(&env)?;
-        self.vectors[rd as usize] = result.into();
+        self.frame.vectors[rd as usize] = result.into();
         Ok(())
     }
 
@@ -177,11 +177,11 @@ impl Vp {
         // Indexed half-precision SIMD borrows bit 20 from Rm.
         let indexed_long = matches!(w & 0xbfc0b400, 0x0f800000 | 0x2f808000);
         let b = if w & 0x8fc00400 == 0x0f000000 || indexed_long {
-            self.vectors[(w >> 16 & 15) as usize]
+            self.frame.vectors[(w >> 16 & 15) as usize]
         } else {
             b
         };
-        let dst = self.vectors[(w & 31) as usize];
+        let dst = self.frame.vectors[(w & 31) as usize];
         let mut env = self.fp_env();
         let result = env.vector(w, a, b, dst, indexed_long)?;
         self.fp_commit(&env)?;

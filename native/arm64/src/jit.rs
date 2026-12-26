@@ -18,6 +18,8 @@ pub struct Frame {
     pub pc: u64,
     pub remaining: u64,
     pub fast_memory: u64,
+    pub vectors: [u128; 32],
+    pub fp_enabled: bool,
 }
 
 pub const QUANTUM: u64 = 32_768;

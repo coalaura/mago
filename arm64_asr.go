@@ -22,7 +22,6 @@ const (
 	osImageSize     = 11_274_289_152
 	asrChunk        = 128 << 10
 	asrPort         = 12345
-	asrLogInterval  = 256 << 20
 	asrCommandLimit = 64 << 10
 	asrCommandEnd   = "</plist>"
 )
@@ -30,7 +29,8 @@ const (
 type asrImage struct {
 	remote                uint16
 	size, offset, acked   uint64
-	started               time.Time
+	monitor               *restoreMonitor
+	prefetch              *asrPrefetch
 	read                  func(offset, size int64) io.Reader
 	file                  *os.File
 	stream                io.Reader
@@ -38,15 +38,34 @@ type asrImage struct {
 	checksum, initialized bool
 }
 
+// During a remote payload transfer the USB thread drains one validated
+// range while the worker fills the other buffer. Validation reads and
+// local IPSWs stay synchronous.
+type asrPrefetch struct {
+	source         *appleExtent
+	cancel         context.CancelFunc
+	ready          chan error
+	buffer, unread []byte
+}
+
 func (image *asrImage) close() {
-	if image != nil && image.file != nil {
+	if image == nil {
+		return
+	}
+
+	if image.prefetch != nil {
+		image.prefetch.close()
+		image.prefetch = nil
+	}
+
+	if image.file != nil {
 		image.file.Close()
 		image.file = nil
 	}
 }
 
 func (session *restoreSession) startASR(port uint16) error {
-	image := &asrImage{remote: port, size: osImageSize}
+	image := &asrImage{remote: port, size: osImageSize, monitor: session.monitor}
 
 	if session.media.source == "apple" {
 		image.read = appleImageReader(session.ctx, session.downloadClient())
@@ -137,7 +156,12 @@ func (image *asrImage) command(msg dict) ([]byte, error) {
 		}
 
 		image.stream = image.read(0, int64(image.size))
-		image.started = time.Now()
+		if source, ok := image.stream.(*appleExtent); ok {
+			image.prefetch = prefetchASR(source)
+			image.stream = image.prefetch
+		}
+
+		image.monitor.payload(image.remote, image.size, 0)
 		debug("VMApple | ASR payload started on guest port %d", image.remote)
 
 		return nil, nil
@@ -253,12 +277,60 @@ func (image *asrImage) acknowledge(pending uint64) {
 		debug("VMApple | ASR first payload acknowledgement (%d bytes, port=%d)", acked, image.remote)
 	}
 
-	if !quiet && (acked/asrLogInterval != before/asrLogInterval || acked == image.size) {
-		seconds := max(time.Since(image.started).Seconds(), 0.001)
-		speed := float64(acked) / (1 << 20) / seconds
+	image.monitor.payload(image.remote, image.size, acked)
+}
 
-		log.Subf("ASR acknowledged %d of %d MiB (%d%%, %.1f MiB/s, port=%d)\n", acked>>20, image.size>>20, acked*100/image.size, speed, image.remote)
+func (reader *asrPrefetch) fetch() {
+	reader.ready <- reader.source.fill()
+}
+
+func (reader *asrPrefetch) Read(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
 	}
+
+	if len(reader.unread) == 0 {
+		err := <-reader.ready
+		if err != nil {
+			// No more fetches. Leave the result for later reads or close.
+			reader.ready <- err
+
+			return 0, err
+		}
+
+		source := reader.source
+		reader.buffer, source.buffer = source.buffer, reader.buffer
+
+		reader.unread = source.unread
+		source.unread = nil
+
+		go reader.fetch()
+	}
+
+	count := copy(data, reader.unread)
+	reader.unread = reader.unread[count:]
+
+	return count, nil
+}
+
+func (reader *asrPrefetch) close() {
+	reader.cancel()
+	<-reader.ready
+}
+
+func prefetchASR(source *appleExtent) *asrPrefetch {
+	ctx, cancel := context.WithCancel(source.ctx)
+	source.ctx = ctx
+
+	reader := &asrPrefetch{
+		source: source,
+		cancel: cancel,
+		ready:  make(chan error, 1),
+	}
+
+	go reader.fetch()
+
+	return reader
 }
 
 func appleImageReader(ctx context.Context, client *http.Client) func(int64, int64) io.Reader {

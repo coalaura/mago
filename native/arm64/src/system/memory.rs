@@ -63,7 +63,7 @@ fn single_lane(w: u32) -> Option<(usize, usize)> {
     }
 }
 
-fn simd_memory(word: u32) -> Result<Memory> {
+pub(super) fn simd_memory(word: u32) -> Result<Memory> {
     let pair = word & 0x3e000000 == 0x2c000000;
     ensure!(
         pair || word & 0x3e000000 == 0x3c000000,
@@ -338,7 +338,7 @@ impl Vp {
             } else {
                 for (dst, reg) in buf.chunks_mut(transfer.len).zip(regs.into_iter().flatten()) {
                     let value = if vector {
-                        self.vectors[reg as usize] >> (offset * 8)
+                        self.frame.vectors[reg as usize] >> (offset * 8)
                     } else {
                         u128::from(self.read(reg))
                     };
@@ -398,7 +398,7 @@ impl Vp {
             for (src, reg) in buf.chunks(transfer.len).zip(regs.into_iter().flatten()) {
                 if vector {
                     let mut value = if lane.is_some() {
-                        self.vectors[reg as usize].to_le_bytes()
+                        self.frame.vectors[reg as usize].to_le_bytes()
                     } else {
                         [0; 16]
                     };
@@ -410,7 +410,7 @@ impl Vp {
                     } else {
                         value[offset..offset + transfer.len].copy_from_slice(src);
                     }
-                    self.vectors[reg as usize] = u128::from_le_bytes(value);
+                    self.frame.vectors[reg as usize] = u128::from_le_bytes(value);
                     continue;
                 }
                 let mut value = [0; 8];
@@ -446,7 +446,7 @@ impl Vp {
     fn structure_transfer(&mut self, w: u32, buf: &mut [u8], load: bool) -> Result<()> {
         let (total, regs, width) = structure(w)?;
         for index in 0..regs {
-            let reg = &mut self.vectors[(w as usize + index) & 31];
+            let reg = &mut self.frame.vectors[(w as usize + index) & 31];
             let mut bytes = if load { [0; 16] } else { reg.to_le_bytes() };
             for (lane, element) in bytes[..total / regs].chunks_exact_mut(width).enumerate() {
                 let offset = (lane * regs + index) * width;
@@ -540,7 +540,7 @@ mod tests {
         let ld4 = 0x4c40001e; // ld4 {v30.16b, v31.16b, v0.16b, v1.16b}, [x0]
         vp.structure_transfer(ld4, &mut data, true).unwrap();
         assert_eq!(
-            vp.vectors[0].to_le_bytes(),
+            vp.frame.vectors[0].to_le_bytes(),
             std::array::from_fn(|i| 4 * i as u8 + 2)
         );
         let mut copy = [0u8; 64];
