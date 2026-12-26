@@ -7,6 +7,11 @@ use std::ops::{Add, Div, Mul, Sub};
 
 const CPACR_EL1: u32 = 0xc082;
 const FPCR: u32 = 0xda20;
+const FPSR: u32 = 0xda21;
+const FPCR_FZ: u64 = 1 << 24;
+const FPSR_IOC: u64 = 1;
+const FPSR_IXC: u64 = 1 << 4;
+const FPSR_IDC: u64 = 1 << 7;
 
 // AESE/AESD apply the round key before substitution. AES-NI applies it
 // last, so use a zero key there. AESMC only needs the mixing operation.
@@ -130,6 +135,33 @@ fn fp_from_gpr(word: u32, source: u64) -> u128 {
     }
 }
 
+fn fp_to_int_lane(value: f64, round: fn(f64) -> f64, wide: bool, unsigned: bool) -> (u64, u64) {
+    let rounded = round(value);
+
+    // Neither i64::MAX nor u64::MAX is exact in f64. Use an exclusive power-of-two bound.
+    let bits = if wide { 64 } else { 32 };
+    let magnitude_bits = if unsigned { bits } else { bits - 1 };
+    let upper = (1u128 << magnitude_bits) as f64;
+    let lower = if unsigned { 0.0 } else { -upper };
+    let flags = if !(lower..upper).contains(&rounded) {
+        FPSR_IOC // Includes NaN.
+    } else if rounded != value {
+        FPSR_IXC
+    } else {
+        0
+    };
+
+    // Rust's saturating casts map NaN to zero. W writes zero-extend.
+    let integer = match (wide, unsigned) {
+        (false, false) => rounded as i32 as u32 as u64,
+        (false, true) => rounded as u32 as u64,
+        (true, false) => rounded as i64 as u64,
+        (true, true) => rounded as u64,
+    };
+
+    (integer, flags)
+}
+
 fn fp_arithmetic<T>(op: u32, left: T, right: T) -> T
 where
     T: Mul<Output = T> + Div<Output = T> + Add<Output = T> + Sub<Output = T>,
@@ -187,10 +219,79 @@ impl Vp {
         fpen == 3 || (fpen == 1 && !self.user())
     }
 
+    // Unscaled S/D conversions select rounding in the opcode, independently of FPCR.RMode.
+    fn try_fp_to_int(&mut self, word: u32, source: u128) -> Result<bool> {
+        let gpr = word & 0x7f000000 == 0x1e000000;
+        let op = word & if gpr { 0x7fbefc00 } else { 0x8fbffc00 };
+        let round: fn(f64) -> f64 = match op {
+            0x1e200000 | 0x0e21a800 => f64::round_ties_even, // FCVTNS/NU
+            0x1e240000 | 0x0e21c800 => f64::round,           // FCVTAS/AU
+            0x1e280000 | 0x0ea1a800 => f64::ceil,            // FCVTPS/PU
+            0x1e300000 | 0x0e21b800 => f64::floor,           // FCVTMS/MU
+            0x1e380000 | 0x0ea1b800 => f64::trunc,           // FCVTZS/ZU
+            _ => return Ok(false),
+        };
+
+        let double = word & (1 << 22) != 0;
+        let bits = if double { 64 } else { 32 };
+        let (wide, unsigned, lanes) = if gpr {
+            (word >> 31 != 0, word & (1 << 16) != 0, 1)
+        } else {
+            let q = word & (1 << 30) != 0;
+            let scalar = word & (1 << 28) != 0;
+            ensure!(q || (!scalar && !double), "reserved FCVT size");
+
+            let width = if q { 128 } else { 64 };
+            let lanes = if scalar { 1 } else { width / bits };
+            (double, word & (1 << 29) != 0, lanes)
+        };
+
+        let fpcr = self.regs.get(&FPCR).copied().unwrap_or(0);
+        let min_normal = if double {
+            f64::MIN_POSITIVE
+        } else {
+            f64::from(f32::MIN_POSITIVE)
+        };
+
+        let mut flags = 0;
+        let mut result = 0u128;
+        for lane in 0..lanes {
+            let shift = lane * bits;
+            let mut value = fp_scalar(source >> shift, double);
+            if fpcr & FPCR_FZ != 0 && value != 0.0 && value.abs() < min_normal {
+                flags |= FPSR_IDC;
+                value = 0.0;
+            }
+
+            let (integer, lane_flags) = fp_to_int_lane(value, round, wide, unsigned);
+            flags |= lane_flags;
+            result |= u128::from(integer) << shift;
+        }
+
+        if flags != 0 {
+            // FPCR exception enables sit eight bits above the corresponding FPSR flags.
+            ensure!(fpcr & (flags << 8) == 0, "unsupported enabled FP conversion exception");
+            *self.regs.entry(FPSR).or_default() |= flags;
+        }
+
+        let rd = word & 31;
+        if gpr {
+            self.write(rd, result as u64);
+        } else {
+            self.vectors[rd as usize] = result;
+        }
+
+        Ok(true)
+    }
+
     pub(super) fn simd(&mut self, w: u32) -> Result<()> {
         let rd = w & 31;
         let rn = w >> 5 & 31;
         let a = self.vectors[rn as usize];
+        if self.try_fp_to_int(w, a)? {
+            return Ok(());
+        }
+
         let b = self.vectors[(w >> 16 & 31) as usize];
         let q = w >> 30 & 1 != 0;
         let mask = if q { u128::MAX } else { u64::MAX as u128 };
@@ -459,19 +560,6 @@ impl Vp {
                     low | (u128::from(convert((a >> 64) as u64)) << 64)
                 }
             }
-            0x1e790000 | 0x9e790000 => {
-                // FCVTZU
-                let value = f64::from_bits(a as u64);
-                self.write(
-                    rd,
-                    if w >> 31 != 0 {
-                        value as u64
-                    } else {
-                        value as u32 as u64
-                    },
-                );
-                return Ok(());
-            }
             _ if w & 0xffffcc00 == 0x4e284800 => {
                 aes_round(w >> 12 & 3, self.vectors[rd as usize], a)?
             }
@@ -678,20 +766,6 @@ impl Vp {
                 } else {
                     (value as f32).to_bits().into()
                 }
-            }
-            0x1e380000 | 0x9e380000 | 0x1e780000 | 0x9e780000 => {
-                // FCVTZS from scalar S/D to W/X.
-                let value = fp_scalar(a, w & 0x400000 != 0);
-                let result = if w >> 31 == 0 {
-                    value as i32 as u32 as u64
-                } else {
-                    value as i64 as u64
-                };
-                self.write(rd, result);
-                return Ok(());
-            }
-            0x0ea1b800 | 0x4ea1b800 => {
-                pack(words(a).map(|x| f32::from_bits(x) as i32 as u32)) & mask
             }
             _ if w & 0xbfc0f400 == 0x0f809000 => {
                 // FMUL by indexed S element.
@@ -980,6 +1054,53 @@ mod tests {
         vp.simd(0x4e0e2c20).unwrap(); // smov x0, v1.h[3]
         assert_eq!(vp.frame.x[0], 0xffff_ffff_ffff_8001);
         assert!(vp.simd(0x0e042c20).is_err());
+    }
+
+    #[test]
+    fn float_to_integer_rounding() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.regs.insert(FPCR, 3 << 22); // Explicit conversions ignore FPCR.RMode.
+
+        vp.vectors[8] = 1_000_000_000.5f64.to_bits().into();
+        vp.simd(0x9e640114).unwrap(); // fcvtas x20,d8
+        assert_eq!(vp.frame.x[20], 1_000_000_001);
+
+        vp.vectors[0] = (-2.5f64).to_bits().into();
+        vp.simd(0x9e640016).unwrap(); // fcvtas x22,d0
+        assert_eq!(vp.frame.x[22], (-3i64) as u64);
+
+        for (word, expected) in [
+            (0x1e600001, -2i32), // fcvtns w1,d0
+            (0x1e640001, -3),    // fcvtas
+            (0x1e680001, -2),    // fcvtps
+            (0x1e700001, -3),    // fcvtms
+            (0x1e780001, -2),    // fcvtzs
+        ] {
+            vp.simd(word).unwrap();
+            assert_eq!(vp.frame.x[1], expected as u32 as u64);
+        }
+
+        assert_eq!(vp.regs[&FPSR], 1 << 4); // IXC
+    }
+
+    #[test]
+    fn float_to_integer_limits_and_lanes() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.vectors[1] = pack([2.5, -1.0, f32::NAN, f32::INFINITY].map(f32::to_bits));
+        vp.simd(0x6e21c821).unwrap(); // fcvtau v1.4s,v1.4s
+        assert_eq!(words(vp.vectors[1]), [3, 0, 0, u32::MAX]);
+        assert_eq!(vp.regs[&FPSR], 0x11); // IXC and IOC
+
+        vp.vectors[1] = pack([2.5, -2.5, 1.0, 1.0].map(f32::to_bits));
+        vp.simd(0x0e21c821).unwrap(); // fcvtas v1.2s,v1.2s
+        assert_eq!(words(vp.vectors[1]), [3, (-3i32) as u32, 0, 0]);
+        assert!(vp.simd(0x0e61c821).is_err()); // reserved 1D
+
+        vp.vectors[1] = 1; // smallest positive subnormal
+        vp.regs.insert(FPCR, 1 << 24); // FZ
+        vp.simd(0x1e290020).unwrap(); // fcvtpu w0,s1
+        assert_eq!(vp.frame.x[0], 0);
+        assert_eq!(vp.regs[&FPSR], 0x91); // IDC accumulates
     }
 
     #[test]

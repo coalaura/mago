@@ -54,6 +54,18 @@ user:
     cmn w8, #3
     b.ne fail
 
+    // The RestoreOS iBoot update uses FCVTAS, which rounds ties away from zero.
+    fmov d8, #2.5
+    fcvtas x20, d8
+    cmp x20, #3
+    b.ne fail
+    mov x20, xzr                // Clear the timer IRQ flag.
+
+    fmov d0, #-2.5
+    fcvtas x22, d0
+    cmn x22, #3
+    b.ne fail
+
     // The APFS formatter uses TRN2 in place: [0, 5, 0, 7] -> [5, 0, 7, 0].
     mov x8, #5
     movk x8, #7, lsl #32
