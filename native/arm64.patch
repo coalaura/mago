@@ -51,3 +51,15 @@
          pub fn raise(&mut self, intid: u32) {
              self.shared.raise(intid);
          }
+--- a/vm/devices/serial/serial_pl011/src/lib.rs
++++ b/vm/devices/serial/serial_pl011/src/lib.rs
+@@ -210,3 +210,9 @@
++    /// Keep host input queued until the guest has opened the port.
++    pub fn with_rts_flow_control(mut self) -> Self {
++        self.wait_for_rts = true;
++        self
++    }
++
+     /// Synchronize interrupt and waker state with device state.
+     fn sync(&mut self) {
+         // Wake to poll if there are any bytes to write.

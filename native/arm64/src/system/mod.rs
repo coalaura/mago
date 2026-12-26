@@ -1,11 +1,13 @@
 //! Single-core ARMv8-A board. The guest physical map is independent of
 //! host pointers. OpenVMM owns the RAM, PL011, GIC and device lifecycle.
 mod cache;
+mod console;
 mod image;
 mod memory;
 mod mmu;
 mod registers;
 mod scalar;
+mod simd;
 
 use crate::Report;
 use crate::jit::Frame;
@@ -16,11 +18,13 @@ use memory_range::MemoryRange;
 use mmu::{Access, Fault, Mmu};
 use pal_async::DefaultPool;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
+
+pub use console::Console;
 
 const BASE: u64 = 0x4000_0000;
 const SIZE: usize = 512 << 20;
@@ -31,6 +35,7 @@ const GICD_SIZE: u64 = 0x10000;
 const GICR: u64 = 0x080a_0000;
 const GICR_SIZE: u64 = 0x20000;
 const HZ: u64 = 24_000_000;
+const UART_POLL_TICKS: u64 = HZ / 100;
 const IRQ: u64 = 1 << 7;
 const QUANTUM: u64 = 4096;
 
@@ -38,50 +43,8 @@ fn is_ram(pa: u64, len: usize) -> bool {
     pa >= BASE && len <= SIZE && pa - BASE <= (SIZE - len) as u64
 }
 
-pub struct Console {
-    pub bytes: Vec<u8>,
-    live: bool,
-}
-
-impl Console {
-    pub fn new(live: bool) -> Self {
-        let capacity = if live { 0 } else { crate::GREETING.len() };
-        Self {
-            bytes: Vec::with_capacity(capacity),
-            live,
-        }
-    }
-}
-
-impl io::Read for Console {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Ok(0)
-    }
-}
-
-impl Write for Console {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.live {
-            let mut out = io::stdout().lock();
-            for &byte in data {
-                if matches!(byte, b'\n' | b'\r' | b'\t' | 32..=126) {
-                    out.write_all(&[byte])?;
-                }
-            }
-        } else if self.bytes.len() < 4096 {
-            self.bytes.extend_from_slice(data);
-        }
-
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-pub struct Boot {
-    pub linux: bool,
+struct Boot {
+    linux: bool,
     pc: u64,
     arg: u64,
     verbose: bool,
@@ -89,11 +52,8 @@ pub struct Boot {
 
 fn boot(ram: GuestMemory, boot: Boot) -> Result<Report> {
     let mut pool = DefaultPool::new();
-    pool.run_until(crate::machine(
-        pool.driver(),
-        ram,
-        crate::Guest::System(boot),
-    ))
+    let guest = crate::Guest::System(Box::new(Vp::new(boot)?));
+    pool.run_until(crate::machine(pool.driver(), ram, guest))
 }
 
 pub fn linux(kernel: &Path, initrd: Option<&Path>, verbose: bool) -> Result<()> {
@@ -146,7 +106,7 @@ struct Timer {
 }
 
 struct Gic {
-    dist: Distributor,
+    dist: Arc<Distributor>,
     cpu: Redistributor,
     enable: bool,
     priority: u64,
@@ -156,6 +116,7 @@ pub struct Vp {
     start: Instant,
     boot: Boot,
     frame: Frame,
+    vectors: [u128; 32],
     mmu: Mmu,
     cache: Cache,
     gic: Gic,
@@ -171,6 +132,7 @@ pub struct Vp {
     exclusive: Option<(u64, usize)>,
     instructions: u64,
     entries: u64,
+    assists: u64,
     history: [u64; 16],
     faults: u64,
     irqs: u64,
@@ -180,7 +142,7 @@ pub struct Vp {
 }
 
 impl Vp {
-    pub fn new(boot: Boot) -> Result<Self> {
+    fn new(boot: Boot) -> Result<Self> {
         let mut dist = Distributor::new(GICD, MemoryRange::new(GICR..GICR + GICR_SIZE), 64)?;
         let cpu = dist.add_redistributor(0, true);
         let mut frame = Frame {
@@ -191,12 +153,13 @@ impl Vp {
 
         Ok(Self {
             frame,
+            vectors: [0; 32],
             boot,
             start: Instant::now(),
             mmu: Mmu::default(),
             cache: Cache::default(),
             gic: Gic {
-                dist,
+                dist: Arc::new(dist),
                 cpu,
                 enable: false,
                 priority: 0,
@@ -213,6 +176,7 @@ impl Vp {
             exclusive: None,
             instructions: 0,
             entries: 0,
+            assists: 0,
             history: [0; 16],
             faults: 0,
             irqs: 0,
@@ -235,6 +199,13 @@ impl Vp {
                 self.mmio,
                 self.start.elapsed().as_secs_f64()
             );
+            eprintln!(
+                "JIT {:.3}s | {} assists, {} code pages invalidated, {} blocks evicted",
+                self.cache.translation.as_secs_f64(),
+                self.assists,
+                self.invalidations,
+                self.cache.evicted
+            );
         }
 
         if !self.boot.linux {
@@ -254,7 +225,7 @@ impl Vp {
             blocks: self.cache.compiled as usize,
             instructions: self.instructions,
             elapsed: self.start.elapsed(),
-            translation: Duration::ZERO,
+            translation: self.cache.translation,
             fast_memory: 0,
             slow_memory: self.mmio,
             dispatches: self.entries,
@@ -351,7 +322,7 @@ impl Vp {
         self.gic.enable && self.gic.priority != 0 && self.gic.dist.irq_pending(&self.gic.cpu, true)
     }
 
-    fn wait(&mut self) -> Result<()> {
+    fn wait(&mut self, poll: &mut impl FnMut()) -> Result<()> {
         while !self.pending() {
             let now = self.ticks();
             let delta = self
@@ -360,13 +331,15 @@ impl Vp {
                 .filter(|timer| timer.ctl & 3 == 1)
                 .map(|timer| timer.compare.saturating_sub(now))
                 .min()
-                .context("WFI with no pending interrupt or armed timer")?;
+                .or(self.boot.linux.then_some(UART_POLL_TICKS))
+                .context("WFI with no interrupt source")?;
             if delta == 0 {
                 break;
             }
 
-            let nanos = delta.min(HZ / 10) * 1_000_000_000 / HZ;
+            let nanos = delta.min(UART_POLL_TICKS) * 1_000_000_000 / HZ;
             std::thread::sleep(Duration::from_nanos(nanos));
+            poll();
         }
         Ok(())
     }
@@ -413,8 +386,13 @@ impl Vp {
             self.history[index] = self.frame.pc;
             self.entries += 1;
 
-            if self.entries.is_multiple_of(4096) && progress.elapsed().as_secs() >= 5 {
-                if self.boot.verbose {
+            // Keep PL011 input moving even when Linux doesn't access the UART.
+            if self.boot.linux && self.entries.is_multiple_of(1024) {
+                poll();
+            }
+
+            if self.boot.verbose && self.entries.is_multiple_of(4096) && progress.elapsed().as_secs() >= 5 {
+                if self.svc == 0 {
                     eprintln!(
                         "PC={:#x}, {} instructions, {} blocks compiled",
                         self.frame.pc, self.instructions, self.cache.compiled
@@ -441,6 +419,7 @@ impl Vp {
 
             self.instructions += QUANTUM - self.frame.remaining;
             if let Stop::Assist(word) = stop {
+                self.assists += 1;
                 let powered_off = self
                     .assist(word, ram, io, poll)
                     .with_context(|| format!("instruction {word:#010x}"))?;
@@ -472,7 +451,17 @@ impl Vp {
         io: &impl CpuIo,
         poll: &mut impl FnMut(),
     ) -> Result<bool> {
+        let vector = w & 0x8e000000 == 0x0e000000 || w & 0xfe000000 == 0x9e000000;
+        let vector_memory = w & 0x0e000000 == 0x0c000000;
+        let fp_status = w & 0xffdfffc0 == 0xd51b4400;
+        if (vector || vector_memory || fp_status) && !self.fp_enabled() {
+            // Linux uses FPEN to lazily switch vector state between tasks.
+            self.exception(false, 0x1e000000, self.frame.pc);
+            return Ok(false);
+        }
+
         match w {
+            _ if vector => self.simd(w)?,
             0xd4000002 if !self.user() => match self.frame.x[0] as u32 {
                 0x84000008 => return Ok(true),
                 0x84000009 => bail!("guest requested a reset"),
@@ -500,7 +489,7 @@ impl Vp {
                 );
                 return Ok(false);
             }
-            0xd503207f => self.wait()?,
+            0xd503207f => self.wait(poll)?,
             _ if w & 0xfffff0ff == 0xd503305f => self.exclusive = None,
             _ if matches!(w & 0xfffff0ff, 0xd503309f | 0xd50330bf) || w == 0xd5033fdf => {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);

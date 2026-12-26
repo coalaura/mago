@@ -90,15 +90,6 @@ impl Vp {
                 let field = (u64::MAX >> (64 - bits)) << left;
                 self.read(rd) & !field | ((a >> right) << left) & field
             }
-            _ if w & 0x7fa00000 == 0x13800000 => {
-                let shift = w >> 10 & 63;
-                ensure!(shift < width && (w >> 22 & 1 != 0) == wide, "invalid EXTR");
-                if shift == 0 {
-                    b
-                } else {
-                    (a << (width - shift)) | (b >> shift)
-                }
-            }
             _ if w & 0x3fe00410 == 0x3a400000 || w & 0x1fe0fc00 == 0x1a000000 => {
                 // CCMP/CCMN and ADC/SBC use the same add-with-carry rules.
                 let compare = w & 0x400000 != 0;

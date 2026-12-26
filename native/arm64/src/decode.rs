@@ -73,6 +73,10 @@ pub enum Op {
         value: u64,
     },
     Binary(Alu, Operand, bool),
+    Extract {
+        rm: usize,
+        amount: u32,
+    },
     BitField {
         right: u32,
         left: u32,
@@ -120,7 +124,7 @@ impl Instruction {
             Op::Binary(_, rhs, _) => [rhs.reg(), ZERO],
             Op::Memory(memory) => [memory.offset.reg(), memory.pair.unwrap_or(ZERO)],
             Op::Multiply { rm, ra, .. } => [rm, ra],
-            Op::Select { rm, .. } => [rm, ZERO],
+            Op::Select { rm, .. } | Op::Extract { rm, .. } => [rm, ZERO],
             Op::Branch { link: true, .. } | Op::Indirect { link: true } => [30, ZERO],
             _ => [ZERO, ZERO],
         };
@@ -169,7 +173,7 @@ fn mask(raw: u32, wide: bool) -> Result<u64> {
 
 // Return the effective address offset and the base register update separately.
 // Post-indexed transfers use the original base for the access.
-fn memory_offset(raw: u32, pair: bool, size: u32, rm: usize) -> Result<(Operand, i32)> {
+pub(super) fn memory_offset(raw: u32, pair: bool, size: u32) -> Result<(Operand, i32)> {
     if !pair && raw & (1 << 24) != 0 {
         let immediate = (raw >> 10) & 4095;
         return Ok((Operand::Immediate(u64::from(immediate * size)), 0));
@@ -180,7 +184,8 @@ fn memory_offset(raw: u32, pair: bool, size: u32, rm: usize) -> Result<(Operand,
         let mode = (raw >> 10) & 3;
         ensure!(option & 2 != 0 && mode == 2, "invalid indexed load/store");
 
-        let shift = if raw & (1 << 12) != 0 { raw >> 30 } else { 0 };
+        let rm = ((raw >> 16) & 31) as usize;
+        let shift = if raw & (1 << 12) != 0 { size.ilog2() } else { 0 };
         return Ok((extend(rm, option, shift), 0));
     }
 
@@ -229,7 +234,20 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
 
     match raw {
         0xd4000002 => make(ZERO, ZERO, Op::Hypercall),
-        0xd503201f => make(ZERO, ZERO, Op::Nop),
+        // BTI is a hint on this CPU. Prefetch has no architectural data result.
+        0xd503201f | 0xd503241f | 0xd503245f | 0xd503249f | 0xd50324df => make(ZERO, ZERO, Op::Nop),
+        _ if raw & 0xffc00000 == 0xf9800000 || raw >> 24 == 0xd8 => make(ZERO, ZERO, Op::Nop),
+        _ if raw & 0x7fa00000 == 0x13800000 => {
+            ensure!(bit(22) == wide && amount < width, "invalid EXTR");
+            make(
+                zero(rd),
+                zero(rn),
+                Op::Extract {
+                    rm: zero(rm),
+                    amount,
+                },
+            )
+        }
         _ if raw & 0xffe0001f == 0xd4200000 => make(ZERO, ZERO, Op::Break),
         _ if raw & 0x7c000000 == 0x14000000 => branch(ZERO, Test::Always, signed(raw, 26), wide),
         _ if raw & 0x7e000000 == 0x34000000 => {
@@ -353,7 +371,7 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
             } else {
                 1 << (raw >> 30)
             };
-            let (offset, writeback) = memory_offset(raw, pair, size, rm)?;
+            let (offset, writeback) = memory_offset(raw, pair, size)?;
             let second = pair.then(|| zero(reg(10)));
 
             ensure!(

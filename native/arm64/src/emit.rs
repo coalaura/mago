@@ -175,6 +175,22 @@ impl Allocation {
 
                 return self.write(a, rd, rax);
             }
+            Op::Extract { rm, amount } => {
+                self.read(a, rax, rm)?;
+                if amount != 0 {
+                    let rotate = rn == rm;
+                    if !rotate {
+                        self.read(a, r10, rn)?;
+                    }
+
+                    match (rotate, wide) {
+                        (true, true) => a.ror(rax, amount)?,
+                        (true, false) => a.ror(eax, amount)?,
+                        (false, true) => a.shrd(rax, r10, amount)?,
+                        (false, false) => a.shrd(eax, r10d, amount)?,
+                    }
+                }
+            }
             Op::BitField {
                 right,
                 left,

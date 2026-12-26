@@ -47,7 +47,8 @@ impl Vp {
             return Ok(());
         }
 
-        let user_accessible = matches!(raw, 0xda10 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807);
+        let user_accessible = matches!(reg, Reg::FPCR | Reg::FPSR)
+            || matches!(raw, 0xda10 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807);
         ensure!(!self.user() || user_accessible, "privileged system register in user mode");
 
         if write {
@@ -126,7 +127,7 @@ impl Vp {
                 Reg::ESR_EL1 => self.esr,
                 Reg::FAR_EL1 => self.far,
                 Reg::MPIDR_EL1 => 0x80000000,
-                Reg::ID_AA64PFR0_EL1 => 0x1ff0011, // EL0/1 A64, no FP or SIMD, GIC
+                Reg::ID_AA64PFR0_EL1 => 0x1000011, // EL0/1 A64, FP, AdvSIMD and GIC
                 Reg::ID_AA64MMFR0_EL1 => 0x0f100005, // 48-bit PA, 4K + 16K
                 Reg::ID_AA64DFR0_EL1 => 0x103006,
                 Reg::CTR_EL0 => 0x8444c004,

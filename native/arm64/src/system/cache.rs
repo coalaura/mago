@@ -9,8 +9,9 @@ use anyhow::{Result, ensure};
 use guestmem::GuestMemory;
 use iced_x86::code_asm::*;
 use memmap2::Mmap;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 use std::mem::offset_of;
+use std::time::{Duration, Instant};
 
 const LINES: usize = 256;
 const LINKS: usize = 4096;
@@ -43,11 +44,21 @@ struct Tables {
     returns: [Slot; RETURNS],
 }
 
+// Every block stops at the physical page boundary. Aliases share a
+// lifetime but need distinct code because branches and ADR depend on PC.
+#[derive(Default)]
+struct CodePage {
+    blocks: HashMap<u64, Mmap>,
+    last_used: u64,
+}
+
 #[derive(Default)]
 pub struct Cache {
-    blocks: HashMap<(u64, u64), Mmap>,
-    executable_pages: HashSet<u64>,
+    pages: HashMap<u64, CodePage>,
+    resident: usize,
     pub compiled: u64,
+    pub translation: Duration,
+    pub evicted: usize,
     tables: Box<Tables>,
 }
 
@@ -85,21 +96,36 @@ impl Cache {
 
     pub fn written(&mut self, pa: u64) -> bool {
         let page = pa / PAGE;
-        if !self.executable_pages.remove(&page) {
+        let Some(code) = self.pages.remove(&page) else {
             return false;
-        }
+        };
+        self.flush();
+        self.resident -= code.blocks.len();
+        true
+    }
+
+    // Sample recency on link misses only. Reclaim cold pages in batches so
+    // we don't flush links or recompile the entire kernel at the limit.
+    fn reclaim(&mut self, target: usize) {
+        let mut pages: Vec<_> = self.pages.iter().map(|(&page, code)| (code.last_used, page)).collect();
+        pages.sort_unstable();
 
         self.flush();
-        self.blocks.retain(|&(_, addr), _| addr / PAGE != page);
-        true
+        for (_, page) in pages {
+            if self.resident <= target {
+                break;
+            }
+
+            let count = self.pages.remove(&page).unwrap().blocks.len();
+            self.resident -= count;
+            self.evicted += count;
+        }
     }
 
     pub fn fill(&mut self, va: u64, pa: u64, access: Access) {
         let table = match access {
             Access::Read => &mut self.tables.load,
-            Access::Write if !self.executable_pages.contains(&(pa / PAGE)) => {
-                &mut self.tables.store
-            }
+            Access::Write if !self.pages.contains_key(&(pa / PAGE)) => &mut self.tables.store,
             _ => return,
         };
         table[(va / PAGE) as usize % LINES] = Slot {
@@ -130,22 +156,30 @@ impl Cache {
             Err(fault) => return Ok(Stop::Fault(fault)),
         };
 
-        if self.blocks.len() >= LIMIT {
-            self.flush();
-            self.blocks.clear();
-            self.executable_pages.clear();
+        let page = pa / PAGE;
+        if self.resident >= LIMIT {
+            let cached = self.pages.get(&page).is_some_and(|code| code.blocks.contains_key(&pc));
+            if !cached {
+                self.reclaim(LIMIT * 3 / 4);
+            }
         }
 
-        let block = match self.blocks.entry((pc, pa)) {
+        let code_page = self.pages.entry(page).or_insert_with(|| {
+            // A writable alias might predate the first fetch on this page.
+            self.tables.store.fill(EMPTY);
+            CodePage::default()
+        });
+        code_page.last_used = self.compiled;
+
+        let block = match code_page.blocks.entry(pc) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                if self.executable_pages.insert(pa / PAGE) {
-                    // Invalidate all writable aliases, including those installed
-                    // before the first instruction fetch on this physical page.
-                    self.tables.store.fill(EMPTY);
-                }
+                let start = Instant::now();
+                let block = compile(ram, pc, pa)?;
+                self.translation += start.elapsed();
                 self.compiled += 1;
-                entry.insert(compile(ram, pc, pa)?)
+                self.resident += 1;
+                entry.insert(block)
             }
         };
 
@@ -402,6 +436,28 @@ mod tests {
             assert_eq!(ram.read_plain::<u32>(last - BASE).unwrap(), 0);
             cache.fill(last, last, Access::Write);
         }
+    }
+
+    #[test]
+    fn reclaim_unlinks_cold_pages_and_keeps_recent_code() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cache = Cache::default();
+        let mut frame = Frame::default();
+
+        for page in [0, 1, 2, 0] {
+            frame.pc = BASE + page * PAGE;
+            ram.write_plain(page * PAGE, &BRK).unwrap();
+            cache.flush();
+            cache.run(&mut frame, &Mmu::default(), &ram, false, 8).unwrap();
+        }
+
+        cache.reclaim(2);
+        assert_eq!((cache.resident, cache.evicted, cache.compiled), (2, 1, 3));
+        assert!(cache.tables.links.iter().all(|slot| slot.tag == EMPTY.tag));
+        assert!(!cache.written(BASE + PAGE));
+        assert!(cache.written(BASE));
+        assert!(cache.written(BASE + 2 * PAGE));
+        assert_eq!(cache.resident, 0);
     }
 
     #[test]

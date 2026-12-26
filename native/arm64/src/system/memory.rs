@@ -1,5 +1,5 @@
 use super::{Access, BASE, Fault, GICD, GICD_SIZE, GICR, GICR_SIZE, PAGE, Vp, is_ram};
-use crate::decode::{Op, Operand, ZERO, decode};
+use crate::decode::{Memory, Op, Operand, ZERO, decode, memory_offset};
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
 use guestmem::GuestMemory;
@@ -14,6 +14,30 @@ struct Transfer {
     pair: Option<usize>,
     writeback: i32,
     exclusive: bool,
+}
+
+fn simd_memory(word: u32) -> Result<Memory> {
+    let pair = word & 0x3e000000 == 0x2c000000;
+    ensure!(pair || word & 0x3e000000 == 0x3c000000, "unsupported SIMD transfer");
+
+    // Pairs start at 32 bits. Single transfers use bit 23 for the 128-bit form.
+    let scale = if pair {
+        2 + (word >> 30)
+    } else {
+        (word >> 30) | ((word >> 21) & 4)
+    };
+    ensure!(scale <= 4, "reserved SIMD size");
+
+    let size = 1 << scale;
+    let (offset, writeback) = memory_offset(word, pair, size)?;
+    Ok(Memory {
+        load: word & (1 << 22) != 0,
+        signed: false,
+        size,
+        offset,
+        writeback,
+        pair: pair.then_some((word >> 10 & 31) as usize),
+    })
 }
 
 impl Vp {
@@ -66,9 +90,14 @@ impl Vp {
             return Ok(None);
         }
 
-        let inst = decode(w, self.frame.pc)?;
-        let Op::Memory(mem) = inst.op else {
-            bail!("unsupported transfer")
+        let (mem, wide) = if w & (1 << 26) != 0 {
+            (simd_memory(w)?, false)
+        } else {
+            let inst = decode(w, self.frame.pc)?;
+            let Op::Memory(mem) = inst.op else {
+                bail!("unsupported transfer")
+            };
+            (mem, inst.wide)
         };
 
         let offset = match mem.offset {
@@ -96,7 +125,7 @@ impl Vp {
             len: mem.size as usize,
             load: mem.load,
             signed: mem.signed,
-            wide: inst.wide,
+            wide,
             pair: mem.pair,
             writeback: mem.writeback,
             exclusive: false,
@@ -174,13 +203,19 @@ impl Vp {
             }
         }
 
-        let mut buf = [0u8; 16];
+        let vector = w & (1 << 26) != 0;
+        let mut buf = [0u8; 32];
         let regs = [Some(w & 31), transfer.pair.map(|reg| (reg as u32).min(31))];
         if !transfer.load {
             self.exclusive = None;
 
             for (dst, reg) in buf.chunks_mut(transfer.len).zip(regs.into_iter().flatten()) {
-                dst.copy_from_slice(&self.read(reg).to_le_bytes()[..transfer.len]);
+                let value = if vector {
+                    self.vectors[reg as usize]
+                } else {
+                    u128::from(self.read(reg))
+                };
+                dst.copy_from_slice(&value.to_le_bytes()[..transfer.len]);
             }
         }
 
@@ -202,6 +237,13 @@ impl Vp {
 
         if transfer.load {
             for (src, reg) in buf.chunks(transfer.len).zip(regs.into_iter().flatten()) {
+                if vector {
+                    let mut value = [0; 16];
+                    value[..transfer.len].copy_from_slice(src);
+                    self.vectors[reg as usize] = u128::from_le_bytes(value);
+                    continue;
+                }
+
                 let mut value = [0; 8];
                 if transfer.signed && src[transfer.len - 1] & 128 != 0 {
                     value.fill(255);

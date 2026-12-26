@@ -63,6 +63,10 @@ func runARM64(ctx context.Context, opts options) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
+	if opts.kernel != "" {
+		cmd.Stdin = os.Stdin
+	}
+
 	prepareChild(cmd)
 
 	err = cmd.Run()

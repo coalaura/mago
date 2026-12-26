@@ -44,7 +44,7 @@ const GREETING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/greeting.bin")
 
 enum Guest<'a> {
     Benchmark { image: &'a [u8], budget: u64 },
-    System(system::Boot),
+    System(Box<system::Vp>),
 }
 
 pub struct Measurement {
@@ -159,17 +159,15 @@ async fn machine(driver: DefaultDriver, ram: GuestMemory, guest: Guest<'_>) -> R
         .await?
         .chipset_builder;
 
-    let live = matches!(&guest, Guest::System(boot) if boot.linux);
-    let console = system::Console::new(live);
+    let (live, irq) = match &guest {
+        Guest::System(vp) => (vp.live(), vp.serial_irq()),
+        Guest::Benchmark { .. } => (false, LineInterrupt::detached()),
+    };
+    let console = system::Console::new(live)?;
     let (serial, output) = detachable(Connected::new(AllowStdIo::new(console)));
     let uart = builder.arc_mutex_device("pl011").try_add(|_| {
-        SerialPl011::new(
-            "console".into(),
-            UART,
-            LineInterrupt::detached(),
-            Box::new(serial),
-            None,
-        )
+        SerialPl011::new("console".into(), UART, irq, Box::new(serial), None)
+            .map(SerialPl011::with_rts_flow_control)
     })?;
 
     let (chipset, _devices) = builder.build()?;
@@ -178,8 +176,7 @@ async fn machine(driver: DefaultDriver, ram: GuestMemory, guest: Guest<'_>) -> R
 
     let (image, budget) = match guest {
         Guest::Benchmark { image, budget } => (image, budget),
-        Guest::System(boot) => {
-            let mut vp = system::Vp::new(boot)?;
+        Guest::System(mut vp) => {
             units.start().await;
             let outcome = vp.run(&ram, &cpu_io, poll_uart);
             poll_uart();

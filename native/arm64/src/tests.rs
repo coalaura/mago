@@ -237,3 +237,33 @@ fn signed_loads_extend_to_the_destination_width() {
         [u64::MAX, u32::MAX as u64, 0xffff_ffff_8000_ffff]
     );
 }
+
+#[test]
+fn extract_and_rotate_preserve_flags() {
+    for width in [32, 64] {
+        let opcode = if width == 64 { 0x93c00000 } else { 0x13800000 };
+        let mask = u64::MAX >> (64 - width);
+
+        for amount in 0..width {
+            for rm in [1, 2, 31] {
+                let mut state = Frame {
+                    nzcv: [1, 0, 1, 1],
+                    ..Default::default()
+                };
+                state.x[1] = 0xff013589cc789d6a;
+                state.x[2] = 0x713479ab87120954;
+
+                let low = if rm == 31 { 0 } else { state.x[rm as usize] & mask };
+                let pair = (u128::from(state.x[1]) << width) | u128::from(low);
+                let word = opcode | rm << 16 | amount << 10 | 0x21;
+                run(&[word, HVC], &mut state);
+                assert_eq!(state.x[1], (pair >> amount) as u64 & mask);
+                assert_eq!(state.nzcv, [1, 0, 1, 1]);
+            }
+        }
+    }
+
+    for bad in [0x13c00000, 0x13808000, 0x93800000] {
+        assert!(crate::decode::decode(bad, 0).is_err());
+    }
+}

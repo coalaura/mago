@@ -86,7 +86,11 @@ func pinImage(path string, temporary bool) (*os.File, string, error) {
 }
 
 func prepareChild(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	// A guest reading the terminal must stay in the foreground process group.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   cmd.Stdin != os.Stdin,
+		Pdeathsig: syscall.SIGKILL,
+	}
 }
 
 func bindChild(cmd *exec.Cmd) (func(), error) {

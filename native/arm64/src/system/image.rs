@@ -1,3 +1,4 @@
+use super::console::UART_SPI;
 use super::{BASE, GICD, GICD_SIZE, GICR, GICR_SIZE, HZ, SIZE};
 use crate::UART;
 use anyhow::{Context, Result, ensure};
@@ -155,7 +156,7 @@ fn tree(buf: &mut [u8], initrd: Option<(u64, u64)>) -> Result<usize> {
         .start_node("serial@9000000")?
         .add_str_array(compatible, &["arm,pl011", "arm,primecell"])?
         .add_u64_array(reg, &[UART, 4096])?
-        .add_u32_array(interrupts, &[0, 1, 4])?
+        .add_u32_array(interrupts, &[0, UART_SPI, 4])?
         .add_u32_array(clocks, &[2, 2])?
         .add_str_array(names, &["uartclk", "apb_pclk"])?
         .end_node()?
