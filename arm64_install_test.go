@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/x509"
 	"encoding/asn1"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -361,6 +363,84 @@ func TestDFUTicket(t *testing.T) {
 	_, _, err = session.policyRequest(args)
 	if err == nil {
 		t.Fatal("missing recovery UUID")
+	}
+}
+
+func TestSigningClient(t *testing.T) {
+	client, err := newSigningClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !roots.AppendCertsFromPEM(appleRootPEM) {
+		t.Fatal("invalid Apple root")
+	}
+
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected signing transport %T", client.Transport)
+	}
+
+	if transport == http.DefaultTransport || transport == mediaClient().Transport {
+		t.Fatal("signing trust shared with other downloads")
+	}
+
+	config := transport.TLSClientConfig
+	if config == nil || config.InsecureSkipVerify || config.ServerName != "" || !roots.Equal(config.RootCAs) {
+		t.Fatal("expected system and Apple roots with normal hostname verification")
+	}
+
+	client.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != signingURL {
+			t.Fatal("followed signing redirect")
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": {"https://example.org/"}},
+			Body:       http.NoBody,
+		}, nil
+	})
+
+	_, err = requestTicket(t.Context(), client, dict{})
+	if err == nil || !strings.Contains(err.Error(), "307") {
+		t.Fatal("unexpected signing redirect handling", err)
+	}
+}
+
+func TestSigningTLS(t *testing.T) {
+	var handshakeErr error
+
+	transport := restoreTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodHead || req.URL.String() != signingURL || req.Body != nil {
+			t.Fatal("unexpected signing preflight")
+		}
+
+		if handshakeErr != nil {
+			return nil, handshakeErr
+		}
+
+		return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: http.NoBody}, nil
+	})
+
+	client := &http.Client{Transport: transport}
+
+	err := checkSigningTLS(t.Context(), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handshakeErr = x509.UnknownAuthorityError{}
+	err = checkSigningTLS(t.Context(), client)
+
+	_, ok := errors.AsType[x509.UnknownAuthorityError](err)
+	if !ok {
+		t.Fatal("lost TLS failure", err)
 	}
 }
 

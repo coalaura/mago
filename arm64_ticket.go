@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	_ "embed"
 	"encoding/asn1"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +21,12 @@ import (
 	"howett.net/plist"
 )
 
-const ticketResponseLimit = 4 << 20
+const (
+	signingHost         = "gs.apple.com"
+	signingURL          = "https://" + signingHost + "/TSS/controller?action=2"
+	ticketResponseLimit = 4 << 20
+	appleRootSHA        = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
+)
 
 // DFU and the restore OS use the same private VM identity. Nonces and
 // personalized tickets only live for this attempt.
@@ -28,6 +37,11 @@ type firmwareNonces struct {
 type ticketResponse struct {
 	ApImg4Ticket []byte
 }
+
+// Apple Root CA: https://www.apple.com/appleca/AppleIncRootCertificate.cer
+//
+//go:embed assets/apple-root-ca.pem
+var appleRootPEM []byte
 
 func (session *restoreSession) ticketIdentity() (dict, error) {
 	identity := session.media.erase
@@ -168,9 +182,7 @@ func (session *restoreSession) ticket(recovery bool) ([]byte, error) {
 		log.Subln("Requesting a personalized Image4 ticket from Apple")
 	}
 
-	client := mediaClient()
-
-	ticket, err := requestTicket(session.ctx, client, data)
+	ticket, err := requestTicket(session.ctx, session.signing, data)
 	if err != nil {
 		return nil, fmt.Errorf("request to Apple signing service: %w", err)
 	}
@@ -247,13 +259,66 @@ func productionRule(conditions dict) bool {
 	return len(conditions) > 0
 }
 
+// Windows may lack the Apple root. Trust it only for the signing host
+// and keep the system roots and proxy settings for the ticket client.
+func newSigningClient() (*http.Client, error) {
+	block, _ := pem.Decode(appleRootPEM)
+	if block == nil || digest(block.Bytes) != appleRootSHA {
+		return nil, errors.New("invalid embedded Apple root certificate")
+	}
+
+	root, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, err
+	}
+
+	roots.AddCertWithConstraint(root, func(chain []*x509.Certificate) error {
+		return chain[0].VerifyHostname(signingHost)
+	})
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+
+	client := mediaClient()
+	client.Transport = transport
+
+	return client, nil
+}
+
+// Check the TLS connection before creating install disks. The controller
+// handles POST, so even a 405 for HEAD confirms the handshake.
+func checkSigningTLS(ctx context.Context, client *http.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, signingURL, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+
+	resp.Body.Close()
+	debug("VMApple | TLS verified for %s (HEAD %d)", signingHost, resp.StatusCode)
+
+	return nil
+}
+
 func requestTicket(ctx context.Context, client *http.Client, data dict) ([]byte, error) {
 	body, err := plist.Marshal(data, plist.XMLFormat)
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://gs.apple.com/TSS/controller?action=2", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, signingURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

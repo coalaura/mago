@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -49,12 +50,27 @@ func runARM64(ctx context.Context, opts options) error {
 			return err
 		}
 
-		var media *restoreMedia
+		var (
+			media   *restoreMedia
+			signing *http.Client
+		)
 
 		if opts.install {
 			media, err = loadRestoreMedia(ctx, opts.restore)
 			if err != nil {
 				return fmt.Errorf("restore manifest: %w", err)
+			}
+
+			signing, err = newSigningClient()
+			if err != nil {
+				return fmt.Errorf("creating Apple signing client: %w", err)
+			}
+
+			defer signing.CloseIdleConnections()
+
+			err = checkSigningTLS(ctx, signing)
+			if err != nil {
+				return fmt.Errorf("connecting to Apple signing service: %w", err)
 			}
 		}
 
@@ -65,7 +81,7 @@ func runARM64(ctx context.Context, opts options) error {
 
 		defer machine.Close()
 
-		session, err = newRestoreSession(machine.dir, media)
+		session, err = newRestoreSession(machine.dir, media, signing)
 		if err != nil {
 			return err
 		}

@@ -221,7 +221,7 @@ func (session *restoreSession) recoveryPolicy(args dict) (dict, error) {
 		return nil, err
 	}
 
-	ticket, err := requestTicket(session.ctx, mediaClient(), req)
+	ticket, err := requestTicket(session.ctx, session.signing, req)
 	if err != nil {
 		return nil, fmt.Errorf("recovery policy signing: %w", err)
 	}

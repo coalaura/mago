@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -40,6 +41,7 @@ type restoreSession struct {
 	ctx                          context.Context
 	ecid                         uint64
 	nonces                       firmwareNonces
+	signing                      *http.Client
 	systemTicket, recoveryTicket []byte
 	serial                       string
 	media                        *restoreMedia
@@ -328,7 +330,7 @@ func selectIdentities(identities []dict) (*restoreMedia, error) {
 	return media, nil
 }
 
-func newRestoreSession(dir string, media *restoreMedia) (*restoreSession, error) {
+func newRestoreSession(dir string, media *restoreMedia, signing *http.Client) (*restoreSession, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "ecid"))
 	if err != nil {
 		return nil, err
@@ -340,9 +342,10 @@ func newRestoreSession(dir string, media *restoreMedia) (*restoreSession, error)
 	}
 
 	return &restoreSession{
-		ecid:   ecid,
-		serial: fmt.Sprintf("VM%010X", ecid&0xffffffffff),
-		media:  media,
+		ecid:    ecid,
+		serial:  fmt.Sprintf("VM%010X", ecid&0xffffffffff),
+		media:   media,
+		signing: signing,
 	}, nil
 }
 
