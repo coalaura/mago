@@ -2,16 +2,25 @@
 //! Keep the guest register file separate from host FP and SIMD state.
 use super::Vp;
 use anyhow::{Result, bail, ensure};
-use std::cmp::Ordering;
-use std::ops::{Add, Div, Mul, Sub};
+
+mod float;
+mod fp;
+mod integer;
 
 const CPACR_EL1: u32 = 0xc082;
 const FPCR: u32 = 0xda20;
 const FPSR: u32 = 0xda21;
+const FPCR_FZ16: u64 = 1 << 19;
 const FPCR_FZ: u64 = 1 << 24;
+const FPCR_DN: u64 = 1 << 25;
+const FPCR_AHP: u64 = 1 << 26;
 const FPSR_IOC: u64 = 1;
+const FPSR_DZC: u64 = 1 << 1;
+const FPSR_OFC: u64 = 1 << 2;
+const FPSR_UFC: u64 = 1 << 3;
 const FPSR_IXC: u64 = 1 << 4;
 const FPSR_IDC: u64 = 1 << 7;
+const FPSR_QC: u64 = 1 << 27;
 
 // AESE/AESD apply the round key before substitution. AES-NI applies it
 // last, so use a zero key there. AESMC only needs the mixing operation.
@@ -85,6 +94,15 @@ fn repeat(value: u128, bits: u32) -> u128 {
     (value & mask) * (u128::MAX / mask)
 }
 
+// Narrowing instructions with the "2" suffix preserve the low half of Rd.
+fn write_half(dst: u128, value: u128, high: bool) -> u128 {
+    if high {
+        (value << 64) | (dst & u128::from(u64::MAX))
+    } else {
+        value
+    }
+}
+
 fn rotate_lanes_right(value: u128, amount: u32) -> u128 {
     let low = (value as u64).rotate_right(amount);
     let high = ((value >> 64) as u64).rotate_right(amount);
@@ -109,69 +127,6 @@ fn fp_immediate(imm: u32) -> f64 {
     let sign = u64::from(imm >> 7) << 63;
     let exponent = u64::from(((imm >> 4) ^ 4) & 7) + 1020;
     f64::from_bits(sign | exponent << 52 | u64::from(imm & 15) << 48)
-}
-
-fn fp_scalar(bits: u128, double: bool) -> f64 {
-    if double {
-        f64::from_bits(bits as u64)
-    } else {
-        f32::from_bits(bits as u32) as f64
-    }
-}
-
-fn fp_from_gpr(word: u32, source: u64) -> u128 {
-    let wide = word >> 31 != 0;
-    let unsigned = word & (1 << 16) != 0;
-    let double = word & (1 << 22) != 0;
-    let signed_value = if wide { source as i64 } else { source as i32 as i64 };
-    let unsigned_value = if wide { source } else { source as u32 as u64 };
-
-    // Converting an X register through f64 can round twice for an S destination.
-    match (unsigned, double) {
-        (false, false) => (signed_value as f32).to_bits().into(),
-        (false, true) => (signed_value as f64).to_bits().into(),
-        (true, false) => (unsigned_value as f32).to_bits().into(),
-        (true, true) => (unsigned_value as f64).to_bits().into(),
-    }
-}
-
-fn fp_to_int_lane(value: f64, round: fn(f64) -> f64, wide: bool, unsigned: bool) -> (u64, u64) {
-    let rounded = round(value);
-
-    // Neither i64::MAX nor u64::MAX is exact in f64. Use an exclusive power-of-two bound.
-    let bits = if wide { 64 } else { 32 };
-    let magnitude_bits = if unsigned { bits } else { bits - 1 };
-    let upper = (1u128 << magnitude_bits) as f64;
-    let lower = if unsigned { 0.0 } else { -upper };
-    let flags = if !(lower..upper).contains(&rounded) {
-        FPSR_IOC // Includes NaN.
-    } else if rounded != value {
-        FPSR_IXC
-    } else {
-        0
-    };
-
-    // Rust's saturating casts map NaN to zero. W writes zero-extend.
-    let integer = match (wide, unsigned) {
-        (false, false) => rounded as i32 as u32 as u64,
-        (false, true) => rounded as u32 as u64,
-        (true, false) => rounded as i64 as u64,
-        (true, true) => rounded as u64,
-    };
-
-    (integer, flags)
-}
-
-fn fp_arithmetic<T>(op: u32, left: T, right: T) -> T
-where
-    T: Mul<Output = T> + Div<Output = T> + Add<Output = T> + Sub<Output = T>,
-{
-    match op {
-        0 => left * right,
-        1 => left / right,
-        2 => left + right,
-        _ => left - right,
-    }
 }
 
 // MOVI / MVNI. The .2d encoding expands each bit to a byte.
@@ -208,102 +163,35 @@ fn vector_immediate(word: u32) -> Result<u128> {
 }
 
 impl Vp {
-    fn check_fp_rounding(&self) -> Result<()> {
-        let fpcr = self.regs.get(&FPCR).copied().unwrap_or(0);
-        ensure!(fpcr & (3 << 22) == 0, "unsupported FP rounding mode");
-        Ok(())
-    }
-
     pub(super) fn fp_enabled(&self) -> bool {
         let fpen = self.regs.get(&CPACR_EL1).copied().unwrap_or(0) >> 20 & 3;
         fpen == 3 || (fpen == 1 && !self.user())
     }
 
-    // Unscaled S/D conversions select rounding in the opcode, independently of FPCR.RMode.
-    fn try_fp_to_int(&mut self, word: u32, source: u128) -> Result<bool> {
-        let gpr = word & 0x7f000000 == 0x1e000000;
-        let op = word & if gpr { 0x7fbefc00 } else { 0x8fbffc00 };
-        let round: fn(f64) -> f64 = match op {
-            0x1e200000 | 0x0e21a800 => f64::round_ties_even, // FCVTNS/NU
-            0x1e240000 | 0x0e21c800 => f64::round,           // FCVTAS/AU
-            0x1e280000 | 0x0ea1a800 => f64::ceil,            // FCVTPS/PU
-            0x1e300000 | 0x0e21b800 => f64::floor,           // FCVTMS/MU
-            0x1e380000 | 0x0ea1b800 => f64::trunc,           // FCVTZS/ZU
-            _ => return Ok(false),
-        };
-
-        let double = word & (1 << 22) != 0;
-        let bits = if double { 64 } else { 32 };
-        let (wide, unsigned, lanes) = if gpr {
-            (word >> 31 != 0, word & (1 << 16) != 0, 1)
-        } else {
-            let q = word & (1 << 30) != 0;
-            let scalar = word & (1 << 28) != 0;
-            ensure!(q || (!scalar && !double), "reserved FCVT size");
-
-            let width = if q { 128 } else { 64 };
-            let lanes = if scalar { 1 } else { width / bits };
-            (double, word & (1 << 29) != 0, lanes)
-        };
-
-        let fpcr = self.regs.get(&FPCR).copied().unwrap_or(0);
-        let min_normal = if double {
-            f64::MIN_POSITIVE
-        } else {
-            f64::from(f32::MIN_POSITIVE)
-        };
-
-        let mut flags = 0;
-        let mut result = 0u128;
-        for lane in 0..lanes {
-            let shift = lane * bits;
-            let mut value = fp_scalar(source >> shift, double);
-            if fpcr & FPCR_FZ != 0 && value != 0.0 && value.abs() < min_normal {
-                flags |= FPSR_IDC;
-                value = 0.0;
-            }
-
-            let (integer, lane_flags) = fp_to_int_lane(value, round, wide, unsigned);
-            flags |= lane_flags;
-            result |= u128::from(integer) << shift;
-        }
-
-        if flags != 0 {
-            // FPCR exception enables sit eight bits above the corresponding FPSR flags.
-            ensure!(fpcr & (flags << 8) == 0, "unsupported enabled FP conversion exception");
-            *self.regs.entry(FPSR).or_default() |= flags;
-        }
-
-        let rd = word & 31;
-        if gpr {
-            self.write(rd, result as u64);
-        } else {
-            self.vectors[rd as usize] = result;
-        }
-
-        Ok(true)
-    }
-
     pub(super) fn simd(&mut self, w: u32) -> Result<()> {
+        ensure!(
+            !matches!(w >> 24, 0x3e | 0x3f),
+            "reserved FP/SIMD encoding {w:#010x}"
+        );
         let rd = w & 31;
         let rn = w >> 5 & 31;
         let a = self.vectors[rn as usize];
-        if self.try_fp_to_int(w, a)? {
-            return Ok(());
-        }
-
         let b = self.vectors[(w >> 16 & 31) as usize];
         let q = w >> 30 & 1 != 0;
-        let mask = if q { u128::MAX } else { u64::MAX as u128 };
 
+        // Scalar D compares and add/sub use the vector opcodes with one lane.
+        let scalar_d = w & 0xdfc00000 == 0x5ec00000;
+        let lane_op = if scalar_d { w & !(1 << 28) } else { w };
+        let lanes = if q && !scalar_d { 128 } else { 64 };
+        let mask = u128::MAX >> (128 - lanes);
         let bits = 8u32 << (w >> 22 & 3);
-        let lanes = if q { 128 } else { 64 };
         let narrow = (1u128 << bits) - 1;
         let sign = if w & (1 << 29) == 0 {
             1u128 << (bits - 1)
         } else {
             0
         };
+
         let value = match w & 0xfffffc00 {
             _ if w & 0x9f3efc00 == 0x0e30a800 => {
                 // SMINV / SMAXV / UMINV / UMAXV
@@ -317,7 +205,7 @@ impl Vp {
                 out
             }
             _ if matches!(
-                w & 0xbf20fc00,
+                lane_op & 0xbf20fc00,
                 0x0e203400 | 0x0e203c00 | 0x2e203400 | 0x2e203c00 | 0x2e208c00 | 0x0e208c00
             ) =>
             {
@@ -340,7 +228,7 @@ impl Vp {
                 out
             }
             _ if matches!(
-                w & 0xbf3ffc00,
+                lane_op & 0xbf3ffc00,
                 0x0e209800 | 0x0e20a800 | 0x0e208800 | 0x2e208800 | 0x2e209800
             ) =>
             {
@@ -350,7 +238,7 @@ impl Vp {
                 for i in 0..lanes / bits {
                     let x = (a >> (i * bits)) & narrow;
                     let negative = x & (1 << (bits - 1)) != 0;
-                    let matches = match w & 0xbf3ffc00 {
+                    let matches = match lane_op & 0xbf3ffc00 {
                         0x0e209800 => x == 0,
                         0x0e20a800 => negative,
                         0x0e208800 => !negative && x != 0,
@@ -410,22 +298,6 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0xbf80fc00 == 0x0f008400 && w & 0x00780000 != 0 => {
-                // SHRN / SHRN2
-                let imm = (w >> 16) & 127;
-                ensure!(imm < 64, "invalid narrowing shift");
-                let width = 1 << imm.ilog2();
-                let mut out = 0;
-                for i in 0..64 / width {
-                    let x = a >> ((i + 1) * 2 * width - imm);
-                    out |= (x & ((1u128 << width) - 1)) << (i * width);
-                }
-                if q {
-                    out << 64 | self.vectors[rd as usize] & (u64::MAX as u128)
-                } else {
-                    out
-                }
-            }
             _ if w & 0xbfe0fc00 == 0x2e601c00 => {
                 let select = self.vectors[rd as usize];
                 ((a & select) | (b & !select)) & mask
@@ -461,15 +333,6 @@ impl Vp {
                 ((a & select) | (self.vectors[rd as usize] & !select)) & mask
             }
             0x5ef1b800 => u128::from((a as u64).wrapping_add((a >> 64) as u64)), // ADDP
-            _ if w & 0xbfc0f400 == 0x2f80a000 => {
-                // UMULL / UMULL2 with indexed 32-bit element
-                let index = (w >> 21 & 1) | (w >> 10 & 2);
-                let x = if q { a >> 64 } else { a };
-                let y = (b >> (32 * index)) & narrow;
-                let low = (x & narrow) * y;
-                let high = ((x >> 32) & narrow) * y;
-                low | (high << 64)
-            }
             _ if w & 0xbffffc00 == 0x2e200800 => {
                 let mut bytes = a.to_le_bytes();
                 for chunk in bytes.chunks_exact_mut(4) {
@@ -518,48 +381,6 @@ impl Vp {
             _ if w & 0xffe0ec00 == 0x5e004000 => {
                 sha256_rounds(w & (1 << 12) != 0, self.vectors[rd as usize], a, b)
             }
-            _ if w & 0x7fbefc00 == 0x1e220000 => {
-                // SCVTF / UCVTF from W/X to S/D.
-                self.check_fp_rounding()?;
-                fp_from_gpr(w, self.read(rn))
-            }
-            _ if matches!(w & 0xdffffc00, 0x5e21d800 | 0x0e21d800 | 0x4e21d800) => {
-                // SCVTF / UCVTF S, 2S, 4S. Scalar writes clear the upper lanes.
-                self.check_fp_rounding()?;
-                let unsigned = w & (1 << 29) != 0;
-                let convert = |lane: u32| {
-                    if unsigned {
-                        (lane as f32).to_bits()
-                    } else {
-                        (lane as i32 as f32).to_bits()
-                    }
-                };
-
-                if w & (1 << 28) != 0 {
-                    u128::from(convert(a as u32))
-                } else {
-                    pack(words(a).map(convert)) & mask
-                }
-            }
-            _ if matches!(w & 0xdffffc00, 0x5e61d800 | 0x4e61d800) => {
-                // SCVTF / UCVTF D, 2D. There is no 1D vector encoding.
-                self.check_fp_rounding()?;
-                let unsigned = w & (1 << 29) != 0;
-                let convert = |lane: u64| {
-                    if unsigned {
-                        (lane as f64).to_bits()
-                    } else {
-                        (lane as i64 as f64).to_bits()
-                    }
-                };
-
-                let low = u128::from(convert(a as u64));
-                if w & (1 << 28) != 0 {
-                    low
-                } else {
-                    low | (u128::from(convert((a >> 64) as u64)) << 64)
-                }
-            }
             _ if w & 0xffffcc00 == 0x4e284800 => {
                 aes_round(w >> 12 & 3, self.vectors[rd as usize], a)?
             }
@@ -581,33 +402,6 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0xbfe0fc00 == 0x2e809400 => {
-                // UDOT
-                let mut out = words(self.vectors[rd as usize]);
-                for i in 0..lanes / 8 {
-                    let x = (a >> (8 * i)) as u8 as u32;
-                    let y = (b >> (8 * i)) as u8 as u32;
-                    let accum = &mut out[i as usize / 4];
-                    *accum = accum.wrapping_add(x * y);
-                }
-                pack(out) & mask
-            }
-            _ if w & 0xbf3fbc00 == 0x2e202800 => {
-                // UADDLP / UADALP
-                ensure!(bits < 64, "invalid pairwise sum");
-                let acc = if w & (1 << 14) != 0 {
-                    self.vectors[rd as usize]
-                } else {
-                    0
-                };
-                let field = (1u128 << (2 * bits)) - 1;
-                let mut out = 0;
-                for i in (0..lanes).step_by(2 * bits as usize) {
-                    let pair = ((a >> i) & narrow) + ((a >> (i + bits)) & narrow);
-                    out |= ((pair + ((acc >> i) & field)) & field) << i;
-                }
-                out
-            }
             _ if matches!(w & 0xbf20fc00, 0x0e209c00 | 0x0e209400 | 0x2e209400) => {
                 // MUL / MLA / MLS. Only the low half of each product survives.
                 ensure!(bits < 64, "invalid multiply width");
@@ -626,31 +420,6 @@ impl Vp {
                 }
                 out
             }
-            _ if matches!(
-                w & 0xbf20fc00,
-                0x2e20c000 | 0x2e208000 | 0x2e20a000 | 0x2e201000
-            ) =>
-            {
-                // UMULL, UMLAL, UMLSL, UADDW and high-half variants
-                ensure!(bits < 64, "invalid widening multiply width");
-                let start = if q { 64 } else { 0 };
-                let wide = (1u128 << (2 * bits)) - 1;
-                let mut out = 0;
-                for i in (0..64).step_by(bits as usize) {
-                    let x = (a >> (i + start)) & narrow;
-                    let y = (b >> (i + start)) & narrow;
-                    let acc = (self.vectors[rd as usize] >> (2 * i)) & wide;
-                    let result = match w >> 12 & 15 {
-                        1 => ((a >> (2 * i)) & wide) + y,
-                        8 => acc + x * y,
-                        10 => acc.wrapping_sub(x * y),
-                        _ => x * y,
-                    };
-                    out |= (result & wide) << (i * 2);
-                }
-                out
-            }
-            // Scalar FNEG and FABS only change the sign bit.
             0x1e614000 => (a ^ (1u128 << 63)) & u64::MAX as u128,
             0x1e214000 => (a ^ (1u128 << 31)) & u32::MAX as u128,
             0x1e60c000 => a & i64::MAX as u128,
@@ -698,82 +467,6 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0xffa0fc07 == 0x1e202000 => {
-                // FCMP/FCMPE, including the zero form.
-                let double = w & 0x400000 != 0;
-                let left = fp_scalar(a, double);
-                let right = if w & 8 == 0 {
-                    fp_scalar(b, double)
-                } else {
-                    ensure!(w & 0x1f0000 == 0, "reserved FCMP immediate");
-                    0.0
-                };
-                self.frame.nzcv = match left.partial_cmp(&right) {
-                    Some(Ordering::Less) => [1, 0, 0, 0],
-                    Some(Ordering::Equal) => [0, 1, 1, 0],
-                    Some(Ordering::Greater) => [0, 0, 1, 0],
-                    None => [0, 0, 1, 1],
-                };
-                return Ok(());
-            }
-            _ if w & 0xffa00c00 == 0x1e200c00 => {
-                // FCSEL
-                let v = if super::scalar::condition(self.frame.nzcv, w >> 12 & 15) {
-                    a
-                } else {
-                    b
-                };
-                if w & 0x400000 != 0 {
-                    v as u64 as u128
-                } else {
-                    v as u32 as u128
-                }
-            }
-            _ if w & 0xff200000 == 0x1f000000 => {
-                // FMADD, FMSUB and the negated forms round once.
-                self.check_fp_rounding()?;
-                let acc = self.vectors[(w >> 10 & 31) as usize];
-                let negate = w & 0x800000 != 0;
-                let subtract = (w & 0x8000 != 0) ^ negate;
-                if w & 0x400000 != 0 {
-                    let x = f64::from_bits(a as u64);
-                    let z = f64::from_bits(acc as u64);
-                    (if subtract { -x } else { x })
-                        .mul_add(f64::from_bits(b as u64), if negate { -z } else { z })
-                        .to_bits()
-                        .into()
-                } else {
-                    let x = f32::from_bits(a as u32);
-                    let z = f32::from_bits(acc as u32);
-                    (if subtract { -x } else { x })
-                        .mul_add(f32::from_bits(b as u32), if negate { -z } else { z })
-                        .to_bits()
-                        .into()
-                }
-            }
-            _ if w & 0xffbe7c00 == 0x1e244000 => {
-                // FRINTN, FRINTP, FRINTM, FRINTZ
-                let double = w & 0x400000 != 0;
-                let x = fp_scalar(a, double);
-                let value = match w >> 15 & 3 {
-                    0 => x.round_ties_even(),
-                    1 => x.ceil(),
-                    2 => x.floor(),
-                    _ => x.trunc(),
-                };
-                if double {
-                    value.to_bits().into()
-                } else {
-                    (value as f32).to_bits().into()
-                }
-            }
-            _ if w & 0xbfc0f400 == 0x0f809000 => {
-                // FMUL by indexed S element.
-                self.check_fp_rounding()?;
-                let index = (w >> 21 & 1) | (w >> 10 & 2);
-                let factor = f32::from_bits((b >> (index * 32)) as u32);
-                pack(words(a).map(|x| (f32::from_bits(x) * factor).to_bits())) & mask
-            }
             // INS from a general-purpose register.
             _ if w & 0xffe0fc00 == 0x4e001c00 => {
                 let imm = w >> 16 & 31;
@@ -805,54 +498,6 @@ impl Vp {
                     low
                 }
             }
-            _ if w & 0xbf20fc00 == 0x2e204400 => {
-                // USHL uses the signed low byte in each lane.
-                let mut out = 0;
-                for i in 0..lanes / bits {
-                    let shift = (b >> (i * bits)) as i8;
-                    let v = (a >> (i * bits)) & narrow;
-                    if u32::from(shift.unsigned_abs()) < bits {
-                        let part = if shift < 0 {
-                            v >> shift.unsigned_abs()
-                        } else {
-                            v << shift
-                        };
-                        out |= (part & narrow) << (i * bits);
-                    }
-                }
-                out
-            }
-            _ if w & 0x00780000 != 0
-                && matches!(
-                    w & 0xbf80fc00,
-                    0x2f000400 | 0x0f000400 | 0x0f005400 | 0x2f001400 | 0x0f001400
-                ) =>
-            {
-                // USHR / SSHR / SHL / USRA / SSRA
-                let imm = w >> 16 & 127;
-                ensure!(imm >= 8, "invalid shift width");
-                let bits = 1 << imm.ilog2();
-                let field = (1u128 << bits) - 1;
-                let mut out = 0;
-                for i in 0..lanes / bits {
-                    let part = (a >> (i * bits)) & field;
-                    let shifted = if w & 0x20004000 == 0 {
-                        let signed = ((part << (128 - bits)) as i128) >> (128 - bits);
-                        (signed >> (2 * bits - imm)) as u128
-                    } else if w & (1 << 29) != 0 {
-                        part >> (2 * bits - imm)
-                    } else {
-                        part << (imm - bits)
-                    };
-                    let acc = if w & 0xf000 == 0x1000 {
-                        self.vectors[rd as usize] >> (i * bits)
-                    } else {
-                        0
-                    };
-                    out |= (shifted.wrapping_add(acc) & field) << (i * bits);
-                }
-                out
-            }
             _ if w & 0xbf3ffc00 == 0x0e200800 => {
                 // REV64 reverses elements within each 64-bit half.
                 ensure!(bits < 64, "invalid REV64 width");
@@ -865,16 +510,24 @@ impl Vp {
             _ if w & 0xbfe0fc00 == 0x0ee01c00 => (a | !b) & mask, // ORN
             _ if w & 0xbfe0fc00 == 0x0e601c00 => (a & !b) & mask,
             _ if w & 0xbffffc00 == 0x2e205800 => !a & mask,
-            _ if w & 0xbfe09c00 == 0x0e000000 => {
-                // TBL
+            _ if w & 0xbfe08c00 == 0x0e000000 => {
+                // TBL zeroes out-of-range bytes; TBX keeps the destination byte.
                 let count = 1 + (w >> 13 & 3);
+                let fallback = if w & 0x1000 != 0 {
+                    self.vectors[rd as usize]
+                } else {
+                    0
+                };
                 let mut out = 0u128;
                 for i in 0..lanes / 8 {
-                    let j = (b >> (8 * i)) as u8 as u32;
-                    if j < 16 * count {
-                        let reg = self.vectors[((rn + j / 16) & 31) as usize];
-                        out |= ((reg >> (8 * (j % 16))) & 255) << (8 * i);
-                    }
+                    let index = (b >> (8 * i)) as u32 & 255;
+                    let byte = if index < 16 * count {
+                        let reg = self.vectors[((rn + index / 16) & 31) as usize];
+                        reg >> (8 * (index % 16))
+                    } else {
+                        fallback >> (8 * i)
+                    };
+                    out |= (byte & 255) << (8 * i);
                 }
                 out
             }
@@ -904,26 +557,17 @@ impl Vp {
                     (immediate as f32).to_bits().into()
                 }
             }
-            // Scalar arithmetic currently models the default FP environment.
-            // Reject other modes instead of silently changing rounding.
-            _ if w & 0xffa0cc00 == 0x1e200800 => {
-                let fpcr = self.regs.get(&FPCR).copied().unwrap_or(0);
-                ensure!(fpcr == 0, "unsupported FPCR mode {fpcr:#x}");
-
-                let op = w >> 12 & 3;
-                if w & (1 << 22) != 0 {
-                    let result =
-                        fp_arithmetic(op, f64::from_bits(a as u64), f64::from_bits(b as u64));
-                    result.to_bits().into()
-                } else {
-                    let result =
-                        fp_arithmetic(op, f32::from_bits(a as u32), f32::from_bits(b as u32));
-                    result.to_bits().into()
-                }
+            0x9eae0000 => {
+                // FMOV Xd, Vn.D[1]
+                self.write(rd, (a >> 64) as u64);
+                return Ok(());
             }
-            0x1e22c000 => f64::from(f32::from_bits(a as u32)).to_bits().into(),
-            0x1e604000 => a & u64::MAX as u128,
-            0x1e204000 => a & u32::MAX as u128,
+            0x9eaf0000 => write_half(self.vectors[rd as usize], self.read(rn).into(), true),
+            0x9ee60000 | 0x1ee60000 => {
+                self.write(rd, u64::from(a as u16));
+                return Ok(());
+            }
+            0x9ee70000 | 0x1ee70000 => u128::from(self.read(rn) as u16),
             _ if w & 0x9ff80c00 == 0x0f000400 => vector_immediate(w)? & mask,
             _ if w & 0xbfe0fc00 == 0x0ea01c00 => (a | b) & mask,
             _ if w & 0xbfe0fc00 == 0x2e201c00 => (a ^ b) & mask,
@@ -956,8 +600,7 @@ impl Vp {
                 self.write(rd, value as u64);
                 return Ok(());
             }
-            _ if w & 0x9f20fc00 == 0x0e208400 => {
-                let bits = 8 << (w >> 22 & 3);
+            _ if lane_op & 0x9f20fc00 == 0x0e208400 => {
                 ensure!(q || bits < 64, "invalid SIMD lane size");
 
                 // Reserve the high bit of each lane for carry propagation.
@@ -973,7 +616,11 @@ impl Vp {
                 u128::from_le_bytes(a.to_le_bytes().map(|b| b.count_ones() as u8)) & mask
             }
             0x2e303800 | 0x6e303800 => (a & mask).to_le_bytes().into_iter().map(u128::from).sum(),
-            _ => bail!("unsupported FP/SIMD instruction {w:#010x}"),
+            _ if matches!(w >> 24, 0x1e | 0x1f | 0x9e) => return self.scalar_fp(w, a, b),
+            _ => match self.integer(w, a, b)? {
+                Some(value) => value,
+                None => self.vector_fp(w, a, b)?,
+            },
         };
 
         self.vectors[rd as usize] = value;
@@ -1149,10 +796,16 @@ mod tests {
         let before = vp.vectors;
         assert!(vp.simd(0x0e61d820).is_err()); // reserved 1D
         assert!(vp.simd(0x2e61d820).is_err());
-        vp.regs.insert(FPCR, 1 << 22);
-        assert!(vp.simd(0x5e21d821).is_err());
-        assert!(vp.simd(0x4e21d820).is_err());
         assert_eq!(vp.vectors, before);
+
+        vp.regs.insert(FPCR, 1 << 22); // Round toward positive infinity.
+        vp.vectors[1] = 16_777_217;
+        vp.simd(0x5e21d821).unwrap(); // scvtf s1,s1
+        assert_eq!(vp.vectors[1], u128::from(16_777_218f32.to_bits()));
+
+        vp.vectors[1] = (1 << 53) + 1;
+        vp.simd(0x4e61d820).unwrap(); // scvtf v0.2d,v1.2d
+        assert_eq!(vp.vectors[0], u128::from(9_007_199_254_740_994f64.to_bits()));
     }
 
     #[test]
@@ -1180,6 +833,136 @@ mod tests {
     }
 
     #[test]
+    fn restore_conditional_compare_and_literal_flags() {
+        let mut vp = Vp::for_test(BASE, 4);
+        for (lhs, rhs, flags) in [
+            (-2.5f64, 1.0f64, [1, 0, 0, 0]),
+            (-0.0, 0.0, [0, 1, 1, 0]),
+            (f64::INFINITY, 1.0, [0, 0, 1, 0]),
+            (f64::NAN, 1.0, [0, 0, 1, 1]),
+        ] {
+            vp.frame.nzcv = [0; 4];
+            vp.vectors[0] = lhs.to_bits().into();
+            vp.vectors[1] = rhs.to_bits().into();
+            let before = vp.vectors;
+            vp.simd(0x1e611400).unwrap(); // update_iBoot: fccmp d0,d1,#0,ne
+            assert_eq!(vp.frame.nzcv, flags);
+            assert_eq!(vp.vectors, before);
+            assert_eq!(vp.regs.get(&FPSR).copied().unwrap_or(0), 0);
+        }
+
+        // A false predicate must not consume the signaling NaN or the
+        // subnormal operand, even with exceptions enabled.
+        vp.regs.insert(FPCR, FPCR_FZ | 0x9f00);
+        vp.regs.insert(FPSR, FPSR_IXC);
+        vp.vectors[0] = 0x7f800001;
+        vp.vectors[1] = 1;
+        for imm in 0..16 {
+            vp.frame.nzcv = [0; 4];
+            vp.simd(0x1e210410 | imm).unwrap(); // fccmpe s0,s1,#imm,eq
+            let expected = [8, 4, 2, 1].map(|mask| u8::from(imm & mask != 0));
+            assert_eq!(vp.frame.nzcv, expected);
+            assert_eq!(vp.regs[&FPSR], FPSR_IXC);
+        }
+
+        let previous = vp.frame.nzcv;
+        assert!(vp.simd(0x1e210416).is_err()); // true, enabled exception
+        assert_eq!(vp.frame.nzcv, previous);
+        assert_eq!(vp.regs[&FPSR], FPSR_IXC);
+
+        vp.regs.insert(FPCR, FPCR_FZ);
+        vp.simd(0x1e210406).unwrap(); // FCCMP signals on sNaN
+        assert_eq!(vp.frame.nzcv, [0, 0, 1, 1]);
+        assert_eq!(vp.regs[&FPSR], FPSR_IOC | FPSR_IXC | FPSR_IDC);
+
+        vp.regs.insert(FPSR, 0);
+        vp.vectors[0] = f64::NAN.to_bits().into();
+        vp.vectors[1] = 0;
+        vp.simd(0x1e611413).unwrap(); // FCCMPE signals even on qNaN
+        assert_eq!(vp.regs[&FPSR], FPSR_IOC);
+
+        vp.vectors[0] = 0xbc00; // -1 in binary16
+        vp.simd(0x1ee1140a).unwrap();
+        assert_eq!(vp.frame.nzcv, [1, 0, 0, 0]);
+        assert!(vp.simd(0x1ea11400).is_err()); // reserved FP type
+    }
+
+    #[test]
+    fn fp_indexed_and_fused_operands() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.vectors[0] = 1f32.to_bits().into();
+        vp.vectors[1] = 2f32.to_bits().into();
+        vp.vectors[18] = 3f32.to_bits().into();
+        vp.simd(0x1f120020).unwrap(); // fmadd s0,s1,s18,s0
+        assert_eq!(vp.vectors[0], u128::from(7f32.to_bits()));
+
+        vp.vectors[0] = pack([1.0, 2.0, 3.0, 4.0].map(f32::to_bits));
+        vp.vectors[1] = pack([2.0f32.to_bits(); 4]);
+        vp.simd(0x4fa01820).unwrap(); // fmla v0.4s,v1.4s,v0.s[3]
+        assert_eq!(
+            words(vp.vectors[0]),
+            [9.0, 10.0, 11.0, 12.0].map(f32::to_bits)
+        );
+
+        vp.vectors[0] = 0;
+        vp.vectors[1] = pack([1.0, 2.0, 3.0, 4.0].map(f32::to_bits));
+        vp.vectors[2] = pack([3.0, 4.0, 5.0, 6.0].map(f32::to_bits));
+        vp.simd(0x6f823820).unwrap(); // fcmla v0.4s,v1.4s,v2.s[1],#90
+        assert_eq!(
+            words(vp.vectors[0]),
+            [-12.0, 10.0, -24.0, 20.0].map(f32::to_bits)
+        );
+        assert_eq!(vp.regs.get(&FPSR).copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn fp_estimates_and_half_conversions() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.vectors[1] = 1f32.to_bits().into();
+        vp.simd(0x5ea1d820).unwrap(); // frecpe s0,s1
+        assert_eq!(vp.vectors[0], 0x3f7f8000);
+        vp.simd(0x7ea1d820).unwrap(); // frsqrte s0,s1
+        assert_eq!(vp.vectors[0], 0x3f7f8000);
+
+        vp.regs.insert(FPCR, FPCR_FZ16); // FZ16 does not flush FCVT
+        vp.vectors[1] = 1;
+        vp.simd(0x1ee24020).unwrap(); // fcvt s0,h1
+        assert_eq!(vp.vectors[0], 0x33800000);
+
+        vp.vectors[1] = 0xbc00;
+        vp.simd(0x5f14fc20).unwrap(); // fcvtzs h0,h1,#12
+        assert_eq!(vp.vectors[0], 0xf000);
+
+        vp.vectors[1] = 0x3f818000;
+        vp.simd(0x1e634020).unwrap(); // bfcvt h0,s1, tie to even
+        assert_eq!(vp.vectors[0], 0x3f82);
+        assert_eq!(vp.regs[&FPSR], FPSR_IXC);
+    }
+
+    #[test]
+    fn saturating_and_widening_writes() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.regs.insert(FPSR, FPSR_IXC);
+        vp.vectors[0] = 0x1234;
+        vp.vectors[1] = pack([0x8000, 0xffff7fff, 3, 0xffffffff]);
+        vp.simd(0x4e614820).unwrap(); // sqxtn2 v0.8h,v1.4s
+        assert_eq!(vp.vectors[0], 0xffff000380007fff_0000000000001234);
+        assert_eq!(vp.regs[&FPSR], FPSR_QC | FPSR_IXC);
+
+        vp.vectors[0] = pack([10; 4]);
+        vp.vectors[1] = 0xfffefffefffefffe_0000000000000000;
+        vp.vectors[2] = 0x0003000300030003_0000000000000000;
+        vp.simd(0x4e628020).unwrap(); // smlal2 v0.4s,v1.8h,v2.8h
+        assert_eq!(words(vp.vectors[0]), [4; 4]);
+        assert_eq!(vp.regs[&FPSR], FPSR_QC | FPSR_IXC);
+
+        vp.vectors[1] = pack([0x80000000; 4]);
+        vp.vectors[2] = vp.vectors[1];
+        vp.simd(0x6ea2b420).unwrap(); // sqrdmulh v0.4s,v1.4s,v2.4s
+        assert_eq!(words(vp.vectors[0]), [0x7fffffff; 4]);
+    }
+
+    #[test]
     fn scalar_floating_point() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.simd(0x1e6f1000).unwrap(); // fmov d0,#1.5
@@ -1187,8 +970,13 @@ mod tests {
         vp.simd(0x1e22c021).unwrap(); // fcvt d1,s1
         vp.simd(0x1e610802).unwrap(); // fmul d2,d0,d1
         assert_eq!(vp.vectors[2], u128::from(3.0f64.to_bits()));
+
         vp.regs.insert(FPCR, 1 << 22);
-        assert!(vp.simd(0x1e610802).is_err());
+        vp.vectors[0] = 1.0f64.to_bits().into();
+        vp.vectors[1] = 1;
+        vp.simd(0x1e612802).unwrap(); // fadd d2,d0,d1
+        assert_eq!(vp.vectors[2], u128::from(1f64.to_bits() + 1));
+        assert_eq!(vp.regs[&FPSR], FPSR_IXC);
     }
 
     #[test]

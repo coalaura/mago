@@ -66,6 +66,22 @@ user:
     cmn x22, #3
     b.ne fail
 
+    // update_iBoot's FCCMP sets N. The untaken FCCMPE then loads Z and C.
+    fmov d1, #1.0
+    cmp x22, #0
+    fccmp d0, d1, #0, ne
+    b.pl fail
+    fccmpe s0, s1, #6, eq
+    b.ne fail
+    b.cc fail
+
+    fmov v0.4s, #1.0
+    fmov v1.4s, #2.0
+    fmla v0.4s, v1.4s, v1.s[2]
+    fmov s1, #5.0
+    fcmp s0, s1
+    b.ne fail
+
     // The APFS formatter uses TRN2 in place: [0, 5, 0, 7] -> [5, 0, 7, 0].
     mov x8, #5
     movk x8, #7, lsl #32
