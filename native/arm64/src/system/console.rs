@@ -37,7 +37,10 @@ impl Vp {
                 disk_boot: true,
                 ..Console::capture(None)
             },
-            Target::Xnu(dev) => Console::capture(Some(dev.restore_waiting.clone())),
+            Target::Xnu(dev) => Console {
+                watch: dev.watch.clone(),
+                ..Console::capture(Some(dev.restore_waiting.clone()))
+            },
             _ => Console::capture(None),
         })
     }
@@ -52,6 +55,7 @@ pub struct Console {
     pub bytes: Vec<u8>,
     disk_boot: bool,
     restore_waiting: Option<Arc<AtomicBool>>,
+    watch: Option<apple::RestoreWatch>,
     input: Option<mpsc::Receiver<u8>>,
 }
 
@@ -79,11 +83,16 @@ impl Console {
             bytes: Vec::with_capacity(capacity),
             disk_boot: false,
             restore_waiting,
+            watch: None,
             input: None,
         }
     }
 
     fn capture_output(&mut self, data: &[u8]) -> io::Result<()> {
+        if let Some(watch) = &mut self.watch {
+            watch.observe(data);
+        }
+
         let start = self.bytes.len();
         let Some(done) = &self.restore_waiting else {
             let limit = if self.disk_boot {
@@ -133,6 +142,7 @@ impl Console {
             bytes: Vec::new(),
             disk_boot: false,
             restore_waiting: None,
+            watch: None,
             input: Some(receiver),
         })
     }

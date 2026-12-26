@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
-pub(super) use xnu::{booted, waiting_for_host};
+pub(super) use xnu::{RestoreWatch, booted, waiting_for_host};
 pub use xnu::{cold_boot, xnu};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -47,6 +47,7 @@ pub(super) struct Devices {
     buffer: Vec<u8>,
     verbose: bool,
     pub(super) restore_waiting: Arc<AtomicBool>,
+    pub(super) watch: Option<RestoreWatch>,
     pub(super) disk_boot: bool,
     pub(super) user_calls: u64,
     pub(super) config_read: bool,
@@ -201,6 +202,7 @@ impl Devices {
             buffer: Vec::new(),
             verbose,
             restore_waiting: Arc::default(),
+            watch: None,
             disk_boot: false,
             user_calls: 0,
             config_read: false,

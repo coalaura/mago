@@ -7,6 +7,7 @@ use minifb::{ScaleMode, Window, WindowOptions};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const VIRT: u64 = 0xffff_fe00_0000_0000;
 const PAGE: u64 = 0x4000;
@@ -17,6 +18,7 @@ const VIDEO_HEIGHT: u64 = 768;
 const VIDEO_STRIDE: u64 = VIDEO_WIDTH * 4;
 const IGNITION: &str = "libignition: 1:";
 const LAUNCHD: &str = "com.apple.xpc.launchd|";
+const RESTORE_LINE_LIMIT: usize = 256;
 
 // Offsets in guest DRAM, relative to the board's physical base or VIRT.
 const KERNEL: u64 = 0x0700_4000;
@@ -436,9 +438,89 @@ pub(in crate::system) fn booted(output: &str) -> bool {
         && lines.any(waiting_for_host)
 }
 
+fn restore_stage(line: &str) -> Option<String> {
+    if line.starts_with("BSD root: md0,") {
+        return Some("Booting ramdisk".into());
+    }
+
+    if message(line, LAUNCHD, "<Notice>: Restore environment starting.") {
+        return Some("Starting restore services".into());
+    }
+
+    let (_, checkpoint) = line.split_once(" CHECKPOINT BEGIN: ")?;
+    let (_, name) = checkpoint.split_once("] ")?;
+    if !(1..=64).contains(&name.len()) {
+        return None;
+    }
+
+    let valid = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    valid.then(|| name.replace('_', " "))
+}
+
+// RestoreOS switches to serial output after early boot. Keep just the
+// latest title for the view thread, independent of the USB handshake.
+#[derive(Clone, Default)]
+pub(in crate::system) struct RestoreWatch {
+    line: Vec<u8>,
+    stage: String,
+    progress: Option<u8>,
+    title: Arc<Mutex<Option<String>>>,
+}
+
+impl RestoreWatch {
+    pub(in crate::system) fn observe(&mut self, data: &[u8]) {
+        for &byte in data {
+            if byte == b'\n' {
+                self.complete_line();
+                self.line.clear();
+            } else if self.line.len() < RESTORE_LINE_LIMIT {
+                self.line.push(byte);
+            }
+        }
+    }
+
+    fn complete_line(&mut self) {
+        // A full buffer may contain only a prefix of the serial line.
+        if self.line.len() == RESTORE_LINE_LIMIT {
+            return;
+        }
+
+        let Ok(line) = std::str::from_utf8(&self.line) else {
+            return;
+        };
+
+        let line = line.trim_end();
+        if let Some(value) = line.strip_prefix("restore-step-user-progress = ") {
+            let Ok(percent @ 0..=100) = value.parse::<u8>() else {
+                return;
+            };
+
+            if self.progress == Some(percent) {
+                return;
+            }
+
+            self.progress = Some(percent);
+        } else if let Some(stage) = restore_stage(line) {
+            self.stage = stage;
+        } else {
+            return;
+        }
+
+        let stage = &self.stage;
+        let update = match self.progress {
+            Some(percent) => format!("mago | ARM64 | Restore {percent}% | {stage} (view only)"),
+            None => format!("mago | ARM64 | Restore | {stage} (view only)"),
+        };
+
+        if let Ok(mut title) = self.title.lock() {
+            *title = Some(update);
+        }
+    }
+}
+
 // Only sample the reserved boot framebuffer, never arbitrary addresses
 // supplied by a guest driver. The window owns no input or VM lifetime.
-fn display(ram: GuestMemory) -> Result<()> {
+fn display(ram: GuestMemory, title: Arc<Mutex<Option<String>>>) -> Result<()> {
     let width = VIDEO_WIDTH as usize;
     let height = VIDEO_HEIGHT as usize;
     let mut bytes = vec![0; width * height * 4];
@@ -461,10 +543,16 @@ fn display(ram: GuestMemory) -> Result<()> {
         for (pixel, &color) in pixels.iter_mut().zip(colors) {
             *pixel = u32::from_le_bytes(color) & 0x00ff_ffff;
         }
-        if !active && pixels.iter().any(|&pixel| pixel != 0) {
+
+        let update = title.lock().ok().and_then(|mut value| value.take());
+        if let Some(update) = update {
+            active = true;
+            window.set_title(&update);
+        } else if !active && pixels.iter().any(|&pixel| pixel != 0) {
             active = true;
             window.set_title("mago | ARM64 | Boot display (view only)");
         }
+
         window.update_with_buffer(&pixels, width, height)?;
     }
     Ok(())
@@ -546,10 +634,12 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
     load_disk(dir, &ram)?;
     if watch {
         let view = ram.clone();
+        let title = dev.watch.get_or_insert_default().title.clone();
+
         std::thread::Builder::new()
             .name("boot display".into())
             .spawn(move || {
-                if let Err(err) = display(view) {
+                if let Err(err) = display(view, title) {
                     eprintln!("VMApple | boot display unavailable: {err:#}");
                 }
             })?;
@@ -578,6 +668,28 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_follows_complete_restore_lines() {
+        let mut watch = RestoreWatch::default();
+        let title = watch.title.clone();
+
+        watch.observe(b"[time]{5>7} CHECKPOINT BEGIN: (null):[0x0635] update_device_");
+        assert!(title.lock().unwrap().is_none());
+
+        watch.observe(b"firmware\r\nrestore-step-user-progress = 11\r\n");
+        let value = title.lock().unwrap().take().unwrap();
+        assert!(value.contains("Restore 11% | update device firmware"));
+
+        watch.observe(b"restore-step-user-progress = -1\nrestore-step-user-progress = 101\n");
+        watch.observe(b" CHECKPOINT BEGIN: (null):[0x1234] bad\x1btitle\n");
+        watch.observe(&[b'x'; 2000]);
+        watch.observe(b" CHECKPOINT BEGIN: (null):[0x1234] truncated\n");
+        assert!(title.lock().unwrap().is_none());
+
+        watch.observe(b"[time]{5>7} CHECKPOINT BEGIN: MAIN:[0x0400] umask\n");
+        assert!(title.lock().unwrap().take().unwrap().contains("11% | umask"));
+    }
 
     fn nvram_bank() -> Vec<u8> {
         let mut bank = vec![0xff; NVRAM_BANK_SIZE as usize];

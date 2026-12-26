@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -795,6 +796,79 @@ func TestRestoreFileTransfer(t *testing.T) {
 	}
 
 	t.Fatal("missing terminal file message")
+}
+
+func TestRestoreFileDataWindow(t *testing.T) {
+	sizes := []int{4301, 8192, 8*8192 + 1}
+	window := 16 << 10
+
+	for _, size := range sizes {
+		data := bytes.Repeat([]byte{0xab}, size)
+		session := restoreSession{started: true, fileName: "test", fileData: data}
+		mux := restoreMux{connected: true}
+
+		// bootObject returns the first chunk in response to DataRequestMsg.
+		err := mux.enqueue(session.nextFileData())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		expected := testFileStream(t, data)
+		wire := make([]byte, 0, len(expected))
+
+		for len(wire) < len(expected) {
+			frame := deviceTCP(muxACK, 0, mux.sent, nil)
+			binary.BigEndian.PutUint16(frame[30:], uint16(window>>8))
+
+			packets, err := mux.accept(frame, &session)
+			if err != nil || len(packets) == 0 || len(packets) > muxBatchSize {
+				t.Fatal("invalid boot object batch", err)
+			}
+
+			before := len(wire)
+
+			for _, packet := range packets {
+				if len(packet) > muxHeader+muxChunk || binary.BigEndian.Uint32(packet[20:]) != uint32(len(wire)) {
+					t.Fatal("invalid boot object segment")
+				}
+
+				wire = append(wire, packet[muxHeader:]...)
+			}
+
+			if len(wire)-before != min(window, len(expected)-before) {
+				t.Fatalf("%d-byte object stalled or exceeded its window after %d bytes", size, len(wire))
+			}
+		}
+
+		if !bytes.Equal(wire, expected) || session.fileData != nil || len(mux.outgoing) != 0 {
+			t.Fatal("incomplete or corrupt boot object")
+		}
+
+		packets, err := mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
+		if err != nil || len(packets) != 0 || session.fileName != "" || session.finished {
+			t.Fatal("unexpected response to file acknowledgement", err)
+		}
+	}
+}
+
+func testFileStream(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	var mux restoreMux
+
+	for chunk := range slices.Chunk(data, 8192) {
+		err := mux.enqueue(dict{"FileData": chunk})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := mux.enqueue(dict{"FileDataDone": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return mux.outgoing
 }
 
 func testSigningSession(t *testing.T, nonces firmwareNonces) (*restoreSession, dict) {

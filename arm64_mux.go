@@ -227,6 +227,13 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 			return nil, errors.New("unexpected USBMux acknowledgement")
 		}
 
+		fileQueued := mux.image == nil && session.fileName != "" && session.fileData == nil
+		if fileQueued && len(mux.outgoing) == 0 && ack == mux.sent {
+			debug("VMApple | USBMux acknowledged %s through FileDataDone", session.fileName)
+
+			session.fileName = ""
+		}
+
 		if len(data) != 0 {
 			if seq != mux.received {
 				return nil, errors.New("out-of-order USBMux payload")
@@ -277,19 +284,30 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		}
 	}
 
-	if mux.image == nil && len(mux.outgoing) == 0 && session.fileData != nil {
-		err := mux.enqueue(session.nextFileData())
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	// USBMux advertises its receive window in 256-byte units.
 	window := int(order.Uint16(frame[30:])) << 8
 
-	for len(mux.outgoing) > 0 && len(packets) < muxBatchSize {
-		size := min(muxChunk, len(mux.outgoing), window-int(mux.sent-ack))
-		if size <= 0 {
+	for len(packets) < muxBatchSize {
+		room := min(muxChunk, window-int(mux.sent-ack))
+		if room <= 0 {
+			break
+		}
+
+		// The peer may wait for FileDataDone before sending another ACK.
+		// Fill the segment across plist boundaries while the window is open.
+		for mux.image == nil && session.fileData != nil && len(mux.outgoing) < room {
+			err := mux.enqueue(session.nextFileData())
+			if err != nil {
+				return nil, err
+			}
+
+			if session.fileData == nil {
+				debug("VMApple | queued %s FileDataDone", session.fileName)
+			}
+		}
+
+		size := min(room, len(mux.outgoing))
+		if size == 0 {
 			break
 		}
 

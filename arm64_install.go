@@ -36,6 +36,7 @@ type restoreMedia struct {
 }
 
 type restoreSession struct {
+	fileName                     string
 	fileData                     []byte
 	asr                          *asrImage
 	ctx                          context.Context

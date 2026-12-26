@@ -153,6 +153,7 @@ func (session *restoreSession) bootObject(kind string, args dict) (dict, error) 
 
 	debug("VMApple | serving %s (%d bytes)", name, len(data))
 
+	session.fileName = name
 	session.fileData = data
 
 	return session.nextFileData(), nil
