@@ -175,6 +175,29 @@ impl Allocation {
 
                 return self.write(a, rd, rax);
             }
+            Op::Carry { rm, sub, flags } => {
+                self.read(a, rax, rn)?;
+                self.read(a, r10, rm)?;
+
+                // ARM C is the inverse of x86 CF on subtraction.
+                a.bt(dword_ptr(rcx + N), (C - N) as u32 * 8)?;
+                if sub {
+                    a.cmc()?;
+                }
+
+                match (sub, wide) {
+                    (false, true) => a.adc(rax, r10)?,
+                    (false, false) => a.adc(eax, r10d)?,
+                    (true, true) => a.sbb(rax, r10)?,
+                    (true, false) => a.sbb(eax, r10d)?,
+                }
+
+                if flags {
+                    save_flags(a, if sub { Alu::Sub } else { Alu::Add })?;
+                }
+
+                return self.write(a, rd, rax);
+            }
             Op::Extract { rm, amount } => {
                 self.read(a, rax, rm)?;
                 if amount != 0 {
@@ -196,6 +219,7 @@ impl Allocation {
                 left,
                 bits,
                 signed,
+                insert,
             } => {
                 self.read(a, rax, rn)?;
                 let shift = 64 - right - bits;
@@ -211,6 +235,17 @@ impl Allocation {
                 }
                 if left != 0 {
                     a.shl(rax, left)?;
+                }
+
+                if insert {
+                    // BFM preserves bits outside the destination field.
+                    let field = (u64::MAX >> (64 - bits)) << left;
+                    a.movq(xmm0, rax)?;
+                    self.read(a, rax, rd)?;
+                    a.mov(r10, !field)?;
+                    a.and(rax, r10)?;
+                    a.movq(r10, xmm0)?;
+                    a.or(rax, r10)?;
                 }
             }
             Op::Multiply { rm, ra, sub } => {

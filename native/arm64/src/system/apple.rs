@@ -1,6 +1,7 @@
-//! VMApple v2 boot path. AVPBooter scans AUX, then probes USB restore
-//! media on a blank machine. Stop at that device boundary. The embedded
-//! CI guest continues through the status check to PSCI shutdown.
+//! VMApple v2. The firmware probe stops after scanning AUX and USB.
+//! The separate restore path starts XNU directly with an in-memory root.
+mod engine;
+pub(super) mod platform;
 mod xnu;
 
 use super::{
@@ -11,32 +12,42 @@ use crate::Report;
 use anyhow::{Context, Result, bail, ensure};
 use guestmem::GuestMemory;
 use sparse_mmap::alloc::{Allocation, SharedMem};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
-pub(super) use xnu::booted;
 pub use xnu::xnu;
+pub(super) use xnu::{booted, system_created};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(super) const RESTORE_TIMEOUT: Duration = Duration::from_secs(600);
 const RAM: usize = 4 << 30;
 const AUX_SIZE: u64 = 32 << 20;
 const ROOT_SIZE: u64 = 64 << 30;
 const DISKS: [(&str, u64); 2] = [("root.img", ROOT_SIZE), ("aux.img", AUX_SIZE)];
 const SECTOR_SIZE: u64 = 512;
 const MAX_REQUEST: usize = 8 << 20;
+const MAX_PAC_CONTEXTS: usize = 16_384;
 
 pub(super) struct Devices {
     pub board: Board,
+    platform: platform::Platform,
     identity: u64,
     disks: [Option<File>; DISKS.len()],
     buffer: Vec<u8>,
     verbose: bool,
+    pub(super) system_domain: Arc<AtomicBool>,
+    pub(super) user_calls: u64,
     pub(super) config_read: bool,
     reads: u64,
     pub(super) test: bool,
     pac_ids: [u64; 2],
+    contexts: BTreeMap<(u32, u64), [u64; 4]>,
+    user_keys: Option<[u64; 4]>,
+    borrowed_keys: Option<[u64; 4]>,
     usb_probe: bool,
 }
 
@@ -47,15 +58,53 @@ impl Vp {
         match call {
             0xc1000000 => {
                 let random = || {
-                    getrandom::u64().map_err(|err| anyhow::anyhow!("VMApple PAC initialization: {err}"))
+                    getrandom::u64()
+                        .map_err(|err| anyhow::anyhow!("VMApple PAC initialization: {err}"))
                 };
                 for id in [0xc108, 0xc10a, 0xc110, 0xc112, 0xc118] {
                     self.regs.insert(id, random()?);
                     self.regs.insert(id + 1, random()?);
                 }
                 dev.pac_ids = [random()?, random()?];
+                dev.contexts.clear();
+                dev.contexts.insert(
+                    (3, dev.pac_ids[0]),
+                    [
+                        self.regs[&0xc10a],
+                        self.regs[&0xc10b],
+                        self.regs[&0xc112],
+                        self.regs[&0xc113],
+                    ],
+                );
+                dev.user_keys = Some(dev.keys(4, dev.pac_ids[1])?);
+                dev.borrowed_keys = None;
             }
             0xc1000001 => self.frame.x[2..4].copy_from_slice(&dev.pac_ids),
+            0xc1000002 | 0xc1000003 => {
+                let (group, reg) = if call == 0xc1000002 {
+                    (2, 0xc108)
+                } else {
+                    (3, 0xc10a)
+                };
+                let keys = dev.keys(group, self.frame.x[1])?;
+                self.regs.insert(reg, keys[0]);
+                self.regs.insert(reg + 1, keys[1]);
+                self.regs.insert(reg + 8, keys[2]);
+                self.regs.insert(reg + 9, keys[3]);
+            }
+            0xc1000004 => dev.user_keys = Some(dev.keys(4, self.frame.x[1])?),
+            0xc1000005 => {
+                dev.borrowed_keys = if self.frame.x[1] == 0 {
+                    None
+                } else {
+                    Some(dev.keys(4, self.frame.x[2])?)
+                };
+            }
+            0xc1000006 => {
+                let keys = dev.keys(6, self.frame.x[1])?;
+                self.regs.insert(0xc118, keys[0]);
+                self.regs.insert(0xc119, keys[1]);
+            }
             0xc10000f0 => {} // NOP
             _ => unreachable!(),
         }
@@ -65,17 +114,47 @@ impl Vp {
 }
 
 impl Devices {
+    fn keys(&mut self, group: u32, id: u64) -> Result<[u64; 4]> {
+        if let Some(keys) = self.contexts.get(&(group, id)) {
+            return Ok(*keys);
+        }
+        ensure!(
+            self.contexts.len() < MAX_PAC_CONTEXTS,
+            "VMApple PAC context limit reached"
+        );
+        let mut keys = [0; 4];
+        for word in &mut keys {
+            *word = getrandom::u64().map_err(|e| anyhow::anyhow!("VMApple PAC context: {e}"))?;
+        }
+        self.contexts.insert((group, id), keys);
+        Ok(keys)
+    }
+
+    pub(super) fn diversifier(&self, user: bool) -> Option<[u64; 4]> {
+        if user {
+            self.user_keys
+        } else {
+            self.borrowed_keys
+        }
+    }
+
     fn new(size: usize, identity: u64, verbose: bool) -> Self {
         Self {
             board: Board::apple(size),
+            platform: Default::default(),
             identity,
             disks: [None, None],
             buffer: Vec::new(),
             verbose,
+            system_domain: Arc::default(),
+            user_calls: 0,
             config_read: false,
             reads: 0,
             test: false,
             pac_ids: [0; 2],
+            contexts: BTreeMap::new(),
+            user_keys: None,
+            borrowed_keys: None,
             usb_probe: false,
         }
     }
@@ -331,6 +410,35 @@ pub(super) fn check(verbose: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::system::{Access, board::CFG};
+
+    #[test]
+    fn pac_context_switch_and_el1_borrow() {
+        let mut vp = Vp::for_test(RESET, 0);
+        vp.boot.target = Target::Xnu(Box::new(Devices::new(4096, 7, false)));
+        vp.apple_hvc(0xc1000000).unwrap();
+        vp.apple_hvc(0xc1000001).unwrap();
+        let [b_id, el0_id] = [vp.frame.x[2], vp.frame.x[3]];
+        let original = vp.boot.target.apple().unwrap().diversifier(true).unwrap();
+        let original_b = vp.regs[&0xc10a];
+        vp.frame.x[1] = !b_id;
+        vp.apple_hvc(0xc1000003).unwrap();
+        vp.frame.x[1] = b_id;
+        vp.apple_hvc(0xc1000003).unwrap();
+        assert_eq!(vp.regs[&0xc10a], original_b);
+        vp.frame.x[1] = !el0_id;
+        vp.apple_hvc(0xc1000004).unwrap();
+        let second = vp.boot.target.apple().unwrap().diversifier(true);
+        assert_ne!(second, Some(original));
+        vp.frame.x[1] = 1;
+        vp.frame.x[2] = el0_id;
+        vp.apple_hvc(0xc1000005).unwrap();
+        let dev = vp.boot.target.apple().unwrap();
+        assert_eq!(dev.diversifier(false), Some(original));
+        assert_eq!(dev.diversifier(true), second);
+        vp.frame.x[1] = 0;
+        vp.apple_hvc(0xc1000005).unwrap();
+        assert_eq!(vp.boot.target.apple().unwrap().diversifier(false), None);
+    }
 
     #[test]
     fn disk_requests_are_confined_to_ram_and_read_only() {

@@ -73,6 +73,11 @@ pub enum Op {
         value: u64,
     },
     Binary(Alu, Operand, bool),
+    Carry {
+        rm: usize,
+        sub: bool,
+        flags: bool,
+    },
     Extract {
         rm: usize,
         amount: u32,
@@ -82,6 +87,7 @@ pub enum Op {
         left: u32,
         bits: u32,
         signed: bool,
+        insert: bool,
     },
     Multiply {
         rm: usize,
@@ -124,7 +130,7 @@ impl Instruction {
             Op::Binary(_, rhs, _) => [rhs.reg(), ZERO],
             Op::Memory(memory) => [memory.offset.reg(), memory.pair.unwrap_or(ZERO)],
             Op::Multiply { rm, ra, .. } => [rm, ra],
-            Op::Select { rm, .. } | Op::Extract { rm, .. } => [rm, ZERO],
+            Op::Carry { rm, .. } | Op::Select { rm, .. } | Op::Extract { rm, .. } => [rm, ZERO],
             Op::Branch { link: true, .. } | Op::Indirect { link: true } => [30, ZERO],
             _ => [ZERO, ZERO],
         };
@@ -317,7 +323,16 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
             let dest = if bit(28) && opc != 3 { rd } else { zero(rd) };
             make(dest, zero(rn), Op::Binary(op, rhs, opc == 3))
         }
-        _ if raw & 0x1f800000 == 0x13000000 && (opc == 0 || opc == 2) => {
+        _ if raw & 0x1fe0fc00 == 0x1a000000 => make(
+            zero(rd),
+            zero(rn),
+            Op::Carry {
+                rm: zero(rm),
+                sub: bit(30),
+                flags: bit(29),
+            },
+        ),
+        _ if raw & 0x1f800000 == 0x13000000 && opc != 3 => {
             let rotation = raw >> 16 & 63;
             ensure!(
                 bit(22) == wide && rotation < width && amount < width,
@@ -336,6 +351,7 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
                     left,
                     bits,
                     signed: opc == 0,
+                    insert: opc == 1,
                 },
             )
         }

@@ -279,7 +279,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("arm64", "Test ARM64 translation, VMApple firmware, Linux and XNU (experimental)", &cli.StringFlag{
 		Name:  "restore",
-		Usage: "Boot the macOS 27.3.1 restore kernel (apple or local " + ipswBuild + " IPSW, no installation)",
+		Usage: "Start macOS 27.3.1 restore userspace (apple or local " + ipswBuild + " IPSW, no installation)",
 	}, &cli.StringFlag{
 		Name:  "firmware",
 		Usage: "Probe the VMApple boot ROM (apple or a local raw image path)",

@@ -97,6 +97,41 @@ fn nzcv_and_word_zero_extension() {
 }
 
 #[test]
+fn arithmetic_with_carry_and_borrow() {
+    for (op, left, carry, expected, flags) in [
+        (0xba020023, u64::MAX, 1, 0, [0, 1, 1, 0]), // adcs x3, x1, x2
+        (0x3a020023, 0x7fff_ffff, 1, 0x8000_0000, [1, 0, 0, 1]),
+        (0xfa020023, 0, 0, u64::MAX, [1, 0, 0, 0]), // sbcs x3, x1, x2
+        (0x7a020023, 0x8000_0000, 0, 0x7fff_ffff, [0, 0, 1, 1]),
+        (0xfa020023, 0, 1, 0, [0, 1, 1, 0]),
+        (0x9a020023, 5, 1, 6, [1, 0, 1, 1]), // adc preserves NZCV
+        (0x5a020023, 0, 0, 0xffff_ffff, [1, 0, 0, 1]),
+    ] {
+        let mut state = Frame::default();
+        state.x[1] = left;
+        state.nzcv = [1, 0, carry, 1];
+        run(&[op, HVC], &mut state);
+        assert_eq!((state.x[3], state.nzcv), (expected, flags));
+    }
+}
+
+#[test]
+fn bitfield_insert_preserves_unselected_bits() {
+    for (word, expected) in [
+        (0xb3601c23, 0x1122_33cd_5566_7788), // bfi x3, x1, #32, #8
+        (0x33083c23, 0x5566_77ab),           // bfxil w3, w1, #8, #8
+        (0xb3703c63, 0x1122_3344_7788_7788), // bfi x3, x3, #16, #16
+    ] {
+        let mut state = Frame::default();
+        state.x[1] = 0xabcd;
+        state.x[3] = 0x1122_3344_5566_7788;
+        state.nzcv = [1, 0, 1, 1];
+        run(&[word, HVC], &mut state);
+        assert_eq!((state.x[3], state.nzcv), (expected, [1, 0, 1, 1]));
+    }
+}
+
+#[test]
 fn every_condition_code() {
     let ram = GuestMemory::allocate(RAM_SIZE);
     for cond in 0..16 {

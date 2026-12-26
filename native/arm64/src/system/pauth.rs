@@ -1,7 +1,7 @@
 //! ARMv8.3 pointer authentication for the software VP. Guest keys and the
 //! authentication code are local to the VP. Use the architected QARMA5
 //! algorithm, including pointer extension, TBI and failure encodings.
-use super::Vp;
+use super::{Target, Vp};
 use anyhow::{Result, bail, ensure};
 
 const S: [u8; 16] = [11, 6, 8, 15, 12, 0, 9, 14, 3, 7, 4, 5, 13, 2, 1, 10];
@@ -99,8 +99,37 @@ pub(super) fn matches(w: u32) -> bool {
         )
 }
 
+// Tight kernel loops repeatedly sign and verify the same return addresses.
+// Tag by all inputs, including both halves of the active guest key.
+const INDEX_BITS: u32 = 12;
+type Entry = ([u64; 4], u64);
+pub(super) struct Memo(Box<[Option<Entry>]>);
+
+impl Default for Memo {
+    fn default() -> Self {
+        Self(vec![None; 1 << INDEX_BITS].into_boxed_slice())
+    }
+}
+
+impl Memo {
+    fn code(&mut self, value: u64, modifier: u64, lo: u64, hi: u64) -> u64 {
+        let inputs = [value, modifier, lo, hi];
+        let hash = (value ^ modifier.rotate_right(3)).wrapping_mul(0x9e3779b97f4a7c15);
+        let index = hash >> (u64::BITS - INDEX_BITS);
+        let slot = &mut self.0[index as usize];
+        if let Some((tag, code)) = *slot
+            && tag == inputs
+        {
+            return code;
+        }
+        let code = qarma5(value, modifier, lo, hi);
+        *slot = Some((inputs, code));
+        code
+    }
+}
+
 impl Vp {
-    fn pointer(&self, p: u64, modifier: u64, key: usize, action: Action) -> u64 {
+    fn pointer(&mut self, p: u64, modifier: u64, key: usize, action: Action) -> u64 {
         let enabled = self.mmu.sctlr & (1 << [31, 30, 27, 13][key]) != 0;
         if !enabled && !matches!(action, Action::Strip) {
             return p;
@@ -121,9 +150,8 @@ impl Vp {
         if matches!(action, Action::Strip) {
             return raw;
         }
-        let id = [0xc108, 0xc10a, 0xc110, 0xc112][key];
-        let k = |r| self.regs.get(&r).copied().unwrap_or(0);
-        let pac = qarma5(raw, modifier, k(id), k(id + 1));
+        let (lo, hi) = self.pointer_key(key);
+        let pac = self.pac.code(raw, modifier, lo, hi);
         if matches!(action, Action::Sign) {
             let noncanonical = (p & extension) != 0 && (p & extension) != extension;
             let code = pac ^ (u64::from(noncanonical) << (high - 2));
@@ -133,6 +161,19 @@ impl Vp {
         } else {
             (raw & !(3 << (high - 3))) | ((1 + (key as u64 & 1)) << (high - 3))
         }
+    }
+
+    fn pointer_key(&self, key: usize) -> (u64, u64) {
+        if key & 1 == 0
+            && let Target::Xnu(dev) | Target::Apple(dev) = &self.boot.target
+            && let Some(keys) = dev.diversifier(self.user())
+        {
+            return (keys[key], keys[key + 1]);
+        }
+
+        let id = [0xc108, 0xc10a, 0xc110, 0xc112][key];
+        let read = |reg| self.regs.get(&reg).copied().unwrap_or(0);
+        (read(id), read(id + 1))
     }
 
     pub(super) fn pauth(&mut self, w: u32) -> Result<bool> {
@@ -193,10 +234,8 @@ impl Vp {
             }
             _ => bail!("unsupported pointer authentication instruction {w:#010x}"),
         };
-        self.write(
-            reg,
-            self.pointer(self.read(reg), modifier, key as usize, op),
-        );
+        let value = self.pointer(self.read(reg), modifier, key as usize, op);
+        self.write(reg, value);
         Ok(false)
     }
 }

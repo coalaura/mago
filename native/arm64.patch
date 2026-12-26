@@ -1,12 +1,52 @@
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -4795,2 +4795,31 @@
+@@ -76,2 +76,13 @@
+ [[package]]
++name = "aes"
++version = "0.8.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
++dependencies = [
++ "cfg-if",
++ "cipher",
++ "cpufeatures 0.2.17",
++]
++
++[[package]]
+ name = "aho-corasick"
+@@ -818,2 +829,12 @@
+ [[package]]
++name = "cipher"
++version = "0.4.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
++dependencies = [
++ "crypto-common 0.1.7",
++ "inout",
++]
++
++[[package]]
+ name = "clap"
+@@ -4215,2 +4236,11 @@
+ [[package]]
++name = "inout"
++version = "0.1.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
++dependencies = [
++ "generic-array",
++]
++
++[[package]]
+ name = "input_core"
+@@ -4795,2 +4825,32 @@
  [[package]]
 +name = "mago_arm64"
 +version = "0.0.0"
 +dependencies = [
 + "aarch64defs",
 + "aarch64emu",
++ "aes",
 + "anyhow",
 + "chipset_device",
 + "fdt",
@@ -32,7 +72,7 @@
 +
 +[[package]]
  name = "mago_gpu"
-@@ -6380,2 +6409,3 @@
+@@ -6380,2 +6440,3 @@
   "embed-resource",
 + "mago_arm64",
   "ms-tcg-tpm-sys",

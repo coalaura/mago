@@ -25,7 +25,7 @@ use mmu::{Access, Fault, Mmu};
 use pal_async::DefaultPool;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
@@ -156,6 +156,7 @@ pub struct Vp {
     vectors: [u128; 32],
     mmu: Mmu,
     cache: Cache,
+    pac: pauth::Memo,
     gic: Gic,
     timers: [Timer; 2],
     pstate: u64,
@@ -218,6 +219,7 @@ impl Vp {
                 ..Default::default()
             },
             cache: Cache::default(),
+            pac: Default::default(),
             gic: Gic {
                 dist: Arc::new(dist),
                 cpu,
@@ -295,15 +297,18 @@ impl Vp {
         if let Target::Xnu(dev) = &self.boot.target {
             ensure!(
                 dev.config_read && apple::booted(&serial),
-                "XNU exited before completing early startup"
+                "restore boot ended before launchd created its system domain"
             );
             ensure!(
-                !self.user()
+                dev.user_calls >= 2
                     && self.mmu.sctlr & 1 != 0
                     && self.mmu.tcr >> 30 & 3 == 1
-                    && self.frame.pc >> 48 == 0xffff,
-                "incomplete XNU boot or unexpected EL1 translation state"
+                    && self.mmu.tcr >> 14 & 3 == 2,
+                "missing EL0 syscall activity or unexpected XNU translation state"
             );
+            if self.boot.verbose {
+                eprintln!("VMApple | {} Darwin SVCs from EL0", dev.user_calls);
+            }
         }
         if matches!(self.boot.target, Target::Check) {
             ensure!(
@@ -459,7 +464,11 @@ impl Vp {
     fn wait(&mut self, poll: &mut impl FnMut()) -> Result<()> {
         while !self.pending() {
             ensure!(
-                !self.mmu.board.apple || self.start.elapsed() < apple::PROBE_TIMEOUT,
+                match self.boot.target {
+                    Target::Apple(_) => self.start.elapsed() < apple::PROBE_TIMEOUT,
+                    Target::Xnu(_) => self.start.elapsed() < apple::RESTORE_TIMEOUT,
+                    _ => true,
+                },
                 "VMApple stalled waiting for interrupt"
             );
             let now = self.ticks();
@@ -546,16 +555,14 @@ impl Vp {
                 );
             }
             if let Target::Xnu(dev) = &self.boot.target {
-                // Driver ordering varies from boot to boot. Stop when IOKit
-                // reads the VMApple configuration, before peripheral setup.
-                if dev.config_read {
+                if dev.system_domain.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 if self.entries.is_multiple_of(4096) {
                     ensure!(
-                        self.instructions < 3_000_000_000
-                            && self.start.elapsed() < apple::PROBE_TIMEOUT,
-                        "XNU early boot timed out"
+                        self.instructions < 25_000_000_000
+                            && self.start.elapsed() < apple::RESTORE_TIMEOUT,
+                        "restore boot timed out waiting for launchd"
                     );
                 }
             }
@@ -640,7 +647,8 @@ impl Vp {
         io: &impl CpuIo,
         poll: &mut impl FnMut(),
     ) -> Result<bool> {
-        let vector = w & 0x8e000000 == 0x0e000000 || w & 0xfe000000 == 0x9e000000;
+        let vector =
+            w >> 24 == 0xce || w & 0x8e000000 == 0x0e000000 || w & 0xfe000000 == 0x9e000000;
         let vector_memory = w & 0x0e000000 == 0x0c000000;
         let fp_status = w & 0xffdfffc0 == 0xd51b4400;
         let uses_fp = vector || vector_memory || fp_status;
@@ -689,7 +697,7 @@ impl Vp {
             _ if vector => self.simd(w)?,
             0xd4000002 if !self.user() => match self.frame.x[0] as u32 {
                 0x84000008 => return Ok(true),
-                call @ (0xc1000000..=0xc1000001 | 0xc10000f0) if self.mmu.board.apple => {
+                call @ (0xc1000000..=0xc1000006 | 0xc10000f0) if self.mmu.board.apple => {
                     self.apple_hvc(call)?;
                 }
                 0x84000009 => bail!("guest requested a reset"),
@@ -709,6 +717,15 @@ impl Vp {
                 return Ok(false);
             }
             _ if w & 0xffe0001f == 0xd4000001 => {
+                // Darwin uses SVC #0x80. Count actual user traps, then deliver
+                // them through XNU's exception vectors like any other SVC.
+                if w == 0xd4001001
+                    && self.user()
+                    && self.frame.pc >> 48 == 0
+                    && let Target::Xnu(dev) = &mut self.boot.target
+                {
+                    dev.user_calls += 1;
+                }
                 self.svc += 1;
                 self.exception(
                     false,

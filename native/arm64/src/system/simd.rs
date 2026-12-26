@@ -79,6 +79,24 @@ fn repeat(value: u128, bits: u32) -> u128 {
     (value & mask) * (u128::MAX / mask)
 }
 
+fn rotate_lanes_right(value: u128, amount: u32) -> u128 {
+    let low = (value as u64).rotate_right(amount);
+    let high = ((value >> 64) as u64).rotate_right(amount);
+    u128::from(low) | (u128::from(high) << 64)
+}
+
+// Flipping the sign bit puts signed lanes in unsigned comparison order.
+fn lane_extreme(left: u128, right: u128, sign: u128, minimum: bool) -> u128 {
+    let left = left ^ sign;
+    let right = right ^ sign;
+    let result = if minimum {
+        left.min(right)
+    } else {
+        left.max(right)
+    };
+    result ^ sign
+}
+
 // ARM's immediate encodes a sign, a biased three-bit exponent and four
 // explicit fraction bits. These constants are exact in both formats.
 fn fp_immediate(imm: u32) -> f64 {
@@ -140,20 +158,29 @@ impl Vp {
         let bits = 8u32 << (w >> 22 & 3);
         let lanes = if q { 128 } else { 64 };
         let narrow = (1u128 << bits) - 1;
+        let sign = if w & (1 << 29) == 0 {
+            1u128 << (bits - 1)
+        } else {
+            0
+        };
         let value = match w & 0xfffffc00 {
-            _ if matches!(w & 0xbf3ffc00, 0x2e31a800 | 0x2e30a800) => {
-                // UMINV / UMAXV
+            _ if w & 0x9f3efc00 == 0x0e30a800 => {
+                // SMINV / SMAXV / UMINV / UMAXV
                 ensure!(bits < 64 && (q || bits < 32), "invalid reduction width");
                 let min = w & (1 << 16) != 0;
                 let mut out = a & narrow;
                 for i in 1..lanes / bits {
-                    let x = (a >> (i * bits)) & narrow;
-                    out = if min { out.min(x) } else { out.max(x) };
+                    let lane = (a >> (i * bits)) & narrow;
+                    out = lane_extreme(out, lane, sign, min);
                 }
                 out
             }
-            _ if matches!(w & 0xbf20fc00, 0x2e203400 | 0x2e203c00 | 0x2e208c00) => {
-                // CMHI / CMHS / CMEQ
+            _ if matches!(
+                w & 0xbf20fc00,
+                0x2e203400 | 0x2e203c00 | 0x2e208c00 | 0x0e208c00
+            ) =>
+            {
+                // CMHI / CMHS / CMEQ / CMTST
                 ensure!(q || bits < 64, "invalid compare width");
                 let mut out = 0;
                 for i in 0..lanes / bits {
@@ -162,6 +189,7 @@ impl Vp {
                     let matches = match w >> 10 & 63 {
                         13 => x > y,
                         15 => x >= y,
+                        _ if w & (1 << 29) == 0 => x & y != 0,
                         _ => x == y,
                     };
                     if matches {
@@ -170,12 +198,25 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0xbf3ffc00 == 0x0e209800 => {
-                // CMEQ (zero)
+            _ if matches!(
+                w & 0xbf3ffc00,
+                0x0e209800 | 0x0e20a800 | 0x0e208800 | 0x2e208800 | 0x2e209800
+            ) =>
+            {
+                // CMEQ, CMLT, CMGT, CMGE, CMLE against zero.
                 ensure!(q || bits < 64, "invalid compare width");
                 let mut out = 0;
                 for i in 0..lanes / bits {
-                    if (a >> (i * bits)) & narrow == 0 {
+                    let x = (a >> (i * bits)) & narrow;
+                    let negative = x & (1 << (bits - 1)) != 0;
+                    let matches = match w & 0xbf3ffc00 {
+                        0x0e209800 => x == 0,
+                        0x0e20a800 => negative,
+                        0x0e208800 => !negative && x != 0,
+                        0x2e208800 => !negative,
+                        _ => negative || x == 0,
+                    };
+                    if matches {
                         out |= narrow << (i * bits);
                     }
                 }
@@ -427,15 +468,75 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0xbf20fc00 == 0x2e20c000 => {
-                // UMULL / UMULL2
+            _ if matches!(
+                w & 0xbf20fc00,
+                0x2e20c000 | 0x2e208000 | 0x2e20a000 | 0x2e201000
+            ) =>
+            {
+                // UMULL, UMLAL, UMLSL, UADDW and high-half variants
                 ensure!(bits < 64, "invalid widening multiply width");
                 let start = if q { 64 } else { 0 };
+                let wide = (1u128 << (2 * bits)) - 1;
                 let mut out = 0;
                 for i in (0..64).step_by(bits as usize) {
                     let x = (a >> (i + start)) & narrow;
                     let y = (b >> (i + start)) & narrow;
-                    out |= (x * y) << (i * 2);
+                    let acc = (self.vectors[rd as usize] >> (2 * i)) & wide;
+                    let result = match w >> 12 & 15 {
+                        1 => ((a >> (2 * i)) & wide) + y,
+                        8 => acc + x * y,
+                        10 => acc.wrapping_sub(x * y),
+                        _ => x * y,
+                    };
+                    out |= (result & wide) << (i * 2);
+                }
+                out
+            }
+            // Scalar FNEG and FABS only change the sign bit.
+            0x1e614000 => (a ^ (1u128 << 63)) & u64::MAX as u128,
+            0x1e214000 => (a ^ (1u128 << 31)) & u32::MAX as u128,
+            0x1e60c000 => a & i64::MAX as u128,
+            0x1e20c000 => a & i32::MAX as u128,
+            _ if matches!(w & 0xffe08000, 0xce000000 | 0xce200000) => {
+                // EOR3 / BCAX
+                let c = self.vectors[(w >> 10 & 31) as usize];
+                if w & (1 << 21) == 0 {
+                    a ^ b ^ c
+                } else {
+                    a ^ (b & !c)
+                }
+            }
+            _ if w & 0xffe0fc00 == 0xce608c00 => a ^ rotate_lanes_right(b, 63), // RAX1
+            _ if w & 0xffe00000 == 0xce800000 => rotate_lanes_right(a ^ b, w >> 10 & 63), // XAR
+            _ if w & 0x9f20f400 == 0x0e206400 => {
+                // SMAX, SMIN, UMAX, UMIN
+                ensure!(bits < 64, "invalid min/max width");
+                let min = w & 0x800 != 0;
+                let mut out = 0;
+                for i in (0..lanes).step_by(bits as usize) {
+                    let x = (a >> i) & narrow;
+                    let y = (b >> i) & narrow;
+                    out |= lane_extreme(x, y, sign, min) << i;
+                }
+                out
+            }
+            _ if w & 0xbf20fc00 == 0x0e20bc00 || w & 0x9f20f400 == 0x0e20a400 => {
+                // ADDP, SMAXP, SMINP, UMAXP, UMINP
+                let add = w & (1 << 12) != 0;
+                ensure!(bits < 64 || (add && q), "invalid pairwise width");
+                let min = w & 0x800 != 0;
+                let mut out = 0;
+                for (offset, src) in [(0, a), (lanes / 2, b)] {
+                    for i in (0..lanes / 2).step_by(bits as usize) {
+                        let x = (src >> (2 * i)) & narrow;
+                        let y = (src >> (2 * i + bits)) & narrow;
+                        let result = if add {
+                            (x + y) & narrow
+                        } else {
+                            lane_extreme(x, y, sign, min)
+                        };
+                        out |= result << (offset + i);
+                    }
                 }
                 out
             }
@@ -518,7 +619,16 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0xbffffc00 == 0x0e200800 => a.swap_bytes().rotate_left(64) & mask, // REV64 .8b/.16b
+            _ if w & 0xbf3ffc00 == 0x0e200800 => {
+                // REV64 reverses elements within each 64-bit half.
+                ensure!(bits < 64, "invalid REV64 width");
+                let mut out = 0;
+                for i in (0..lanes).step_by(bits as usize) {
+                    out |= ((a >> i) & narrow) << (i ^ (64 - bits));
+                }
+                out
+            }
+            _ if w & 0xbfe0fc00 == 0x0ee01c00 => (a | !b) & mask, // ORN
             _ if w & 0xbfe0fc00 == 0x0e601c00 => (a & !b) & mask,
             _ if w & 0xbffffc00 == 0x2e205800 => !a & mask,
             _ if w & 0xbfe09c00 == 0x0e000000 => {
@@ -589,14 +699,27 @@ impl Vp {
                 ensure!(matches!(imm, 1 | 2 | 4 | 8), "invalid DUP width");
                 repeat(self.read(rn).into(), 8 * imm) & mask
             }
-            _ if w & 0xbfe0fc00 == 0x0e003c00 => {
+            _ if matches!(w & 0xbfe0fc00, 0x0e003c00 | 0x0e002c00) => {
+                let signed = w & (1 << 12) == 0;
                 let imm = w >> 16 & 31;
-                ensure!(imm & 15 != 0, "invalid UMOV width");
+                ensure!(imm & 15 != 0, "invalid MOV lane");
                 let bits = 8 << imm.trailing_zeros();
-                ensure!(q == (bits == 64), "invalid UMOV destination");
+                let width = if q { 64 } else { 32 };
+                let valid = if signed {
+                    bits < width
+                } else {
+                    q == (bits == 64)
+                };
+                ensure!(valid, "invalid MOV destination");
                 let shift = ((imm >> 1) * 8) & !(bits - 1);
                 let lane = (a >> shift) & ((1u128 << bits) - 1);
-                self.write(rd, lane as u64);
+                let value = if signed {
+                    let extended = (lane << (128 - bits)) as i128 >> (128 - bits);
+                    (extended as u128) & ((1u128 << width) - 1)
+                } else {
+                    lane
+                };
+                self.write(rd, value as u64);
                 return Ok(());
             }
             _ if w & 0x9f20fc00 == 0x0e208400 => {
@@ -670,6 +793,17 @@ mod tests {
     }
 
     #[test]
+    fn signed_move_respects_destination_width() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.vectors[1] = 0x8001_0000_0000_00fe;
+        vp.simd(0x0e012c20).unwrap(); // smov w0, v1.b[0]
+        assert_eq!(vp.frame.x[0], 0xffff_fffe);
+        vp.simd(0x4e0e2c20).unwrap(); // smov x0, v1.h[3]
+        assert_eq!(vp.frame.x[0], 0xffff_ffff_ffff_8001);
+        assert!(vp.simd(0x0e042c20).is_err());
+    }
+
+    #[test]
     fn scalar_floating_point() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.simd(0x1e6f1000).unwrap(); // fmov d0,#1.5
@@ -740,6 +874,31 @@ mod tests {
             (0x6e629420, 0x185f64b2596a1bd3c423a170b40089e2),
             (0x2ea2c020, 0x0054543f2fa93608567936ab8e29b950),
             (0x6e22c020, 0x03665d483908518a20be0e6600fa87dc),
+            (0x4e228c20, 0x00ffffffffff00ffffffffffff00ffff),
+            (0x4ea28c20, 0xffffffffffffffffffffffffffffffff),
+            (0x4ea0a820, 0x000000000000000000000000ffffffff),
+            (0x4ee21c20, 0x6e787fee21ee05fbfebfbbafeeffeded),
+            (0x0ea00820, 0x00000000000000008ed1c8480ea5bb8e),
+            (0x4e600820, 0x01b921c2498e0678c8488ed1bb8e0ea5),
+            (0x6ea26420, 0x91c7c893fe13fabc0ea5bb8e9b005a5a),
+            (0x0e226c20, 0x000000000000000005a5bb8e8ed1c848),
+            (0x1e614020, 0x00000000000000008ea5bb8e8ed1c848),
+            (0x1e214020, 0x0000000000000000000000000ed1c848),
+            (0x1e60c020, 0x00000000000000000ea5bb8e8ed1c848),
+            (0x1e20c020, 0x0000000000000000000000000ed1c848),
+            (0xce020020, 0x801810218901f2aa0cecb02a2ad1d120),
+            (0xce220020, 0x8638010d89c1f3a90ee4b30a0ed1d000),
+            (0xce628c20, 0x25f7d8a9dde5f4c005260237b8d17cfc),
+            (0xce821420, 0x2cbdfc08eefe8fd8905b233a90ae8c90),
+            (0x2ea21020, 0x0678498e2783de950ea5bb8f29d222a2),
+            (0x6ea21020, 0x0678498eb389ca4c0ea5bb8f8ce5c304),
+            (0x2ea28020, 0x17fbe57b86793fb75e020e23cd29fc82),
+            (0x6ea28020, 0x1b56bf78a2bb36392909f7a42de3310e),
+            (0x2ea2a020, 0x17533cfd2726d3a7b10fa0ccb0d689e2),
+            (0x4ee2bc20, 0x9789a57099145516151e051cb093ca01),
+            (0x4eb0a820, 0x00000000000000000000000021c201b9),
+            (0x2ea2a420, 0x00000000000000009b005a5a8ed1c848),
+            (0x4e22ac20, 0x9193febcc1dc9b5a068ec2b9a58e8ec8),
         ] {
             if opcode & 0xffffcc00 == 0x4e284800 && !is_x86_feature_detected!("aes") {
                 continue;

@@ -1,4 +1,4 @@
-use super::{Access, Fault, GICD_SIZE, GICR_SIZE, PAGE, UAO, Vp, board};
+use super::{Access, Fault, GICD_SIZE, GICR_SIZE, PAGE, UAO, Vp, apple::platform, board};
 use crate::decode::{Memory, Op, Operand, ZERO, decode, memory_offset};
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
@@ -352,6 +352,9 @@ impl Vp {
                 self.mmio += 1;
                 ensure!(transfer.load, "VMApple guest panic {:#x}", bytes[0]);
                 bytes[0] = 3;
+            } else if map.apple && platform::handles(pa, len) {
+                self.mmio += 1;
+                self.platform_access(ram, pa, bytes, transfer.load)?;
             } else if map.bdif(pa, len) {
                 self.mmio += 1;
                 self.boot
@@ -474,6 +477,7 @@ impl Vp {
             || board::contains(map.gicr, GICR_SIZE as usize, pa, len)
             || map.ctrr(pa, len)
             || (map.apple && pa == board::PANIC && len == 1)
+            || (map.apple && platform::handles(pa, len))
             || map.bdif(pa, len)
             || (io.is_mmio(pa) && io.is_mmio(pa.saturating_add(len as u64 - 1)))
     }

@@ -45,7 +45,7 @@ func runARM64(ctx context.Context, opts options) error {
 			return err
 		}
 
-		message = "Booting XNU on OpenVMM (direct kernel entry, 1 CPU, 4 GiB, no installation)"
+		message = "Starting macOS restore userspace on OpenVMM (direct kernel entry, 1 CPU, 4 GiB, no installation)"
 		args = append(args, "restore", dir)
 	case opts.firmware != "":
 		path, err := prepareFirmware(ctx, opts.firmware)
@@ -68,9 +68,16 @@ func runARM64(ctx context.Context, opts options) error {
 	}
 
 	if opts.kernel == "" {
+		limit := 2 * time.Minute
+
+		if opts.restore != "" {
+			// Give the engine time to report its own ten-minute boot timeout.
+			limit = 11 * time.Minute
+		}
+
 		var cancel context.CancelFunc
 
-		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		ctx, cancel = context.WithTimeout(ctx, limit)
 		defer cancel()
 	}
 

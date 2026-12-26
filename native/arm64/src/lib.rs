@@ -161,7 +161,11 @@ async fn machine(driver: DefaultDriver, ram: GuestMemory, guest: Guest<'_>) -> R
 
     let (console, irq, base) = match &guest {
         Guest::System(vp) => (vp.console()?, vp.serial_irq(), vp.uart()),
-        Guest::Benchmark { .. } => (system::Console::capture(false), LineInterrupt::detached(), UART),
+        Guest::Benchmark { .. } => (
+            system::Console::capture(None),
+            LineInterrupt::detached(),
+            UART,
+        ),
     };
     let (serial, output) = detachable(Connected::new(AllowStdIo::new(console)));
     let uart = builder.arc_mutex_device("pl011").try_add(|_| {

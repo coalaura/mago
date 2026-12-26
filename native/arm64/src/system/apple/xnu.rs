@@ -13,6 +13,8 @@ const NVRAM_BANK_SIZE: u32 = 16 << 10;
 const VIDEO_WIDTH: u64 = 1024;
 const VIDEO_HEIGHT: u64 = 768;
 const VIDEO_STRIDE: u64 = VIDEO_WIDTH * 4;
+const IGNITION: &str = "libignition: 1:";
+const LAUNCHD: &str = "com.apple.xpc.launchd|";
 
 // Offsets in guest DRAM, relative to the board's physical base or VIRT.
 const KERNEL: u64 = 0x0700_4000;
@@ -290,6 +292,14 @@ fn load_disk(dir: &Path, ram: &GuestMemory) -> Result<()> {
     Ok(())
 }
 
+fn message(line: &str, prefix: &str, suffix: &str) -> bool {
+    line.starts_with(prefix) && line.trim_end().ends_with(suffix)
+}
+
+pub(in crate::system) fn system_created(line: &str) -> bool {
+    message(line, LAUNCHD, "(system) <Notice>: created")
+}
+
 // These messages are specific to the pinned VMApple build. Require them
 // in order, including the successful load of the external trust cache.
 pub(in crate::system) fn booted(output: &str) -> bool {
@@ -301,6 +311,13 @@ pub(in crate::system) fn booted(output: &str) -> bool {
         && lines.any(|line| line == "loaded external trust cache module: 0")
         && lines.any(|line| line == "completed loading external trust cache modules")
         && lines.any(|line| line.starts_with("IOServicePH::systemPowerChange"))
+        && lines.any(|line| line.starts_with("BSD root: md0,"))
+        && lines.any(|line| line.contains("md0s1 mount-complete volume ramdisk,"))
+        && lines.any(|line| line.starts_with("load_init_program: attempting to load /sbin/launchd"))
+        && lines.any(|line| message(line, IGNITION, "hello: hello from launchd.1"))
+        && lines.any(|line| message(line, IGNITION, "goodbye: ignition sequence complete"))
+        && lines.any(|line| message(line, LAUNCHD, "<Notice>: Restore environment starting."))
+        && lines.any(system_created)
 }
 
 pub fn xnu(dir: &Path, verbose: bool) -> Result<()> {
@@ -348,10 +365,8 @@ pub fn xnu(dir: &Path, verbose: bool) -> Result<()> {
             verbose,
         },
     )?;
-    println!("XNU early boot verified | EL1, 16 KiB, AMFI, restore trust cache, IOKit");
-    println!(
-        "Stopped at the VMApple configuration read before mounting the restore volume. No installation performed."
-    );
+    println!("macOS restore userspace verified | APFS ramdisk, EL0, launchd system domain");
+    println!("Stopped before installation. No persistent disk attached.");
     Ok(())
 }
 
@@ -456,6 +471,13 @@ mod tests {
             "loaded external trust cache module: 0",
             "completed loading external trust cache modules",
             "IOServicePH::systemPowerChange to 0x30",
+            "BSD root: md0, major 3, minor 0",
+            "apfs: md0s1 mount-complete volume ramdisk, requested by: kernel_task",
+            "load_init_program: attempting to load /sbin/launchd",
+            "libignition: 1:      hello: hello from launchd.1\r",
+            "libignition: 1:      goodbye: ignition sequence complete\r",
+            "com.apple.xpc.launchd|time <Notice>: Restore environment starting.\r",
+            "com.apple.xpc.launchd|time (system) <Notice>: created\r",
         ];
         assert!(booted(&stages.join("\r\n")));
         for i in 0..stages.len() {

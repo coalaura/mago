@@ -6,6 +6,7 @@ rust-version.workspace = true
 [dependencies]
 aarch64defs.workspace = true
 aarch64emu.workspace = true
+aes = "0.8.4"
 anyhow.workspace = true
 chipset_device.workspace = true
 fdt.workspace = true
