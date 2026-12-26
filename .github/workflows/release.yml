@@ -39,8 +39,8 @@ jobs:
           key: ${{ secrets.COALAURA_PFX }}
           passphrase: ${{ secrets.COALAURA_PFX_PASSWORD }}
           chain: |
-            https://wiese2.org/pki/issuing.pem
-            https://wiese2.org/pki/root.pem
+            https://pki.wiese2.org/issuing.pem
+            https://pki.wiese2.org/root.pem
 
       - name: Verify the signed binary and timestamp
         env:
@@ -49,8 +49,8 @@ jobs:
         run: |
           docker run --rm --pull=never --volume "$GITHUB_WORKSPACE:/work:ro" \
             "$IMAGE" verify "/work/dist/$(basename "$BINARY")" \
-            --cert-chain https://wiese2.org/pki/issuing.pem \
-            --cert-chain https://wiese2.org/pki/root.pem
+            --cert-chain https://pki.wiese2.org/issuing.pem \
+            --cert-chain https://pki.wiese2.org/root.pem
 
       - uses: actions/upload-artifact@v7 # v7
         with:
