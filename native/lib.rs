@@ -37,6 +37,7 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
                 mago_arm64::probe(iterations).map(|suite| print_arm64_probe(&suite, verbose))
             }),
         (Some("check"), None, None, None) => Some(mago_arm64::check(verbose)),
+        (Some("restore"), Some(dir), None, None) => Some(mago_arm64::xnu(Path::new(&dir), verbose)),
         (Some("firmware"), Some(path), Some(dir), None) => {
             Some(mago_arm64::firmware(Path::new(&path), Path::new(&dir), verbose))
         }

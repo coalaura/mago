@@ -33,7 +33,7 @@ use vmm_core::vmtime_unit::run_vmtime;
 use vmotherboard::options::{BaseChipsetDevices, BaseChipsetFoundation};
 use vmotherboard::{BaseChipsetBuilder, PowerEvent, PowerEventHandler};
 
-pub use system::{check, firmware, linux};
+pub use system::{check, firmware, linux, xnu};
 
 const RODATA: u64 = 0x3000;
 const DATA: u64 = 0x4000;
@@ -159,11 +159,10 @@ async fn machine(driver: DefaultDriver, ram: GuestMemory, guest: Guest<'_>) -> R
         .await?
         .chipset_builder;
 
-    let (live, irq, base) = match &guest {
-        Guest::System(vp) => (vp.live(), vp.serial_irq(), vp.uart()),
-        Guest::Benchmark { .. } => (false, LineInterrupt::detached(), UART),
+    let (console, irq, base) = match &guest {
+        Guest::System(vp) => (vp.console()?, vp.serial_irq(), vp.uart()),
+        Guest::Benchmark { .. } => (system::Console::capture(false), LineInterrupt::detached(), UART),
     };
-    let console = system::Console::new(live)?;
     let (serial, output) = detachable(Connected::new(AllowStdIo::new(console)));
     let uart = builder.arc_mutex_device("pl011").try_add(|_| {
         SerialPl011::new("console".into(), base, irq, Box::new(serial), None)

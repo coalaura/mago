@@ -35,6 +35,18 @@ func runARM64(ctx context.Context, opts options) error {
 		iterations := strconv.Itoa(opts.iterations)
 		message = "Benchmarking ARM64 on OpenVMM (" + iterations + " iterations)"
 		args = append(args, "bench", iterations)
+	case opts.restore != "":
+		if !quiet {
+			log.Stepln("Preparing macOS 27.3.1 (" + ipswBuild + ") restore media")
+		}
+
+		dir, err := prepareRestore(ctx, opts.restore)
+		if err != nil {
+			return err
+		}
+
+		message = "Booting XNU on OpenVMM (direct kernel entry, 1 CPU, 4 GiB, no installation)"
+		args = append(args, "restore", dir)
 	case opts.firmware != "":
 		path, err := prepareFirmware(ctx, opts.firmware)
 		if err != nil {

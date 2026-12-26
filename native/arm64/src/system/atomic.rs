@@ -47,7 +47,8 @@ impl Vp {
         };
         let bytes = if pair { width * 2 } else { width };
         let mask = u64::MAX >> (64 - 8 * width);
-        let access = Access::Write;
+        let ldapr = w & 0x3ffffc00 == 0x38bfc000;
+        let access = if ldapr { Access::Read } else { Access::Write };
         if va & (bytes as u64 - 1) != 0 {
             self.abort(Fault {
                 va,
@@ -81,7 +82,9 @@ impl Vp {
             }
         };
 
-        let (reg, new) = if pair || cas(w) {
+        let (reg, new) = if ldapr {
+            (dst, None)
+        } else if pair || cas(w) {
             (src, (old == operand(src)).then(|| operand(dst)))
         } else {
             let source = self.read(src) & mask;
@@ -114,6 +117,20 @@ mod tests {
         {
             assert_eq!(update(i as u32, 0xff, 0x80, 255).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn ldapr_reads_without_updating_memory() {
+        let mut vp = Vp::for_test(BASE, 0);
+        let ram = GuestMemory::allocate(4096);
+        ram.write_at(0, &0x1234567887654321u64.to_le_bytes())
+            .unwrap();
+        vp.frame.x[4] = BASE;
+        let ldapr = 0xb8bfc081; // ldapr w1, [x4]
+        assert!(is_atomic(ldapr));
+        assert!(vp.atomic(ldapr, &ram).unwrap());
+        assert_eq!(vp.frame.x[1], 0x87654321);
+        assert_eq!(ram.read_plain::<u64>(0).unwrap(), 0x1234567887654321);
     }
 
     #[test]

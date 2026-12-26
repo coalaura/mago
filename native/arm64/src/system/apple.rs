@@ -1,8 +1,10 @@
 //! VMApple v2 boot path. AVPBooter scans AUX, then probes USB restore
 //! media on a blank machine. Stop at that device boundary. The embedded
 //! CI guest continues through the status check to PSCI shutdown.
+mod xnu;
+
 use super::{
-    Board, Boot, Cache, PAGE, Target,
+    Board, Boot, Cache, PAGE, Target, Vp,
     board::{BDIF, RESET, ROM_SIZE},
 };
 use crate::Report;
@@ -13,6 +15,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
+
+pub(super) use xnu::booted;
+pub use xnu::xnu;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const RAM: usize = 4 << 30;
@@ -28,10 +33,35 @@ pub(super) struct Devices {
     disks: [Option<File>; DISKS.len()],
     buffer: Vec<u8>,
     verbose: bool,
-    config_read: bool,
+    pub(super) config_read: bool,
     reads: u64,
     pub(super) test: bool,
+    pac_ids: [u64; 2],
     usb_probe: bool,
+}
+
+impl Vp {
+    // VMApple CPU calls from osfmk/arm64/hv_hvc.h. Keys live for this boot.
+    pub(super) fn apple_hvc(&mut self, call: u32) -> Result<()> {
+        let dev = self.boot.target.apple()?;
+        match call {
+            0xc1000000 => {
+                let random = || {
+                    getrandom::u64().map_err(|err| anyhow::anyhow!("VMApple PAC initialization: {err}"))
+                };
+                for id in [0xc108, 0xc10a, 0xc110, 0xc112, 0xc118] {
+                    self.regs.insert(id, random()?);
+                    self.regs.insert(id + 1, random()?);
+                }
+                dev.pac_ids = [random()?, random()?];
+            }
+            0xc1000001 => self.frame.x[2..4].copy_from_slice(&dev.pac_ids),
+            0xc10000f0 => {} // NOP
+            _ => unreachable!(),
+        }
+        self.frame.x[0] = 0;
+        Ok(())
+    }
 }
 
 impl Devices {
@@ -45,6 +75,7 @@ impl Devices {
             config_read: false,
             reads: 0,
             test: false,
+            pac_ids: [0; 2],
             usb_probe: false,
         }
     }
@@ -68,9 +99,14 @@ impl Devices {
             (4..=ROM_SIZE).contains(&rom.len()) && rom.len().is_multiple_of(4),
             "expected a raw ARM64 firmware image (4 bytes to 1 MiB)"
         );
+        let ram = self.allocate()?;
+        ram.write_at(self.board.size as u64, rom)?;
+        Ok(ram)
+    }
+
+    fn allocate(&self) -> Result<GuestMemory> {
         let alloc = Allocation::new(self.board.allocation()).context("allocate VMApple memory")?;
         let ram = GuestMemory::new("VMApple", SharedMem::new(alloc));
-        ram.write_at(self.board.size as u64, rom)?;
         let mut cfg = [0u8; 0x600];
         // VMApple v2. One CPU with affinity 0, normal boot, fresh boot seed.
         // 128 u32 affinity entries at 0x100 precede 512 bytes of scratch RAM.

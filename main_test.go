@@ -31,6 +31,7 @@ type arm64SystemCase struct {
 	kernel   string
 	initrd   string
 	firmware string
+	restore  string
 }
 
 func TestEmbeddedFirmware(t *testing.T) {
@@ -212,6 +213,11 @@ func TestARM64BenchCLI(t *testing.T) {
 		"arm64 --bench 0":                           0,
 		"arm64 --bench -1":                          0,
 		"arm64 --bench 100000001":                   0,
+		"arm64 --restore=":                          0,
+		"arm64 --restore apple --firmware apple":    0,
+		"arm64 --restore apple --kernel Image":      0,
+		"arm64 --restore apple --initrd init.cpio":  0,
+		"arm64 --restore apple --bench 1":           0,
 		"arm64 --firmware=":                         0,
 		"arm64 --firmware apple --bench 1":          0,
 		"arm64 --firmware apple --kernel Image":     0,
@@ -249,6 +255,8 @@ func TestARM64BenchCLI(t *testing.T) {
 func TestARM64SystemCLI(t *testing.T) {
 	tests := []arm64SystemCase{
 		{args: []string{"mago", "arm64"}},
+		{args: []string{"mago", "arm64", "--restore", "apple"}, restore: "apple"},
+		{args: []string{"mago", "arm64", "--restore", "my Mac.ipsw"}, restore: "my Mac.ipsw"},
 		{args: []string{"mago", "arm64", "--firmware", "apple"}, firmware: "apple"},
 		{args: []string{"mago", "arm64", "--firmware", "my ROM.bin"}, firmware: "my ROM.bin"},
 		{args: []string{"mago", "arm64", "--kernel", "Image"}, kernel: "Image"},
@@ -269,7 +277,7 @@ func TestARM64SystemCLI(t *testing.T) {
 				t.Fatalf("unexpected command: %+v %v", parsed, err)
 			}
 
-			if parsed.kernel != test.kernel || parsed.initrd != test.initrd || parsed.firmware != test.firmware {
+			if parsed.kernel != test.kernel || parsed.initrd != test.initrd || parsed.firmware != test.firmware || parsed.restore != test.restore {
 				t.Fatalf("unexpected boot options: %+v", parsed)
 			}
 		})

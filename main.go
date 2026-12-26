@@ -18,13 +18,13 @@ import (
 )
 
 type options struct {
-	action, dir, mode, gpu, audio, source, output, script  string
-	args                                                   []string
-	mounts                                                 []mount
-	temporary, license, clt, stdin, force, json, autoLogin bool
-	cpus, memory, disk, iterations                         int
-	user, resolution, macos, kernel, initrd, firmware      string
-	timeout                                                time.Duration
+	action, dir, mode, gpu, audio, source, output, script      string
+	args                                                       []string
+	mounts                                                     []mount
+	temporary, license, clt, stdin, force, json, autoLogin     bool
+	cpus, memory, disk, iterations                             int
+	user, resolution, macos, kernel, initrd, firmware, restore string
+	timeout                                                    time.Duration
 }
 
 type exitCode int
@@ -277,7 +277,10 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Collect the artifacts directory into a new .tar file",
 	})
 
-	add("arm64", "Test ARM64, probe VMApple firmware or boot Linux (experimental)", &cli.StringFlag{
+	add("arm64", "Test ARM64 translation, VMApple firmware, Linux and XNU (experimental)", &cli.StringFlag{
+		Name:  "restore",
+		Usage: "Boot the macOS 27.3.1 restore kernel (apple or local " + ipswBuild + " IPSW, no installation)",
+	}, &cli.StringFlag{
 		Name:  "firmware",
 		Usage: "Probe the VMApple boot ROM (apple or a local raw image path)",
 	}, &cli.StringFlag{
@@ -306,6 +309,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		opts := options{
 			action:     cmd.Name,
 			firmware:   cmd.String("firmware"),
+			restore:    cmd.String("restore"),
 			kernel:     cmd.String("kernel"),
 			initrd:     cmd.String("initrd"),
 			iterations: cmd.Int("bench"),
@@ -313,15 +317,22 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 
 		bench := cmd.IsSet("bench")
 		firmwareSet := cmd.IsSet("firmware")
+		restoreSet := cmd.IsSet("restore")
+		kernelSet := cmd.IsSet("kernel")
+		initrdSet := cmd.IsSet("initrd")
 
 		switch {
+		case restoreSet && strings.TrimSpace(opts.restore) == "":
+			return options{}, errors.New("--restore requires apple or a " + ipswBuild + " IPSW path")
+		case restoreSet && (firmwareSet || bench || kernelSet || initrdSet):
+			return options{}, errors.New("--restore cannot be combined with --firmware, --kernel, --initrd or --bench")
 		case firmwareSet && strings.TrimSpace(opts.firmware) == "":
 			return options{}, errors.New("--firmware requires apple or a raw firmware path")
-		case firmwareSet && (bench || cmd.IsSet("kernel") || cmd.IsSet("initrd")):
+		case firmwareSet && (bench || kernelSet || initrdSet):
 			return options{}, errors.New("--firmware cannot be combined with --kernel, --initrd or --bench")
-		case cmd.IsSet("kernel") && opts.kernel == "":
+		case kernelSet && opts.kernel == "":
 			return options{}, errors.New("--kernel requires a Linux Image path")
-		case cmd.IsSet("initrd") && (opts.kernel == "" || opts.initrd == ""):
+		case initrdSet && (opts.kernel == "" || opts.initrd == ""):
 			return options{}, errors.New("--initrd requires --kernel and a nonempty initramfs path")
 		case bench && opts.kernel != "":
 			return options{}, errors.New("--bench and --kernel cannot be combined")

@@ -5,8 +5,11 @@ use super::{Access, BASE, GICD, GICR, SIZE};
 pub const RESET: u64 = 0x0010_0000;
 pub const ROM_SIZE: usize = 1 << 20;
 pub const CFG: u64 = 0x0040_0000;
-pub const CFG_SIZE: usize = 1 << 16;
+// The last 8 bytes of the configuration window also receive XNU requests.
+pub const CFG_SIZE: usize = 1 << 20;
 pub const PANIC: u64 = 0x2007_0000;
+pub const CTRR: u64 = 0x3026_0000;
+const CTRR_SIZE: usize = 1 << 16;
 pub const BDIF: u64 = 0x3000_0000;
 const BDIF_SIZE: usize = 2 << 20;
 
@@ -59,6 +62,10 @@ impl Board {
 
     pub fn config(self, pa: u64, len: usize) -> bool {
         self.apple && contains(CFG, CFG_SIZE, pa, len)
+    }
+
+    pub fn ctrr(self, pa: u64, len: usize) -> bool {
+        self.apple && contains(CTRR, CTRR_SIZE, pa, len)
     }
 
     pub fn bdif(self, pa: u64, len: usize) -> bool {

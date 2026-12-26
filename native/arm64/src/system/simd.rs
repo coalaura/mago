@@ -1,4 +1,4 @@
-//! Baseline vector operations used by Linux context switches and static libc.
+//! Vector operations used by Linux, static libc and the VMApple restore kernel.
 //! Keep the guest register file separate from host FP and SIMD state.
 use super::Vp;
 use anyhow::{Result, bail, ensure};
@@ -6,6 +6,73 @@ use std::ops::{Add, Div, Mul, Sub};
 
 const CPACR_EL1: u32 = 0xc082;
 const FPCR: u32 = 0xda20;
+
+// AESE/AESD apply the round key before substitution. AES-NI applies it
+// last, so use a zero key there. AESMC only needs the mixing operation.
+fn aes_round(op: u32, dst: u128, src: u128) -> Result<u128> {
+    use std::arch::x86_64::*;
+    ensure!(
+        is_x86_feature_detected!("aes"),
+        "guest AES instruction requires host AES-NI"
+    );
+    // SAFETY: AES-NI checked above. A vector and a u128 have identical size,
+    // and both accept all bit patterns.
+    unsafe {
+        let input = std::mem::transmute::<u128, __m128i>(if op < 2 { dst ^ src } else { src });
+        let zero = _mm_setzero_si128();
+        let value = match op {
+            0 => _mm_aesenclast_si128(input, zero),
+            1 => _mm_aesdeclast_si128(input, zero),
+            2 => _mm_aesenc_si128(_mm_aesdeclast_si128(input, zero), zero),
+            _ => _mm_aesimc_si128(input),
+        };
+        Ok(std::mem::transmute::<__m128i, u128>(value))
+    }
+}
+
+fn words(v: u128) -> [u32; 4] {
+    std::array::from_fn(|i| (v >> (i * 32)) as u32)
+}
+
+fn pack(v: [u32; 4]) -> u128 {
+    v.into_iter().rev().fold(0, |x, y| x << 32 | u128::from(y))
+}
+
+// SHA1C, SHA1P and SHA1M update four state words per instruction.
+fn sha1_rounds(op: u32, state: u128, mut e: u32, schedule: u128) -> u128 {
+    let [mut a, mut b, mut c, mut d] = words(state);
+    for word in words(schedule) {
+        let f = match op {
+            0 => (b & c) ^ (!b & d),
+            1 => b ^ c ^ d,
+            _ => (b & c) ^ (b & d) ^ (c & d),
+        };
+        let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(word);
+        (a, b, c, d, e) = (next, a, b.rotate_right(2), c, d);
+    }
+    pack([a, b, c, d])
+}
+
+// SHA256H and SHA256H2 take the state halves in opposite orders.
+fn sha256_rounds(second: bool, dst: u128, src: u128, schedule: u128) -> u128 {
+    let (low, high) = if second { (src, dst) } else { (dst, src) };
+    let [mut a, mut b, mut c, mut d] = words(low);
+    let [mut e, mut f, mut g, mut h] = words(high);
+    for word in words(schedule) {
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let choice = (e & f) ^ (!e & g);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let temp1 = h.wrapping_add(word).wrapping_add(choice).wrapping_add(sum1);
+        let next = temp1.wrapping_add(majority).wrapping_add(sum0);
+        (a, b, c, d, e, f, g, h) = (next, a, b, c, d.wrapping_add(temp1), e, f, g);
+    }
+    if second {
+        pack([e, f, g, h])
+    } else {
+        pack([a, b, c, d])
+    }
+}
 
 fn repeat(value: u128, bits: u32) -> u128 {
     let mask = (1u128 << bits) - 1;
@@ -74,6 +141,304 @@ impl Vp {
         let lanes = if q { 128 } else { 64 };
         let narrow = (1u128 << bits) - 1;
         let value = match w & 0xfffffc00 {
+            _ if matches!(w & 0xbf3ffc00, 0x2e31a800 | 0x2e30a800) => {
+                // UMINV / UMAXV
+                ensure!(bits < 64 && (q || bits < 32), "invalid reduction width");
+                let min = w & (1 << 16) != 0;
+                let mut out = a & narrow;
+                for i in 1..lanes / bits {
+                    let x = (a >> (i * bits)) & narrow;
+                    out = if min { out.min(x) } else { out.max(x) };
+                }
+                out
+            }
+            _ if matches!(w & 0xbf20fc00, 0x2e203400 | 0x2e203c00 | 0x2e208c00) => {
+                // CMHI / CMHS / CMEQ
+                ensure!(q || bits < 64, "invalid compare width");
+                let mut out = 0;
+                for i in 0..lanes / bits {
+                    let x = (a >> (i * bits)) & narrow;
+                    let y = (b >> (i * bits)) & narrow;
+                    let matches = match w >> 10 & 63 {
+                        13 => x > y,
+                        15 => x >= y,
+                        _ => x == y,
+                    };
+                    if matches {
+                        out |= narrow << (i * bits);
+                    }
+                }
+                out
+            }
+            _ if w & 0xbf3ffc00 == 0x0e209800 => {
+                // CMEQ (zero)
+                ensure!(q || bits < 64, "invalid compare width");
+                let mut out = 0;
+                for i in 0..lanes / bits {
+                    if (a >> (i * bits)) & narrow == 0 {
+                        out |= narrow << (i * bits);
+                    }
+                }
+                out
+            }
+            _ if w & 0x9f80fc00 == 0x0f00a400 && w & 0x00780000 != 0 => {
+                // SSHLL / USHLL, low or high half
+                let imm = (w >> 16) & 127;
+                ensure!((8..64).contains(&imm), "invalid widening shift");
+                let width = 1 << imm.ilog2();
+                let x = if q { a >> 64 } else { a };
+                let field = (1u128 << width) - 1;
+                let wide = (1u128 << (2 * width)) - 1;
+                let mut out = 0;
+                for i in 0..64 / width {
+                    let mut lane = (x >> (i * width)) & field;
+                    if w & (1 << 29) == 0 && lane >> (width - 1) != 0 {
+                        lane |= field << width;
+                    }
+                    out |= ((lane << (imm - width)) & wide) << (i * width * 2);
+                }
+                out
+            }
+            _ if w & 0xbf3ffc00 == 0x0e31b800 => {
+                // ADDV
+                ensure!(bits < 64 && (q || bits < 32), "invalid reduction width");
+                let mut sum = 0;
+                for i in 0..lanes / bits {
+                    sum += (a >> (i * bits)) & narrow;
+                }
+                sum & narrow
+            }
+            _ if matches!(w & 0xbf20bc00, 0x0e001800 | 0x0e003800) => {
+                // UZP1/2 or ZIP1/2
+                ensure!(q || bits < 64, "invalid shuffle width");
+                let half = lanes / bits / 2;
+                let high = w >> 14 & 1;
+                let zip = w & (1 << 13) != 0;
+                let mut out = 0;
+                for i in 0..half {
+                    for (j, reg) in [(0, a), (1, b)] {
+                        let (src, dst) = if zip {
+                            (i + high * half, 2 * i + j)
+                        } else {
+                            (2 * i + high, i + j * half)
+                        };
+                        out |= ((reg >> (src * bits)) & narrow) << (dst * bits);
+                    }
+                }
+                out
+            }
+            _ if w & 0xbf80fc00 == 0x0f008400 && w & 0x00780000 != 0 => {
+                // SHRN / SHRN2
+                let imm = (w >> 16) & 127;
+                ensure!(imm < 64, "invalid narrowing shift");
+                let width = 1 << imm.ilog2();
+                let mut out = 0;
+                for i in 0..64 / width {
+                    let x = a >> ((i + 1) * 2 * width - imm);
+                    out |= (x & ((1u128 << width) - 1)) << (i * width);
+                }
+                if q {
+                    out << 64 | self.vectors[rd as usize] & (u64::MAX as u128)
+                } else {
+                    out
+                }
+            }
+            _ if w & 0xbfe0fc00 == 0x2e601c00 => {
+                let select = self.vectors[rd as usize];
+                ((a & select) | (b & !select)) & mask
+            }
+            _ if w & 0x9ff81c00 == 0x0f001400 && w >> 12 & 15 < 12 => {
+                // ORR / BIC immediate
+                let imm = vector_immediate(w & !(1 << 12))?;
+                let dst = self.vectors[rd as usize];
+                if w & (1 << 29) != 0 {
+                    (dst & imm) & mask
+                } else {
+                    (dst | imm) & mask
+                }
+            }
+            _ if w & 0xffe08400 == 0x6e000400 => {
+                // INS (element)
+                let imm = w >> 16 & 31;
+                ensure!(imm & 15 != 0, "invalid INS lane");
+                let bits = 8 << imm.trailing_zeros();
+                let dst = (imm * 4) & !(bits - 1);
+                let src = ((w >> 11 & 15) * 8) & !(bits - 1);
+                let field = ((1u128 << bits) - 1) << dst;
+                (self.vectors[rd as usize] & !field) | (((a >> src) << dst) & field)
+            }
+            _ if w & 0xbfbffc00 == 0x2ea0f800 => {
+                // FNEG
+                ensure!(q || bits == 32, "invalid FNEG width");
+                (a ^ repeat(1u128 << (bits - 1), bits)) & mask
+            }
+            _ if w & 0xbfa0fc00 == 0x2ea01c00 => {
+                // BIT / BIF
+                let select = if w & (1 << 22) == 0 { b } else { !b };
+                ((a & select) | (self.vectors[rd as usize] & !select)) & mask
+            }
+            0x5ef1b800 => u128::from((a as u64).wrapping_add((a >> 64) as u64)), // ADDP
+            _ if w & 0xbfc0f400 == 0x2f80a000 => {
+                // UMULL / UMULL2 with indexed 32-bit element
+                let index = (w >> 21 & 1) | (w >> 10 & 2);
+                let x = if q { a >> 64 } else { a };
+                let y = (b >> (32 * index)) & narrow;
+                let low = (x & narrow) * y;
+                let high = ((x >> 32) & narrow) * y;
+                low | (high << 64)
+            }
+            _ if w & 0xbffffc00 == 0x2e200800 => {
+                let mut bytes = a.to_le_bytes();
+                for chunk in bytes.chunks_exact_mut(4) {
+                    chunk.reverse();
+                }
+                u128::from_le_bytes(bytes) & mask
+            }
+            0x5e280800 => u128::from((a as u32).rotate_right(2)), // SHA1H
+            0x5e281800 => {
+                // SHA1SU1
+                let t = self.vectors[rd as usize] ^ (a >> 32);
+                let mut words = words(t).map(|x| x.rotate_left(1));
+                words[3] ^= words[0].rotate_left(1);
+                pack(words)
+            }
+            _ if w & 0xffe0fc00 == 0x5e003000 => {
+                // SHA1SU0
+                let dst = self.vectors[rd as usize];
+                dst ^ b ^ ((dst >> 64) | (a << 64))
+            }
+            _ if matches!(w & 0xffe0fc00, 0x5e000000 | 0x5e001000 | 0x5e002000) => {
+                sha1_rounds(w >> 12 & 3, self.vectors[rd as usize], a as u32, b)
+            }
+            0x5e282800 => {
+                // SHA256SU0
+                let mut dst = words(self.vectors[rd as usize]);
+                let next = words((self.vectors[rd as usize] >> 32) | (a << 96));
+                for (d, x) in dst.iter_mut().zip(next) {
+                    *d = d.wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3));
+                }
+                pack(dst)
+            }
+            _ if w & 0xffe0fc00 == 0x5e006000 => {
+                // SHA256SU1
+                let mut dst = words(self.vectors[rd as usize]);
+                let next = words((a >> 32) | (b << 96));
+                let prev = words(b);
+                for i in 0..4 {
+                    let x = if i < 2 { prev[i + 2] } else { dst[i - 2] };
+                    dst[i] = dst[i]
+                        .wrapping_add(next[i])
+                        .wrapping_add(x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10));
+                }
+                pack(dst)
+            }
+            _ if w & 0xffe0ec00 == 0x5e004000 => {
+                sha256_rounds(w & (1 << 12) != 0, self.vectors[rd as usize], a, b)
+            }
+            0x9e630000 | 0x1e630000 | 0x7e61d800 => {
+                // UCVTF
+                let value = match w & 0xfffffc00 {
+                    0x9e630000 => self.read(rn),
+                    0x1e630000 => self.read(rn) as u32 as u64,
+                    _ => a as u64,
+                };
+                ensure!(
+                    self.regs.get(&FPCR).copied().unwrap_or(0) & (3 << 22) == 0,
+                    "unsupported FP rounding mode"
+                );
+                (value as f64).to_bits().into()
+            }
+            0x1e790000 | 0x9e790000 => {
+                // FCVTZU
+                let value = f64::from_bits(a as u64);
+                self.write(
+                    rd,
+                    if w >> 31 != 0 {
+                        value as u64
+                    } else {
+                        value as u32 as u64
+                    },
+                );
+                return Ok(());
+            }
+            _ if w & 0xffffcc00 == 0x4e284800 => {
+                aes_round(w >> 12 & 3, self.vectors[rd as usize], a)?
+            }
+            _ if w & 0xffe0fc00 == 0x5e000400 => {
+                // DUP scalar (MOV from a vector element)
+                let imm = w >> 16 & 31;
+                ensure!(imm & 15 != 0, "invalid scalar lane");
+                let bits = 8 << imm.trailing_zeros();
+                (a >> ((imm * 4) & !(bits - 1))) & ((1u128 << bits) - 1)
+            }
+            _ if w & 0xbfe0fc00 == 0x0ee0e000 => {
+                // PMULL/PMULL2, carryless multiplication of two 64-bit lanes.
+                let shift = if q { 64 } else { 0 };
+                let x = (a >> shift) & narrow;
+                let y = (b >> shift) & narrow;
+                let mut out = 0;
+                for i in 0..64 {
+                    out ^= (x << i) & 0u128.wrapping_sub(y >> i & 1);
+                }
+                out
+            }
+            _ if w & 0xbfe0fc00 == 0x2e809400 => {
+                // UDOT
+                let mut out = words(self.vectors[rd as usize]);
+                for i in 0..lanes / 8 {
+                    let x = (a >> (8 * i)) as u8 as u32;
+                    let y = (b >> (8 * i)) as u8 as u32;
+                    let accum = &mut out[i as usize / 4];
+                    *accum = accum.wrapping_add(x * y);
+                }
+                pack(out) & mask
+            }
+            _ if w & 0xbf3fbc00 == 0x2e202800 => {
+                // UADDLP / UADALP
+                ensure!(bits < 64, "invalid pairwise sum");
+                let acc = if w & (1 << 14) != 0 {
+                    self.vectors[rd as usize]
+                } else {
+                    0
+                };
+                let field = (1u128 << (2 * bits)) - 1;
+                let mut out = 0;
+                for i in (0..lanes).step_by(2 * bits as usize) {
+                    let pair = ((a >> i) & narrow) + ((a >> (i + bits)) & narrow);
+                    out |= ((pair + ((acc >> i) & field)) & field) << i;
+                }
+                out
+            }
+            _ if matches!(w & 0xbf20fc00, 0x0e209c00 | 0x0e209400 | 0x2e209400) => {
+                // MUL / MLA / MLS. Only the low half of each product survives.
+                ensure!(bits < 64, "invalid multiply width");
+                let mut out = 0;
+                for i in (0..lanes).step_by(bits as usize) {
+                    let product = ((a >> i) & narrow) * ((b >> i) & narrow);
+                    let dst = (self.vectors[rd as usize] >> i) & narrow;
+                    let result = if w & (1 << 11) != 0 {
+                        product
+                    } else if w & (1 << 29) != 0 {
+                        dst.wrapping_sub(product)
+                    } else {
+                        dst + product
+                    };
+                    out |= (result & narrow) << i;
+                }
+                out
+            }
+            _ if w & 0xbf20fc00 == 0x2e20c000 => {
+                // UMULL / UMULL2
+                ensure!(bits < 64, "invalid widening multiply width");
+                let start = if q { 64 } else { 0 };
+                let mut out = 0;
+                for i in (0..64).step_by(bits as usize) {
+                    let x = (a >> (i + start)) & narrow;
+                    let y = (b >> (i + start)) & narrow;
+                    out |= (x * y) << (i * 2);
+                }
+                out
+            }
             // INS from a general-purpose register.
             _ if w & 0xffe0fc00 == 0x4e001c00 => {
                 let imm = w >> 16 & 31;
@@ -122,8 +487,13 @@ impl Vp {
                 }
                 out
             }
-            _ if w & 0x00780000 != 0 && matches!(w & 0xbf80fc00, 0x2f000400 | 0x0f005400) => {
-                // USHR / SHL
+            _ if w & 0x00780000 != 0
+                && matches!(
+                    w & 0xbf80fc00,
+                    0x2f000400 | 0x0f000400 | 0x0f005400 | 0x2f001400 | 0x0f001400
+                ) =>
+            {
+                // USHR / SSHR / SHL / USRA / SSRA
                 let imm = w >> 16 & 127;
                 ensure!(imm >= 8, "invalid shift width");
                 let bits = 1 << imm.ilog2();
@@ -131,12 +501,20 @@ impl Vp {
                 let mut out = 0;
                 for i in 0..lanes / bits {
                     let part = (a >> (i * bits)) & field;
-                    let shifted = if w & (1 << 29) != 0 {
+                    let shifted = if w & 0x20004000 == 0 {
+                        let signed = ((part << (128 - bits)) as i128) >> (128 - bits);
+                        (signed >> (2 * bits - imm)) as u128
+                    } else if w & (1 << 29) != 0 {
                         part >> (2 * bits - imm)
                     } else {
                         part << (imm - bits)
                     };
-                    out |= (shifted & field) << (i * bits);
+                    let acc = if w & 0xf000 == 0x1000 {
+                        self.vectors[rd as usize] >> (i * bits)
+                    } else {
+                        0
+                    };
+                    out |= (shifted.wrapping_add(acc) & field) << (i * bits);
                 }
                 out
             }
@@ -186,7 +564,7 @@ impl Vp {
             // Reject other modes instead of silently changing rounding.
             _ if w & 0xffa0cc00 == 0x1e200800 => {
                 let fpcr = self.regs.get(&FPCR).copied().unwrap_or(0);
-                ensure!(fpcr == 0, "unsupported FPCR mode");
+                ensure!(fpcr == 0, "unsupported FPCR mode {fpcr:#x}");
 
                 let op = w >> 12 & 3;
                 if w & (1 << 22) != 0 {
@@ -301,5 +679,78 @@ mod tests {
         assert_eq!(vp.vectors[2], u128::from(3.0f64.to_bits()));
         vp.regs.insert(FPCR, 1 << 22);
         assert!(vp.simd(0x1e610802).is_err());
+    }
+
+    #[test]
+    fn restore_instructions_match_unicorn() {
+        // Independent, single-instruction results from Unicorn 2.1.4 (CPU_MAX).
+        let mut vp = Vp::for_test(BASE, 4);
+        for (opcode, expected) in [
+            (0x6e31a820, 0x00000000000000000000000000000001),
+            (0x6e30a820, 0x000000000000000000000000000000d1),
+            (0x6e223420, 0x0000000000ff0000ff00000000ffff00),
+            (0x6e223c20, 0x0000000000ff0000ff00000000ffff00),
+            (0x6e228c20, 0x00000000000000000000000000000000),
+            (0x4e209820, 0x00000000000000000000000000000000),
+            (0x6f08a420, 0x000600780049008e002100c2000100b9),
+            (0x2f10a420, 0x00000ea50000bb8e00008ed10000c848),
+            (0x0f20a420, 0x000000000ea5bb8effffffff8ed1c848),
+            (0x4eb1b820, 0x000000000000000000000000c5b1cf1d),
+            (0x4e821820, 0xfe13fabc9b005a5a21c201b98ed1c848),
+            (0x4e825820, 0x91c7c89305c1dcdc0678498e0ea5bb8e),
+            (0x4e823820, 0x05c1dcdc0ea5bb8e9b005a5a8ed1c848),
+            (0x4e827820, 0x91c7c8930678498efe13fabc21c201b9),
+            (0x4f3a8420, 0x388708063a3b47210788d7783f004332),
+            (0x0f3a8420, 0x0000000000000000388708063a3b4721),
+            (0x6e621c20, 0x8660498fa8c3f3b906c19b8c8e005848),
+            (0x4f047400, 0x97a7913cd6d009af8788d778bf004332),
+            (0x6e080420, 0x17a7913c56d009af0ea5bb8e8ed1c848),
+            (0x6ee0f820, 0x8678498e21c201b98ea5bb8e8ed1c848),
+            (0x6ee21c20, 0x17bf811c57d009ad0fa4f75a1fd1c212),
+            (0x6ea21c20, 0x066059ae20c201bb06899bacae004968),
+            (0x5ef1b820, 0x0000000000000000151e051cb093ca01),
+            (0x2f82a020, 0x08de5dba6433dbec567936ab8e29b950),
+            (0x6e200820, 0x8e497806b901c2218ebba50e48c8d18e),
+            (0x5e280820, 0x00000000000000000000000023b47212),
+            (0x5e281820, 0xe9d8c088a15080424c95ad82634bf178),
+            (0x5e023020, 0x88c5e22126123b5b15ee9a98f2d010c7),
+            (0x5e020020, 0x48206285dbdaae96441d85a6dffad5be),
+            (0x5e021020, 0x143676356835c1f94ec0fee5a6eb3c36),
+            (0x5e022020, 0x4856c68998232d1e683ca483e40323a6),
+            (0x5e282820, 0x0a7d4a69f564c29b5da54c0a04204dd5),
+            (0x5e026020, 0xb95fc4ab1a5ffc4a46caa45acfdc62f5),
+            (0x5e024020, 0xc3a84a6cce900427303a1949d09393bb),
+            (0x5e025020, 0x2f8af8fcd79bd41f751bf4bfa6f64382),
+            (0x4e284820, 0xf5d83d37013e6147c89e304282c950da),
+            (0x4e285820, 0x56fabf3ee351b8ff02efced640392dbd),
+            (0x4e286820, 0xb43d92a25144c7898b76197ac6b0258c),
+            (0x4e287820, 0x2c770ae83f5da990f546674a6740847c),
+            (0x5e010420, 0x00000000000000000000000000000048),
+            (0x4f210420, 0x000000000000000000000000ffffffff),
+            (0x4ee2e020, 0x035f6bdb8302fd398e6118ac0fb3311c),
+            (0x0ee2e020, 0x0030c21921fc6ed79919e74a69071450),
+            (0x7e61d820, 0x000000000000000043ad4b771d1da391),
+            (0x6e829420, 0x17a87c7c56d0c1a9078a6edf3f00f8cc),
+            (0x6ea02820, 0x00000000283a4b47000000009d7783d6),
+            (0x6ea06820, 0x17a7913c7f0a54f60788d778dc77c708),
+            (0x6f7f1420, 0x1ae3b60367b10a8b0edbb53f86692756),
+            (0x4f201420, 0x17a7913c56d009af0788d7783f004331),
+            (0x0ea29c20, 0x00000000000000002fa936088e29b950),
+            (0x0ea29420, 0x000000000000000037320d80cd29fc82),
+            (0x6e629420, 0x185f64b2596a1bd3c423a170b40089e2),
+            (0x2ea2c020, 0x0054543f2fa93608567936ab8e29b950),
+            (0x6e22c020, 0x03665d483908518a20be0e6600fa87dc),
+        ] {
+            if opcode & 0xffffcc00 == 0x4e284800 && !is_x86_feature_detected!("aes") {
+                continue;
+            }
+            vp.vectors[..3].copy_from_slice(&[
+                0x17a7913c56d009af0788d7783f004332,
+                0x0678498e21c201b90ea5bb8e8ed1c848,
+                0x91c7c893fe13fabc05c1dcdc9b005a5a,
+            ]);
+            vp.simd(opcode).unwrap();
+            assert_eq!(vp.vectors[0], expected, "opcode {opcode:#x}");
+        }
     }
 }

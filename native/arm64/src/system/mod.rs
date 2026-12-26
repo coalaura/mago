@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
 
-pub use apple::firmware;
+pub use apple::{firmware, xnu};
 pub use console::Console;
 
 const BASE: u64 = 0x4000_0000;
@@ -45,6 +45,8 @@ const HZ: u64 = 24_000_000;
 const UART_POLL_TICKS: u64 = HZ / 100;
 const BTYPE: u64 = 3 << 10;
 const PAN: u64 = 1 << 22;
+const UAO: u64 = 1 << 23;
+const DIT: u64 = 1 << 24;
 const FIQ: u64 = 1 << 6;
 const IRQ: u64 = 1 << 7;
 const QUANTUM: u64 = 4096;
@@ -53,12 +55,13 @@ enum Target {
     Check,
     Linux,
     Apple(Box<apple::Devices>),
+    Xnu(Box<apple::Devices>),
 }
 
 impl Target {
     fn apple(&mut self) -> Result<&mut apple::Devices> {
         match self {
-            Self::Apple(dev) => Ok(dev),
+            Self::Apple(dev) | Self::Xnu(dev) => Ok(dev),
             _ => bail!("VMApple devices unavailable"),
         }
     }
@@ -190,7 +193,7 @@ impl Vp {
 
     fn new(boot: Boot) -> Result<Self> {
         let board = match &boot.target {
-            Target::Apple(dev) => dev.board,
+            Target::Apple(dev) | Target::Xnu(dev) => dev.board,
             _ => Board::default(),
         };
         let mut dist = Distributor::new(
@@ -289,6 +292,19 @@ impl Vp {
                 "firmware exited before completing the storage probe"
             );
         }
+        if let Target::Xnu(dev) = &self.boot.target {
+            ensure!(
+                dev.config_read && apple::booted(&serial),
+                "XNU exited before completing early startup"
+            );
+            ensure!(
+                !self.user()
+                    && self.mmu.sctlr & 1 != 0
+                    && self.mmu.tcr >> 30 & 3 == 1
+                    && self.frame.pc >> 48 == 0xffff,
+                "incomplete XNU boot or unexpected EL1 translation state"
+            );
+        }
         if matches!(self.boot.target, Target::Check) {
             ensure!(
                 self.mmu.sctlr & 1 != 0
@@ -335,7 +351,7 @@ impl Vp {
             self.cache.flush();
         }
 
-        self.pstate = value & (0x3cf | PAN | BTYPE);
+        self.pstate = value & (0x3cf | PAN | UAO | DIT | BTYPE);
         self.mmu.pan = self.pstate & PAN != 0;
         self.frame.nzcv = std::array::from_fn(|i| ((value >> (31 - i)) & 1) as u8);
     }
@@ -357,7 +373,7 @@ impl Vp {
         } else {
             self.pstate & PAN
         };
-        self.state(0x3c5 | flags | pan);
+        self.state(0x3c5 | flags | pan | (self.pstate & DIT));
 
         if irq {
             self.irqs += 1;
@@ -444,7 +460,7 @@ impl Vp {
         while !self.pending() {
             ensure!(
                 !self.mmu.board.apple || self.start.elapsed() < apple::PROBE_TIMEOUT,
-                "firmware stalled waiting for interrupt"
+                "VMApple stalled waiting for interrupt"
             );
             let now = self.ticks();
             let delta = self
@@ -528,6 +544,20 @@ impl Vp {
                     self.instructions < 500_000_000 && self.start.elapsed() < apple::PROBE_TIMEOUT,
                     "firmware probe timed out before completing the storage probe"
                 );
+            }
+            if let Target::Xnu(dev) = &self.boot.target {
+                // Driver ordering varies from boot to boot. Stop when IOKit
+                // reads the VMApple configuration, before peripheral setup.
+                if dev.config_read {
+                    return Ok(());
+                }
+                if self.entries.is_multiple_of(4096) {
+                    ensure!(
+                        self.instructions < 3_000_000_000
+                            && self.start.elapsed() < apple::PROBE_TIMEOUT,
+                        "XNU early boot timed out"
+                    );
+                }
             }
             let index = self.entries as usize % self.history.len();
             self.history[index] = self.frame.pc;
@@ -659,6 +689,9 @@ impl Vp {
             _ if vector => self.simd(w)?,
             0xd4000002 if !self.user() => match self.frame.x[0] as u32 {
                 0x84000008 => return Ok(true),
+                call @ (0xc1000000..=0xc1000001 | 0xc10000f0) if self.mmu.board.apple => {
+                    self.apple_hvc(call)?;
+                }
                 0x84000009 => bail!("guest requested a reset"),
                 0x84000000 => self.frame.x[0] = 0x10000,
                 0x8400000a => {

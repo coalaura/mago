@@ -1,4 +1,4 @@
-use super::{Access, Fault, GICD_SIZE, GICR_SIZE, PAGE, Vp, board};
+use super::{Access, Fault, GICD_SIZE, GICR_SIZE, PAGE, UAO, Vp, board};
 use crate::decode::{Memory, Op, Operand, ZERO, decode, memory_offset};
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
@@ -14,6 +14,49 @@ struct Transfer {
     pair: Option<usize>,
     writeback: i32,
     exclusive: bool,
+}
+
+fn replicate(w: u32) -> bool {
+    w & 0xbffff000 == 0x0d40c000 // LD1R
+}
+
+fn multiple(w: u32) -> bool {
+    w & 0xbf200000 == 0x0c000000
+}
+
+// LD1..4 and ST1..4. LD1/ST1 transfer whole registers in sequence,
+// while the other forms interleave elements of each register.
+fn structure(w: u32) -> Result<(usize, usize, usize)> {
+    let len = if w & (1 << 30) != 0 { 16 } else { 8 };
+    let (regs, interleave) = match w >> 12 & 15 {
+        7 => (1, false),
+        10 => (2, false),
+        6 => (3, false),
+        2 => (4, false),
+        8 => (2, true),
+        4 => (3, true),
+        0 => (4, true),
+        _ => bail!("unsupported structure transfer"),
+    };
+    let width = if interleave { 1 << (w >> 10 & 3) } else { len };
+    ensure!(!interleave || width < len, "invalid structure element size");
+    Ok((len * regs, regs, width))
+}
+
+// LD1/ST1 single element, base register without writeback. Q:S:size
+// gives the byte offset, except bit 10 selects D rather than S.
+fn single_lane(w: u32) -> Option<(usize, usize)> {
+    if w & 0xbfbf2000 != 0x0d000000 {
+        return None;
+    }
+    let offset = (((w >> 30 & 1) << 3) | (w >> 10 & 7)) as usize;
+    match (w >> 14 & 3, offset & 3) {
+        (0, _) => Some((1, offset)),
+        (1, 0 | 2) => Some((2, offset)),
+        (2, 0) => Some((4, offset)),
+        (2, 1) if offset & 4 == 0 => Some((8, offset & 8)),
+        _ => None,
+    }
 }
 
 fn simd_memory(word: u32) -> Result<Memory> {
@@ -48,30 +91,34 @@ impl Vp {
         let rn = (w >> 5 & 31) as usize;
         let base = self.frame.x[rn];
 
-        if w & 0xbf200000 == 0x0c000000 {
-            let len = if w >> 30 & 1 == 1 { 16 } else { 8 };
-            let pair = match w >> 12 & 15 {
-                7 => None,
-                10 => Some(((w + 1) & 31) as usize),
-                _ => bail!("unsupported structure transfer"),
-            };
+        let structure_transfer = |len, writeback| Transfer {
+            va: base,
+            len,
+            load: w & (1 << 22) != 0,
+            signed: false,
+            wide: false,
+            pair: None,
+            writeback,
+            exclusive: false,
+        };
+        if replicate(w) {
+            return Ok(Some(structure_transfer(1 << (w >> 10 & 3), 0)));
+        }
+        if let Some((len, _)) = single_lane(w) {
+            return Ok(Some(structure_transfer(len, 0)));
+        }
+        if multiple(w) {
+            let (len, _, _) = structure(w)?;
             let writeback = if w & (1 << 23) != 0 {
                 ensure!(w >> 16 & 31 == 31, "unsupported register increment");
-                len * (1 + i32::from(pair.is_some()))
+                len as i32
             } else {
+                ensure!(w >> 16 & 31 == 0, "invalid structure offset");
                 0
             };
-            return Ok(Some(Transfer {
-                va: base,
-                len: len as usize,
-                load: w & (1 << 22) != 0,
-                signed: false,
-                wide: false,
-                pair,
-                writeback,
-                exclusive: false,
-            }));
+            return Ok(Some(structure_transfer(len, writeback)));
         }
+
         if w & 0x3b000000 == 0x18000000 {
             if w >> 30 == 3 {
                 return Ok(None); // PRFM literal
@@ -175,7 +222,7 @@ impl Vp {
         if super::atomic::is_atomic(w) {
             return self.atomic(w, ram);
         }
-        // LDTR/STTR use the unscaled offset format but EL0 permissions.
+        // LDTR/STTR use EL0 permissions unless UAO overrides them.
         // Never install their translations into the EL1 fast path.
         let unprivileged = w & 0x3f200c00 == 0x38000800;
         let encoding = if unprivileged { w & !0x800 } else { w };
@@ -201,6 +248,7 @@ impl Vp {
 
         let first = count.min((PAGE - va % PAGE) as usize);
         let map = self.mmu.board;
+        let user = self.user() || (unprivileged && self.pstate & UAO == 0);
         let mut spans = [
             (va, 0, first),
             (va.wrapping_add(first as u64), first, count - first),
@@ -213,7 +261,7 @@ impl Vp {
             }
 
             let va = *addr;
-            let pa = match self.mmu.walk(ram, va, self.user() || unprivileged, access) {
+            let pa = match self.mmu.walk(ram, va, user, access) {
                 Ok(pa) => pa,
                 Err(fault) => {
                     self.abort(fault)?;
@@ -252,18 +300,25 @@ impl Vp {
         }
 
         let vector = w & (1 << 26) != 0;
-        let mut buf = [0u8; 32];
+        let lane = single_lane(w);
+        let offset = lane.map_or(0, |(_, offset)| offset);
+        let mut buf = [0u8; 64];
         let regs = [Some(w & 31), transfer.pair.map(|reg| (reg as u32).min(31))];
+        let multi = multiple(w);
         if !transfer.load {
             self.exclusive = None;
 
-            for (dst, reg) in buf.chunks_mut(transfer.len).zip(regs.into_iter().flatten()) {
-                let value = if vector {
-                    self.vectors[reg as usize]
-                } else {
-                    u128::from(self.read(reg))
-                };
-                dst.copy_from_slice(&value.to_le_bytes()[..transfer.len]);
+            if multi {
+                self.structure_transfer(w, &mut buf, false)?;
+            } else {
+                for (dst, reg) in buf.chunks_mut(transfer.len).zip(regs.into_iter().flatten()) {
+                    let value = if vector {
+                        self.vectors[reg as usize] >> (offset * 8)
+                    } else {
+                        u128::from(self.read(reg))
+                    };
+                    dst.copy_from_slice(&value.to_le_bytes()[..transfer.len]);
+                }
             }
         }
 
@@ -283,6 +338,16 @@ impl Vp {
                     self.invalidations += u64::from(self.cache.written(pa));
                     ram.write_at(offset, bytes)?;
                 }
+            } else if map.ctrr(pa, len) {
+                self.mmio += 1;
+                // Direct kernel entry has no firmware-programmed read-only regions.
+                let value: u64 = match (pa - board::CTRR, len, transfer.load) {
+                    (0, 4, true) => 0x63747272,
+                    (4, 4, true) => 1,
+                    (0xa0, 8, true) => 0,
+                    _ => bail!("unsupported AVP CTRR access at {pa:#x}"),
+                };
+                bytes.copy_from_slice(&value.to_le_bytes()[..len]);
             } else if map.apple && pa == board::PANIC {
                 self.mmio += 1;
                 ensure!(transfer.load, "VMApple guest panic {:#x}", bytes[0]);
@@ -299,11 +364,24 @@ impl Vp {
             }
         }
 
-        if transfer.load {
+        if multi && transfer.load {
+            self.structure_transfer(w, &mut buf, true)?;
+        } else if transfer.load {
             for (src, reg) in buf.chunks(transfer.len).zip(regs.into_iter().flatten()) {
                 if vector {
-                    let mut value = [0; 16];
-                    value[..transfer.len].copy_from_slice(src);
+                    let mut value = if lane.is_some() {
+                        self.vectors[reg as usize].to_le_bytes()
+                    } else {
+                        [0; 16]
+                    };
+                    if replicate(w) {
+                        let size = if w & (1 << 30) != 0 { 16 } else { 8 };
+                        for dst in value[..size].chunks_exact_mut(transfer.len) {
+                            dst.copy_from_slice(src);
+                        }
+                    } else {
+                        value[offset..offset + transfer.len].copy_from_slice(src);
+                    }
                     self.vectors[reg as usize] = u128::from_le_bytes(value);
                     continue;
                 }
@@ -333,6 +411,27 @@ impl Vp {
         }
 
         Ok(true)
+    }
+
+    fn structure_transfer(&mut self, w: u32, buf: &mut [u8], load: bool) -> Result<()> {
+        let (total, regs, width) = structure(w)?;
+        for index in 0..regs {
+            let reg = &mut self.vectors[(w as usize + index) & 31];
+            let mut bytes = if load { [0; 16] } else { reg.to_le_bytes() };
+            for (lane, element) in bytes[..total / regs].chunks_exact_mut(width).enumerate() {
+                let offset = (lane * regs + index) * width;
+                let memory = &mut buf[offset..offset + width];
+                if load {
+                    element.copy_from_slice(memory);
+                } else {
+                    memory.copy_from_slice(element);
+                }
+            }
+            if load {
+                *reg = u128::from_le_bytes(bytes);
+            }
+        }
+        Ok(())
     }
 
     fn device_access(
@@ -373,8 +472,38 @@ impl Vp {
         let map = self.mmu.board;
         board::contains(map.gicd, GICD_SIZE as usize, pa, len)
             || board::contains(map.gicr, GICR_SIZE as usize, pa, len)
+            || map.ctrr(pa, len)
             || (map.apple && pa == board::PANIC && len == 1)
             || map.bdif(pa, len)
             || (io.is_mmio(pa) && io.is_mmio(pa.saturating_add(len as u64 - 1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::BASE;
+
+    #[test]
+    fn structure_lanes_and_interleaving() {
+        assert_eq!(single_lane(0x0d401820), Some((1, 6)));
+        assert_eq!(single_lane(0x4d4085b0), Some((8, 8)));
+        assert_eq!(single_lane(0x4d408000), Some((4, 8)));
+        assert_eq!(single_lane(0x4d409400), None);
+        assert_eq!(single_lane(0x0d40c000), None);
+
+        let mut vp = Vp::for_test(BASE, 0);
+        let mut data = std::array::from_fn::<_, 64, _>(|i| i as u8);
+        let ld4 = 0x4c40001e; // ld4 {v30.16b, v31.16b, v0.16b, v1.16b}, [x0]
+        vp.structure_transfer(ld4, &mut data, true).unwrap();
+        assert_eq!(
+            vp.vectors[0].to_le_bytes(),
+            std::array::from_fn(|i| 4 * i as u8 + 2)
+        );
+        let mut copy = [0u8; 64];
+        vp.structure_transfer(ld4 & !(1 << 22), &mut copy, false)
+            .unwrap();
+        assert_eq!(data, copy);
+        assert!(structure(0x0c400c00).is_err());
     }
 }

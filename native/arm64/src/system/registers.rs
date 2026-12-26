@@ -1,4 +1,4 @@
-use super::{Access, HZ, PAN, Vp};
+use super::{Access, DIT, HZ, PAN, UAO, Vp};
 use aarch64defs::{SystemReg as Reg, SystemRegEncoding};
 use anyhow::{Result, bail, ensure};
 use guestmem::GuestMemory;
@@ -83,7 +83,7 @@ impl Vp {
             || self.regs.get(&0xc708).copied().unwrap_or_default() & user_timer != 0
             || matches!(
                 raw,
-                0xda10 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
+                0xda10 | 0xda15 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
             );
         ensure!(
             !self.user() || user_accessible,
@@ -134,6 +134,8 @@ impl Vp {
                 _ => match raw {
                     0xc210 => self.state((self.pstate & !1) | (value & 1) | self.nzcv()),
                     0xc213 => self.state((self.pstate & !PAN) | (value & PAN) | self.nzcv()),
+                    0xc214 => self.state((self.pstate & !UAO) | (value & UAO) | self.nzcv()),
+                    0xda15 => self.state((self.pstate & !DIT) | (value & DIT) | self.nzcv()),
                     0xda10 => self.state(self.pstate | value & 0xf0000000),
                     0xda11 => self.pstate = (self.pstate & !0x3c0) | (value & 0x3c0),
                     0xdf10..=0xdf12 | 0xdf18..=0xdf1a => {
@@ -201,6 +203,8 @@ impl Vp {
                     }
                     0xc210 => self.pstate & 1,
                     0xc213 => self.pstate & PAN,
+                    0xc214 => self.pstate & UAO,
+                    0xda15 => self.pstate & DIT,
                     0xda10 => self.nzcv(),
                     0xda11 => self.pstate & 0x3c0,
                     0xc001 => 0x80000000,
