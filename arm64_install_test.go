@@ -261,6 +261,37 @@ func TestRestoreFlowControl(t *testing.T) {
 	}
 }
 
+func TestRestoreEngineExit(t *testing.T) {
+	session := restoreSession{started: true}
+
+	_, err := session.handle(dict{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "wait_for_storage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disconnected := serveRestore(new(bytes.Buffer), io.Discard, &session)
+	if !errors.Is(disconnected, io.EOF) {
+		t.Fatalf("expected transport EOF: %v", disconnected)
+	}
+
+	err = session.restoreResult(disconnected, nil)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("lost premature disconnect: %v", err)
+	}
+
+	exit := errors.New("exit status 1")
+
+	err = session.restoreResult(disconnected, exit)
+	if !errors.Is(err, exit) || !strings.Contains(err.Error(), "wait_for_storage") {
+		t.Fatalf("lost engine exit or checkpoint: %v", err)
+	}
+
+	err = session.restoreResult(io.ErrUnexpectedEOF, exit)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, exit) {
+		t.Fatalf("masked a truncated restore asset: %v", err)
+	}
+}
+
 func TestRestoreTransportCompletion(t *testing.T) {
 	session := restoreSession{serial: "VM0123456789", media: testRestoreMedia(t)}
 

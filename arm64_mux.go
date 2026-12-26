@@ -50,6 +50,8 @@ type restoreLink struct {
 	nextPort uint16
 }
 
+var errRestoreRead = errors.New("reading restore transport")
+
 func (mux *restoreMux) ports() (uint16, uint16) {
 	if mux.image != nil {
 		return mux.local, mux.image.remote
@@ -367,7 +369,7 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 	for first := true; ; first = false {
 		_, err := io.ReadFull(reader, frame[:4])
 		if err != nil {
-			return fmt.Errorf("reading restore transport: %w", err)
+			return fmt.Errorf("%w: %w", errRestoreRead, err)
 		}
 
 		size := binary.BigEndian.Uint32(frame[:4])
@@ -377,7 +379,7 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 
 		_, err = io.ReadFull(reader, frame[:size])
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errRestoreRead, err)
 		}
 
 		var packets [][]byte

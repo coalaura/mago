@@ -114,6 +114,22 @@ fn fp_scalar(bits: u128, double: bool) -> f64 {
     }
 }
 
+fn fp_from_gpr(word: u32, source: u64) -> u128 {
+    let wide = word >> 31 != 0;
+    let unsigned = word & (1 << 16) != 0;
+    let double = word & (1 << 22) != 0;
+    let signed_value = if wide { source as i64 } else { source as i32 as i64 };
+    let unsigned_value = if wide { source } else { source as u32 as u64 };
+
+    // Converting an X register through f64 can round twice for an S destination.
+    match (unsigned, double) {
+        (false, false) => (signed_value as f32).to_bits().into(),
+        (false, true) => (signed_value as f64).to_bits().into(),
+        (true, false) => (unsigned_value as f32).to_bits().into(),
+        (true, true) => (unsigned_value as f64).to_bits().into(),
+    }
+}
+
 fn fp_arithmetic<T>(op: u32, left: T, right: T) -> T
 where
     T: Mul<Output = T> + Div<Output = T> + Add<Output = T> + Sub<Output = T>,
@@ -400,29 +416,47 @@ impl Vp {
             _ if w & 0xffe0ec00 == 0x5e004000 => {
                 sha256_rounds(w & (1 << 12) != 0, self.vectors[rd as usize], a, b)
             }
-            0x1e220000 | 0x9e220000 | 0x1e620000 | 0x9e620000 | 0x5e61d800 => {
-                // SCVTF from W/X or a scalar D register.
+            _ if w & 0x7fbefc00 == 0x1e220000 => {
+                // SCVTF / UCVTF from W/X to S/D.
                 self.check_fp_rounding()?;
-                let value = match w & 0xfffffc00 {
-                    0x1e220000 | 0x1e620000 => self.read(rn) as i32 as i64,
-                    0x9e220000 | 0x9e620000 => self.read(rn) as i64,
-                    _ => a as i64,
+                fp_from_gpr(w, self.read(rn))
+            }
+            _ if matches!(w & 0xdffffc00, 0x5e21d800 | 0x0e21d800 | 0x4e21d800) => {
+                // SCVTF / UCVTF S, 2S, 4S. Scalar writes clear the upper lanes.
+                self.check_fp_rounding()?;
+                let unsigned = w & (1 << 29) != 0;
+                let convert = |lane: u32| {
+                    if unsigned {
+                        (lane as f32).to_bits()
+                    } else {
+                        (lane as i32 as f32).to_bits()
+                    }
                 };
-                if w & 0x400000 != 0 {
-                    (value as f64).to_bits().into()
+
+                if w & (1 << 28) != 0 {
+                    u128::from(convert(a as u32))
                 } else {
-                    (value as f32).to_bits().into()
+                    pack(words(a).map(convert)) & mask
                 }
             }
-            0x9e630000 | 0x1e630000 | 0x7e61d800 => {
-                // UCVTF
-                let value = match w & 0xfffffc00 {
-                    0x9e630000 => self.read(rn),
-                    0x1e630000 => self.read(rn) as u32 as u64,
-                    _ => a as u64,
-                };
+            _ if matches!(w & 0xdffffc00, 0x5e61d800 | 0x4e61d800) => {
+                // SCVTF / UCVTF D, 2D. There is no 1D vector encoding.
                 self.check_fp_rounding()?;
-                (value as f64).to_bits().into()
+                let unsigned = w & (1 << 29) != 0;
+                let convert = |lane: u64| {
+                    if unsigned {
+                        (lane as f64).to_bits()
+                    } else {
+                        (lane as i64 as f64).to_bits()
+                    }
+                };
+
+                let low = u128::from(convert(a as u64));
+                if w & (1 << 28) != 0 {
+                    low
+                } else {
+                    low | (u128::from(convert((a >> 64) as u64)) << 64)
+                }
             }
             0x1e790000 | 0x9e790000 => {
                 // FCVTZU
@@ -926,6 +960,58 @@ mod tests {
         vp.simd(0x4e0e2c20).unwrap(); // smov x0, v1.h[3]
         assert_eq!(vp.frame.x[0], 0xffff_ffff_ffff_8001);
         assert!(vp.simd(0x0e042c20).is_err());
+    }
+
+    #[test]
+    fn integer_to_float_scalar_sources() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.frame.x[1] = 17;
+        vp.vectors[1] = (-7i128) as u128;
+        vp.simd(0x5e21d821).unwrap(); // scvtf s1,s1
+        assert_eq!(vp.vectors[1], u128::from((-7f32).to_bits()));
+        assert_eq!(vp.frame.x[1], 17);
+
+        vp.vectors[1] = u128::MAX;
+        vp.simd(0x7e21d820).unwrap(); // ucvtf s0,s1
+        assert_eq!(vp.vectors[0], u128::from(4_294_967_296f32.to_bits()));
+        vp.simd(0x5e61d820).unwrap(); // scvtf d0,d1
+        assert_eq!(vp.vectors[0], u128::from((-1f64).to_bits()));
+        vp.simd(0x7e61d820).unwrap(); // ucvtf d0,d1
+        assert_eq!(vp.vectors[0], u128::from((u64::MAX as f64).to_bits()));
+
+        // One above a halfway point. Going through f64 would round down.
+        vp.frame.x[1] = (1 << 63) + (1 << 39) + 1;
+        vp.simd(0x9e230020).unwrap(); // ucvtf s0,x1
+        assert_eq!(vp.vectors[0], 0x5f000001);
+        vp.simd(0x1e230020).unwrap(); // ucvtf s0,w1
+        assert_eq!(vp.vectors[0], u128::from(1f32.to_bits()));
+    }
+
+    #[test]
+    fn integer_to_float_vector_lanes() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.vectors[1] = pack([u32::MAX, 16_777_217, 16_777_219, 0x80000000]);
+        vp.simd(0x0e21d820).unwrap(); // scvtf v0.2s,v1.2s
+        assert_eq!(words(vp.vectors[0]), [0xbf800000, 0x4b800000, 0, 0]);
+        vp.simd(0x6e21d821).unwrap(); // ucvtf v1.4s,v1.4s
+        assert_eq!(
+            words(vp.vectors[1]),
+            [0x4f800000, 0x4b800000, 0x4b800002, 0x4f000000]
+        );
+
+        vp.vectors[1] = (1 << 127) | 3;
+        vp.simd(0x4e61d820).unwrap(); // scvtf v0.2d,v1.2d
+        assert_eq!(vp.vectors[0], 0xc3e0000000000000_4008000000000000);
+        vp.simd(0x6e61d820).unwrap(); // ucvtf v0.2d,v1.2d
+        assert_eq!(vp.vectors[0], 0x43e0000000000000_4008000000000000);
+
+        let before = vp.vectors;
+        assert!(vp.simd(0x0e61d820).is_err()); // reserved 1D
+        assert!(vp.simd(0x2e61d820).is_err());
+        vp.regs.insert(FPCR, 1 << 22);
+        assert!(vp.simd(0x5e21d821).is_err());
+        assert!(vp.simd(0x4e21d820).is_err());
+        assert_eq!(vp.vectors, before);
     }
 
     #[test]

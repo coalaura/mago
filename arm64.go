@@ -231,8 +231,7 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 
 	protocolErr := serveRestore(output, input, session)
 	if protocolErr != nil {
-		// Stop at the next bulk IN and let the guest engine flush both
-		// images. The original host error is what matters to the caller.
+		// Stop at the next bulk IN and let the guest engine flush both images.
 		_, _ = input.Write([]byte{endSession})
 	}
 
@@ -241,12 +240,9 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 
 	childErr := cmd.Wait()
 
-	if protocolErr != nil {
-		return protocolErr
-	}
-
-	if childErr != nil {
-		return childErr
+	err = session.restoreResult(protocolErr, childErr)
+	if err != nil {
+		return err
 	}
 
 	if !quiet {

@@ -31,6 +31,9 @@ enable:
     isb
     mov x1, #0xc0000000
     ldr xzr, [x1]               // Fault, then skip the failing instruction
+    mov x9, #(3 << 20)
+    msr cpacr_el1, x9
+    isb
     adr x9, user
     mov x8, #0x40000000
     add x9, x9, x8
@@ -38,6 +41,18 @@ enable:
     msr spsr_el1, xzr
     eret
 user:
+    // Exercise both integer sources in the restore progress calculation.
+    mov w9, #7
+    scvtf s0, w9
+    mov w8, #-4
+    fmov s1, w8
+    scvtf s1, s1
+    fdiv s0, s0, s1
+    fmov s1, #2.0
+    fmul s0, s0, s1
+    fcvtzs w8, s0
+    cmn w8, #3
+    b.ne fail
     svc #7
 fail:
     brk #1

@@ -46,6 +46,7 @@ type restoreSession struct {
 	serial                       string
 	media                        *restoreMedia
 	started, finished            bool
+	lastCheckpoint               string
 	failure                      string
 }
 
@@ -140,7 +141,9 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 		}
 	case "CheckpointMsg":
 		name, _ := message["CHECKPOINT_NAME"].(string)
-		complete, _ := message["CHECKPOINT_COMPLETE"].(bool)
+		if name != "" {
+			session.lastCheckpoint = name
+		}
 
 		// plist decodes negative checkpoint results as int64.
 		result, signed := message["CHECKPOINT_RESULT"].(int64)
@@ -149,6 +152,7 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			result = int64(unsigned)
 		}
 
+		complete, _ := message["CHECKPOINT_COMPLETE"].(bool)
 		if complete && result != 0 && session.failure == "" {
 			detail, _ := message["CHECKPOINT_ERROR"].(string)
 			session.failure = fmt.Sprintf("%.100q (%d) %.240q", name, result, detail)
@@ -249,6 +253,24 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	default:
 		return nil, fmt.Errorf("unsupported restore request %.100q", name)
 	}
+}
+
+func (session *restoreSession) restoreResult(protocolErr, childErr error) error {
+	if protocolErr == nil {
+		return childErr
+	}
+
+	// A stopped VP prints its diagnostic to stderr and closes the pipe.
+	// Only a transport read failure can be a symptom of that exit.
+	if childErr == nil || !errors.Is(protocolErr, errRestoreRead) {
+		return protocolErr
+	}
+
+	if session.lastCheckpoint == "" {
+		return childErr
+	}
+
+	return fmt.Errorf("exited at restore checkpoint %.100q: %w", session.lastCheckpoint, childErr)
 }
 
 func loadRestoreMedia(ctx context.Context, source string) (*restoreMedia, error) {

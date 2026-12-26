@@ -543,7 +543,7 @@ impl Vp {
             let mut recent = self.history;
             recent.rotate_left(self.entries as usize % self.history.len());
             format!(
-                "{location}\nregisters {:x?}\nrecent dispatch PCs {:x?}",
+                "{location}\nregisters {:x?}\nrecent dispatch PCs {:x?}\nCause",
                 self.frame.x, recent
             )
         })
