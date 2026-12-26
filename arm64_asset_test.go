@@ -24,7 +24,6 @@ type restoreAssetCase struct {
 }
 
 func TestRestoreAssetDestinations(t *testing.T) {
-	client := mediaClient()
 	targets := []string{
 		"http://wkms-public.apple.com/fcs-keys/test",
 		"https://wkms-public.apple.com.evil.example/fcs-keys/1234567890123456",
@@ -34,10 +33,26 @@ func TestRestoreAssetDestinations(t *testing.T) {
 		"https://localhost/",
 	}
 
+	session := restoreSession{started: true, ctx: t.Context(), download: mediaClient()}
+	defer session.closeServices()
+
+	session.download.Transport = restoreTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("attempted network access for invalid asset")
+
+		return nil, errors.New("unexpected request")
+	})
+
 	for _, target := range targets {
-		_, err := restoreAsset(t.Context(), client, dict{"RequestMethod": http.MethodGet, "RequestURL": target})
-		if err == nil || !strings.Contains(err.Error(), "destination") {
+		message := asyncAssetRequest(testAssetPort)
+		message["Arguments"].(dict)["RequestURL"] = target
+
+		_, err := session.handle(message)
+		if err == nil || !strings.Contains(err.Error(), "destination") || len(session.services) != 0 {
 			t.Fatal("did not reject before network access", err)
+		}
+
+		if strings.Contains(err.Error(), target) {
+			t.Fatal("asset error disclosed the destination")
 		}
 	}
 }
@@ -73,7 +88,7 @@ func TestRestoreAssetPolicy(t *testing.T) {
 		session := restoreSession{started: true, ctx: t.Context(), download: client}
 		reply, err := session.handle(assetRequest(testAssetPort))
 
-		if err == nil || reply != nil || session.asset != nil || calls != 1 || strings.Contains(err.Error(), testAssetID) {
+		if err == nil || reply != nil || len(session.services) != 0 || calls != 1 || strings.Contains(err.Error(), testAssetID) {
 			t.Fatal("bad response accepted or logged", test.status, test.length, err)
 		}
 	}
@@ -91,7 +106,8 @@ func TestRestoreAssetPolicy(t *testing.T) {
 		t.Fatal("unredacted asset failure")
 	}
 
-	session.asr = &asrImage{remote: asrPort}
+	session.services = []*restoreMux{{image: &asrImage{remote: asrPort}}}
+
 	invalidPorts := [...]uint64{restorePort, asrPort, 65536}
 
 	for _, port := range invalidPorts {
@@ -109,11 +125,11 @@ func TestAssetDuringASR(t *testing.T) {
 
 	for _, port := range ports {
 		image := &asrImage{remote: asrPort, size: uint64(len(data)), stream: bytes.NewReader(data), initialized: true}
-		session := restoreSession{started: true, ctx: t.Context(), asr: image, download: mediaClient()}
+		session := restoreSession{started: true, ctx: t.Context(), download: mediaClient()}
 
 		session.download.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
 			if req.Method != http.MethodGet || req.URL.String() != restoreAssetBase+testAssetID || req.Header.Get("Authorization") != "" || req.Body != nil {
-				t.Fatal("unexpected asset request")
+				t.Error("unexpected asset request")
 			}
 
 			return &http.Response{
@@ -134,39 +150,22 @@ func TestAssetDuringASR(t *testing.T) {
 			acknowledged: ^uint32(0) - 7,
 		}
 
-		link := restoreLink{control: control, asr: stream, nextPort: stream.local}
-		sequence := control.tx
+		session.services = []*restoreMux{stream}
+
+		link := restoreLink{control: control, nextPort: stream.local}
 
 		send := func(dst []byte, mux *restoreMux, flags byte, payload []byte) []byte {
 			t.Helper()
 
-			local, remote := mux.ports()
-			frame := deviceTCP(flags, mux.received, mux.sent, payload)
-			binary.BigEndian.PutUint16(frame[16:], remote)
-			binary.BigEndian.PutUint16(frame[18:], local)
-
-			packets, err := link.receive(frame, &session)
-			if err != nil || len(packets) > muxBatchSize {
-				t.Fatal("USBMux", err)
-			}
+			packets := exchangeRestore(t, &link, &session, mux, flags, payload)
 
 			for _, packet := range packets {
-				if binary.BigEndian.Uint16(packet[12:]) != sequence {
-					t.Fatal("USB sequence gap")
-				}
-
-				sequence++
-
 				if packet[29] == muxSYN {
 					if binary.BigEndian.Uint16(packet[18:]) != port {
 						t.Fatal("wrong guest port")
 					}
 
 					continue
-				}
-
-				if binary.BigEndian.Uint16(packet[16:]) != local || binary.BigEndian.Uint16(packet[18:]) != remote {
-					t.Fatal("mixed channels")
 				}
 
 				dst = append(dst, packet[muxHeader:]...)
@@ -184,7 +183,11 @@ func TestAssetDuringASR(t *testing.T) {
 		format := plist.XMLFormat
 
 		if port != 0 {
-			channel = session.asset
+			if len(session.services) != 2 {
+				t.Fatal("missing asset channel")
+			}
+
+			channel = session.services[1]
 			if len(wire) != 0 || channel == nil || channel.local == stream.local {
 				t.Fatal("invalid asset channel")
 			}
@@ -218,13 +221,17 @@ func TestAssetDuringASR(t *testing.T) {
 			received = send(received, stream, muxACK, nil)
 		}
 
-		if !bytes.Equal(received, data) || image.acked != image.size || session.asset != nil || session.assetReplies != 1 || session.finished {
+		if !bytes.Equal(received, data) || image.acked != image.size {
 			t.Fatal("incomplete or corrupt concurrent transfer")
+		}
+
+		if len(session.services) != 1 || session.services[0] != stream || session.assetReplies != 1 || session.finished {
+			t.Fatal("unexpected service state after asset transfer")
 		}
 
 		send(nil, stream, muxACK|muxFIN, nil)
 
-		if link.asr != nil || session.asr != nil {
+		if len(session.services) != 0 {
 			t.Fatal("ASR did not close")
 		}
 	}
@@ -248,24 +255,21 @@ func assetRequest(port uint64) dict {
 	return request
 }
 
+func asyncAssetRequest(port uint64) dict {
+	request := assetRequest(port)
+	request["MsgType"] = "AsyncDataRequestMsg"
+
+	return request
+}
+
 func assetRequestFrame(t *testing.T, port uint16) []byte {
 	t.Helper()
 
-	request := assetRequest(uint64(port))
-
-	if port != 0 {
-		request["MsgType"] = "AsyncDataRequestMsg"
+	if port == 0 {
+		return restoreFrame(t, assetRequest(0))
 	}
 
-	encoded, err := plist.Marshal(request, plist.BinaryFormat)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	frame := make([]byte, 4, 4+len(encoded))
-	binary.BigEndian.PutUint32(frame, uint32(len(encoded)))
-
-	return append(frame, encoded...)
+	return restoreFrame(t, asyncAssetRequest(uint64(port)))
 }
 
 func checkAssetReply(t *testing.T, wire, body []byte, format int) {

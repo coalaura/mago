@@ -45,24 +45,7 @@ func (image *asrImage) close() {
 	}
 }
 
-func (session *restoreSession) startASR(msg dict) error {
-	if session.asr != nil {
-		return errors.New("overlapping ASR requests")
-	}
-
-	port, ok := restoreDataPort(msg)
-	if !ok {
-		return errors.New("invalid ASR port")
-	}
-
-	if port == 0 {
-		port = asrPort
-	}
-
-	if session.asset != nil && session.asset.assetPort == port {
-		return errors.New("ASR port already in use for URLAsset")
-	}
-
+func (session *restoreSession) startASR(port uint16) error {
 	image := &asrImage{remote: port, size: osImageSize}
 
 	if session.media.source == "apple" {
@@ -99,7 +82,7 @@ func (session *restoreSession) startASR(msg dict) error {
 		log.Subf("Serving the encrypted OS image via ASR on guest port %d\n", port)
 	}
 
-	session.asr = image
+	session.addService(&restoreMux{image: image})
 
 	return nil
 }
@@ -267,14 +250,14 @@ func (image *asrImage) acknowledge(pending uint64) {
 	image.acked = acked
 
 	if before == 0 {
-		debug("VMApple | ASR first payload acknowledgement (%d bytes)", acked)
+		debug("VMApple | ASR first payload acknowledgement (%d bytes, port=%d)", acked, image.remote)
 	}
 
 	if !quiet && (acked/asrLogInterval != before/asrLogInterval || acked == image.size) {
 		seconds := max(time.Since(image.started).Seconds(), 0.001)
 		speed := float64(acked) / (1 << 20) / seconds
 
-		log.Subf("ASR acknowledged %d of %d MiB (%d%%, %.1f MiB/s)\n", acked>>20, image.size>>20, acked*100/image.size, speed)
+		log.Subf("ASR acknowledged %d of %d MiB (%d%%, %.1f MiB/s, port=%d)\n", acked>>20, image.size>>20, acked*100/image.size, speed, image.remote)
 	}
 }
 

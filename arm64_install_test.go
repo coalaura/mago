@@ -819,15 +819,14 @@ func TestASR(t *testing.T) {
 		},
 	}
 
-	session := &restoreSession{asr: image, started: true}
+	mux := &restoreMux{image: image}
+	session := &restoreSession{started: true, services: []*restoreMux{mux}}
 	link := restoreLink{control: restoreMux{connected: true}, nextPort: restoreLocal}
 
 	initial, err := link.receive(deviceTCP(muxACK, 0, 0, nil), session)
 	if err != nil || len(initial) != 1 || initial[0][29] != muxSYN {
 		t.Fatal("ASR open", err)
 	}
-
-	mux := link.asr
 
 	send := func(flags byte, payload []byte) []byte {
 		t.Helper()
@@ -928,22 +927,31 @@ func TestASR(t *testing.T) {
 
 	send(muxFIN|muxACK, nil)
 
-	if link.asr != nil || session.asr != nil || session.finished {
+	if len(session.services) != 0 || session.finished {
 		t.Fatal("ASR close completed the restore")
 	}
 }
 
 func TestASRReset(t *testing.T) {
 	image := &asrImage{remote: asrPort, size: osImageSize, offset: asrChunk * 2, acked: asrChunk}
-	session := restoreSession{started: true, asr: image, lastCheckpoint: "restore_system_image", assetRequests: 1, assetReplies: 1}
-	link := restoreLink{asr: &restoreMux{image: image, connected: true, local: restoreLocal + 1}}
+	mux := &restoreMux{image: image, connected: true, local: restoreLocal + 1}
+
+	session := restoreSession{
+		started:        true,
+		lastCheckpoint: "restore_system_image",
+		assetRequests:  1,
+		assetReplies:   1,
+		services:       []*restoreMux{mux},
+	}
+
+	var link restoreLink
 
 	frame := deviceTCP(muxRST, 0, 0, nil)
 	binary.BigEndian.PutUint16(frame[16:], asrPort)
-	binary.BigEndian.PutUint16(frame[18:], link.asr.local)
+	binary.BigEndian.PutUint16(frame[18:], mux.local)
 
 	_, err := link.receive(frame, &session)
-	if err == nil || session.finished || link.asr == nil {
+	if err == nil || session.finished || len(session.services) == 0 {
 		t.Fatal("ignored ASR reset")
 	}
 
@@ -1168,4 +1176,57 @@ func deviceTCP(flags byte, seq, ack uint32, data []byte) []byte {
 	order.PutUint32(packet[24:], ack)
 
 	return packet
+}
+
+func restoreFrame(t *testing.T, message dict) []byte {
+	t.Helper()
+
+	encoded, err := plist.Marshal(message, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	frame := make([]byte, 4, 4+len(encoded))
+	binary.BigEndian.PutUint32(frame, uint32(len(encoded)))
+
+	return append(frame, encoded...)
+}
+
+func exchangeRestore(t *testing.T, link *restoreLink, session *restoreSession, mux *restoreMux, flags byte, payload []byte) [][]byte {
+	t.Helper()
+
+	local, remote := mux.ports()
+
+	frame := deviceTCP(flags, mux.received, mux.sent, payload)
+	binary.BigEndian.PutUint16(frame[16:], remote)
+	binary.BigEndian.PutUint16(frame[18:], local)
+
+	sequence := link.control.tx
+
+	packets, err := link.receive(frame, session)
+	if err != nil || len(packets) > muxBatchSize {
+		t.Fatal("USBMux", err)
+	}
+
+	for _, packet := range packets {
+		if binary.BigEndian.Uint16(packet[12:]) != sequence {
+			t.Fatal("USB sequence gap")
+		}
+
+		sequence++
+
+		if packet[29] == muxSYN {
+			continue
+		}
+
+		if binary.BigEndian.Uint16(packet[16:]) != local || binary.BigEndian.Uint16(packet[18:]) != remote {
+			t.Fatal("mixed channels")
+		}
+	}
+
+	if link.control.tx != sequence {
+		t.Fatal("incorrect next USB sequence number")
+	}
+
+	return packets
 }

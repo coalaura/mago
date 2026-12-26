@@ -38,8 +38,8 @@ type restoreMedia struct {
 type restoreSession struct {
 	fileName                     string
 	fileData                     []byte
-	asr                          *asrImage
-	asset                        *restoreMux
+	services                     []*restoreMux
+	asyncRequests, asyncWaits    int
 	assetRequests, assetReplies  int
 	download                     *http.Client
 	ctx                          context.Context
@@ -104,7 +104,18 @@ func (session *restoreSession) start(response dict) (dict, error) {
 		"AutoBootDelay":                uint64(0),
 		"SkipPreflightPersonalization": false,
 		"SupportedDataTypes":           restoreDataTypes(),
+		// Protocol 15 negotiates async services separately, including types
+		// for hardware absent from VirtualMac.
+		"SupportedAsyncDataTypes": dict{
+			"BasebandData":               false,
+			"RecoveryOSASRImage":         false,
+			"StreamedImageDecryptionKey": false,
+			"SystemImageData":            false,
+			"URLAsset":                   true,
+		},
 		"SupportedMessageTypes": dict{
+			"AsyncDataRequestMsg":    true,
+			"AsyncWait":              true,
 			"MsgType":                false,
 			"StatusMsg":              false,
 			"DataRequestMsg":         false,
@@ -119,7 +130,9 @@ func (session *restoreSession) start(response dict) (dict, error) {
 		},
 	}
 
-	debug("VMApple | ASR enabled (AEAWrappedDiskImage, RecoveryOSASRImage, URLAsset)")
+	debug("VMApple | StartRestore offering AsyncDataRequestMsg and AsyncWait (%s)", opts["SystemImageFormat"])
+	debug("VMApple | SupportedAsyncDataTypes=%v", opts["SupportedAsyncDataTypes"])
+
 	session.started = true
 
 	if !quiet {
@@ -195,14 +208,25 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			return nil, fmt.Errorf("restore failed (status %v, AMRError %v)", status, message["AMRError"])
 		}
 
+		for _, service := range session.services {
+			if !service.closing {
+				_, port := service.ports()
+
+				return nil, fmt.Errorf("restore completed before %s transfer on guest port %d", service.serviceName(), port)
+			}
+		}
+
 		session.finished = true
 
 		return dict{"MsgType": "ReceivedFinalStatusMsg"}, nil
+	case "AsyncWait":
+		// AsyncWait is advisory. Data ports stay active without a plist reply.
+		session.asyncWaits++
+
+		debug("VMApple | AsyncWait %d (%d outstanding transfers, checkpoint=%.100q)", session.asyncWaits, session.pendingServices(), session.lastCheckpoint)
 	case "DataRequestMsg", "AsyncDataRequestMsg":
-		// Keep restore checkpoints synchronous. An asset may arrive on a
-		// separate service while the image stream is still in flight.
-		if kind == "AsyncDataRequestMsg" && message["DataType"] != "URLAsset" {
-			return nil, session.requestError(message, errors.New("unsupported async restore request"))
+		if kind == "AsyncDataRequestMsg" {
+			session.asyncRequests++
 		}
 
 		reply, err := session.dataRequest(message)
@@ -219,6 +243,7 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 }
 
 func (session *restoreSession) dataRequest(message dict) (dict, error) {
+	kind, _ := message["MsgType"].(string)
 	name, _ := message["DataType"].(string)
 
 	args, ok := message["Arguments"].(dict)
@@ -227,10 +252,23 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	}
 
 	switch name {
-	case "SystemImageData", "RecoveryOSASRImage":
-		return nil, session.startASR(message)
-	case "URLAsset":
-		return session.serveAsset(message, args)
+	case "SystemImageData", "RecoveryOSASRImage", "URLAsset":
+		port, err := session.servicePort(message, name)
+		if err != nil {
+			return nil, err
+		}
+
+		debug("VMApple | %s %s (DataPort=%d, checkpoint=%.100q)", kind, name, port, session.lastCheckpoint)
+
+		if name == "URLAsset" {
+			return session.serveAsset(port, args, kind == "AsyncDataRequestMsg")
+		}
+
+		return nil, session.startASR(port)
+	}
+
+	if kind == "AsyncDataRequestMsg" {
+		return nil, errors.New("unsupported async restore request")
 	}
 
 	if message["DataPort"] != nil && message["DataPort"] != uint64(0) {

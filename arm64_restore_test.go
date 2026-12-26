@@ -130,7 +130,7 @@ func TestASRRangeRetry(t *testing.T) {
 
 	_, err := session.handle(request)
 
-	if err != nil || session.asr == nil || calls != 2 {
+	if err != nil || len(session.services) != 1 || session.services[0].image == nil || calls != 2 {
 		t.Fatal("ASR retry", err)
 	}
 }

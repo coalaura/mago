@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"howett.net/plist"
 )
@@ -36,6 +37,10 @@ const (
 	// Reserve one extra transfer for a short ASR tail or an ACK.
 	// Keep in sync with MAX_TRANSFERS in usb.rs.
 	muxBatchSize = (muxWindow+muxChunk-1)/muxChunk + 1
+
+	// Bound simultaneous image buffers, open files and asset downloads.
+	maxRestoreServices = 8
+	restoreStatsFormat = "VMApple | restore transport: %d async requests, %d waits, URLAsset replies=%d/%d, %d outstanding transfers"
 )
 
 type firmwareTransfer struct {
@@ -45,6 +50,7 @@ type firmwareTransfer struct {
 
 type restoreMux struct {
 	image                        *asrImage
+	fetch                        *assetFetch
 	local, assetPort             uint16
 	closing, closed              bool
 	tx, rx                       uint16
@@ -58,14 +64,88 @@ type restoreMux struct {
 // its TCP sequence space, receive window, and framing.
 type restoreLink struct {
 	control  restoreMux
-	asr      *restoreMux
 	nextPort uint16
 }
 
 var errRestoreRead = errors.New("reading restore transport")
 
+func (session *restoreSession) servicePort(message dict, dataType string) (uint16, error) {
+	port, valid := restoreDataPort(message)
+	if !valid {
+		return 0, errors.New("invalid restore data port")
+	}
+
+	if port == 0 {
+		if dataType == "URLAsset" {
+			return 0, nil // Inline reply on the control connection.
+		}
+
+		port = asrPort
+	}
+
+	if len(session.services) >= maxRestoreServices {
+		return 0, errors.New("too many concurrent restore services")
+	}
+
+	for _, service := range session.services {
+		_, remote := service.ports()
+		if remote == port && !service.closing {
+			return 0, fmt.Errorf("guest port %d already in use for %s", port, service.serviceName())
+		}
+	}
+
+	return port, nil
+}
+
+func (session *restoreSession) addService(service *restoreMux) {
+	if session.services == nil {
+		session.services = make([]*restoreMux, 0, maxRestoreServices)
+	}
+
+	session.services = append(session.services, service)
+}
+
+func (session *restoreSession) pendingServices() int {
+	pending := 0
+
+	for _, service := range session.services {
+		if !service.closing {
+			pending++
+		}
+	}
+
+	return pending
+}
+
+func (session *restoreSession) closeServices() {
+	// Cancel every pending download before waiting for any worker to exit.
+	for _, service := range session.services {
+		service.image.close()
+
+		if service.fetch != nil {
+			service.fetch.cancel()
+		}
+	}
+
+	for _, service := range session.services {
+		if service.fetch != nil {
+			<-service.fetch.done
+		}
+	}
+
+	session.services = nil
+}
+
 func (mux *restoreMux) controlChannel() bool {
 	return mux.image == nil && mux.assetPort == 0
+}
+
+func (mux *restoreMux) serviceName() string {
+	if mux.image != nil {
+		return "ASR"
+	}
+
+	return "URLAsset"
 }
 
 func (mux *restoreMux) ports() (uint16, uint16) {
@@ -285,6 +365,15 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 			return packets, nil
 		}
 
+		if mux.fetch != nil {
+			err := mux.finishAsset()
+			if err != nil {
+				return nil, fmt.Errorf("async URLAsset on guest port %d: %w", remote, err)
+			}
+
+			session.assetReplies++
+		}
+
 		if mux.controlChannel() {
 			err := mux.enqueue(dict{"Label": "mago", "Request": "QueryType"})
 			if err != nil {
@@ -426,22 +515,29 @@ func (link *restoreLink) open(mux *restoreMux, packets [][]byte) ([][]byte, erro
 func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byte, error) {
 	order := binary.BigEndian
 	mux := &link.control
+	index := -1
 
 	if len(frame) >= muxHeader && order.Uint32(frame) == muxTCP && order.Uint16(frame[18:]) != restoreLocal {
 		local := order.Uint16(frame[18:])
 
-		switch {
-		case link.asr != nil && local == link.asr.local:
-			mux = link.asr
-		case session.asset != nil && local == session.asset.local:
-			mux = session.asset
-		default:
+		for position, service := range session.services {
+			if local != 0 && service.local == local {
+				index = position
+				mux = service
+
+				break
+			}
+		}
+
+		if index == -1 {
 			return nil, fmt.Errorf("unexpected USBMux connection on port %d", local)
 		}
 
 		mux.tx = link.control.tx
 		mux.rx = link.control.rx
 	}
+
+	wasClosing := mux.closing
 
 	packets, err := mux.accept(frame, session)
 	if err != nil {
@@ -451,40 +547,32 @@ func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byt
 	link.control.tx = mux.tx
 	link.control.rx = mux.rx
 
-	if mux.closed && mux.sent == mux.acknowledged {
-		if mux.image != nil {
-			mux.image.close()
-			link.asr = nil
-			session.asr = nil
-		} else if mux.assetPort != 0 {
-			debug("VMApple | USBMux acknowledged URLAsset on guest port %d", mux.assetPort)
-			session.asset = nil
-		}
+	// Data is complete when the last byte is acknowledged. Keep routing
+	// the TCP connection until both FINs have also been acknowledged.
+	if !wasClosing && mux.closing {
+		_, port := mux.ports()
+		debug("VMApple | USBMux acknowledged %s on guest port %d (%d outstanding transfers)", mux.serviceName(), port, session.pendingServices())
 	}
 
-	if session.asr != nil && link.asr == nil {
-		link.asr = &restoreMux{image: session.asr}
+	if index >= 0 && mux.closed && mux.sent == mux.acknowledged {
+		mux.image.close()
+		session.services = slices.Delete(session.services, index, index+1)
+	}
 
-		packets, err = link.open(link.asr, packets)
+	// Several requests can share one control frame. Defer excess SYNs
+	// to the next exchange when a response already fills the USB batch.
+	for _, service := range session.services {
+		if len(packets) == muxBatchSize {
+			break
+		}
+
+		if service.local != 0 {
+			continue
+		}
+
+		packets, err = link.open(service, packets)
 		if err != nil {
-			return nil, err
-		}
-	}
-
-	if session.asset != nil && session.asset.local == 0 {
-		packets, err = link.open(session.asset, packets)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if session.finished {
-		if session.asset != nil && !session.asset.closing {
-			return nil, errors.New("restore completed before URLAsset transfer")
-		}
-
-		if link.asr != nil && (!link.asr.closing || link.asr.image.acked != link.asr.image.size) {
-			return nil, errors.New("restore completed before ASR transfer")
+			return nil, session.transferError(err)
 		}
 	}
 
@@ -497,7 +585,11 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 	control := &link.control
 
 	defer func() {
-		session.asr.close()
+		if session.started {
+			debug(restoreStatsFormat, session.asyncRequests, session.asyncWaits, session.assetReplies, session.assetRequests, session.pendingServices())
+		}
+
+		session.closeServices()
 	}()
 
 	frame := make([]byte, muxLimit)

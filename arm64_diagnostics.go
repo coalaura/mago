@@ -10,11 +10,13 @@ import (
 const (
 	requestSelectorChars = firmwareTypeChars + "_-., ()"
 	requestArgumentLimit = 16
-	transferErrorFormat  = "%w (ASR port=%d, acknowledged=%d/%d, read=%d, URLAsset replies=%d/%d, checkpoint=%.100q)"
+	requestErrorFormat   = "%w (checkpoint=%.100q, MsgType=%.100q, DataType=%.100q, DataPort=%s, Arguments=%s)"
+	transferErrorFormat  = "%w (%sURLAsset replies=%d/%d, async requests=%d, waits=%d, checkpoint=%.100q)"
 )
 
 func (session *restoreSession) requestError(message dict, err error) error {
-	kind, _ := message["DataType"].(string)
+	messageType, _ := message["MsgType"].(string)
+	dataType, _ := message["DataType"].(string)
 	port := "control"
 
 	value := message["DataPort"]
@@ -24,16 +26,28 @@ func (session *restoreSession) requestError(message dict, err error) error {
 
 	args := requestArguments(message["Arguments"])
 
-	return fmt.Errorf("%w (checkpoint=%.100q, DataType=%.100q, DataPort=%s, Arguments=%s)", err, session.lastCheckpoint, kind, port, args)
+	return fmt.Errorf(requestErrorFormat, err, session.lastCheckpoint, messageType, dataType, port, args)
 }
 
 func (session *restoreSession) transferError(err error) error {
-	image := session.asr
-	if image == nil {
+	if len(session.services) == 0 {
 		return err
 	}
 
-	return fmt.Errorf(transferErrorFormat, err, image.remote, image.acked, image.size, image.offset, session.assetReplies, session.assetRequests, session.lastCheckpoint)
+	var progress strings.Builder
+
+	progress.Grow(64 * len(session.services))
+
+	for _, service := range session.services {
+		image := service.image
+		if image != nil {
+			fmt.Fprintf(&progress, "ASR port=%d, acknowledged=%d/%d, read=%d, ", image.remote, image.acked, image.size, image.offset)
+		} else {
+			fmt.Fprintf(&progress, "URLAsset port=%d, closing=%t, ", service.assetPort, service.closing)
+		}
+	}
+
+	return fmt.Errorf(transferErrorFormat, err, progress.String(), session.assetReplies, session.assetRequests, session.asyncRequests, session.asyncWaits, session.lastCheckpoint)
 }
 
 // Restore requests may contain nonces, tickets, asset URLs and headers.
