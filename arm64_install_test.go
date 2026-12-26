@@ -1,0 +1,659 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"encoding/asn1"
+	"encoding/binary"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"howett.net/plist"
+)
+
+type installCLICommand struct {
+	args  string
+	valid bool
+}
+
+type testManifest struct {
+	Magic   string `asn1:"ia5"`
+	Version int
+}
+
+func TestARMInstallCLI(t *testing.T) {
+	tests := []installCLICommand{
+		{"--restore apple --install --accept-license --watch", true},
+		{"--restore apple --install", false},
+		{"--restore apple --accept-license", false},
+		{"--install --accept-license", false},
+		{"--firmware apple --watch", false},
+		{"--restore apple --install --accept-license --bench 5", false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.args, func(t *testing.T) {
+			var got options
+
+			err := cliRun(strings.Fields("mago arm64 "+test.args), func(_ context.Context, opts options) error {
+				got = opts
+
+				return nil
+			})
+
+			if test.valid != (err == nil) {
+				t.Fatalf("parsed %+v: %v", got, err)
+			}
+
+			if test.valid && (!got.install || !got.license || got.mode != "watch" || got.restore != "apple") {
+				t.Fatalf("wrong install flags: %+v", got)
+			}
+		})
+	}
+}
+
+func TestInstallNeverReusesDisks(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	attempts := [...]bool{false, true, true}
+	seen := make(map[string]bool, len(attempts))
+
+	for _, install := range attempts {
+		machine, err := openARMDisks(install)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		machine.Close()
+
+		if seen[machine.dir] {
+			t.Fatal("install attempted to reuse", machine.dir)
+		}
+
+		seen[machine.dir] = true
+
+		_, err = os.Stat(filepath.Join(machine.dir, "root.img"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRestoreProtocol(t *testing.T) {
+	fields := [...]string{"SerialNumber", "HardwareModel", "Type", "Result", "RestoreProtocolVersion"}
+
+	for _, key := range fields {
+		response := queryResponse()
+		delete(response, key)
+
+		session := restoreSession{serial: "VM0123456789", media: testRestoreMedia(t)}
+
+		_, err := session.handle(response)
+		if err == nil || session.started {
+			t.Fatalf("started without %s", key)
+		}
+	}
+
+	session := restoreSession{serial: "VM0123456789", media: testRestoreMedia(t)}
+	reply, err := session.handle(queryResponse())
+
+	if err != nil || reply["Request"] != "StartRestore" || session.finished {
+		t.Fatalf("start: %v", err)
+	}
+
+	opts := reply["RestoreOptions"].(dict)
+	types := opts["SupportedMessageTypes"].(dict)
+
+	required := [...]string{"MsgType", "ProvisioningInfo", "ProvisioningAck", "BBUpdateStatusMsg", "ProvisioningStatusMsg", "ReceivedFinalStatusMsg"}
+
+	for _, key := range required {
+		if types[key] != false {
+			t.Fatalf("missing required %s", key)
+		}
+	}
+
+	response, err := session.handle(dict{"MsgType": "DataRequestMsg", "DataType": "BuildIdentityDict", "Arguments": dict{"IsRecoveryOS": true}})
+	if err != nil || response["BuildIdentityDict"].(dict)["Info"].(dict)["Variant"] != "macOS Customer" {
+		t.Fatalf("recovery identity: %v", err)
+	}
+
+	_, err = session.handle(dict{"MsgType": "DataRequestMsg", "DataType": "Unknown"})
+	if err == nil || session.finished {
+		t.Fatal("accepted unknown request")
+	}
+
+	checkpoint := dict{
+		"MsgType":             "CheckpointMsg",
+		"CHECKPOINT_RESULT":   uint64(10),
+		"CHECKPOINT_COMPLETE": true,
+		"CHECKPOINT_NAME":     "is_host_compatible",
+	}
+
+	_, err = session.handle(checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = session.handle(dict{"MsgType": "StatusMsg", "Status": uint64(10)})
+	if err == nil || session.finished || !strings.Contains(err.Error(), "is_host_compatible") {
+		t.Fatal("lost failing checkpoint")
+	}
+}
+
+func TestRestoreTransport(t *testing.T) {
+	session := restoreSession{serial: "VM0123456789"}
+
+	mux := restoreMux{tx: 1, rx: 0xffff}
+	mux.packet(muxSYN, nil)
+
+	batch, err := mux.accept(deviceTCP(muxSYN|muxACK, 0, 1, nil), &session)
+	if err != nil || len(batch) != 2 || !bytes.Contains(batch[1], []byte("QueryType")) {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	raw, err := plist.Marshal(queryResponse(), plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := binary.BigEndian.AppendUint32(nil, uint32(len(raw)))
+	msg = append(msg, raw...)
+
+	for _, value := range msg {
+		if session.finished {
+			t.Fatal("accepted incomplete response")
+		}
+
+		_, err = mux.accept(deviceTCP(muxACK, mux.received, mux.sent, []byte{value}), &session)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !session.finished || session.started || len(mux.outgoing) != 0 {
+		t.Fatal("probe sent StartRestore")
+	}
+}
+
+func TestRestoreFlowControl(t *testing.T) {
+	var session restoreSession
+
+	mux := restoreMux{connected: true, sent: 1, outgoing: make([]byte, 6*muxChunk)}
+
+	packet := deviceTCP(muxACK, 0, 1, nil)
+	binary.BigEndian.PutUint16(packet[30:], 1)
+
+	batch, err := mux.accept(packet, &session)
+	if err != nil || len(batch) != 1 || len(batch[0]) != muxHeader+256 {
+		t.Fatal("ignored advertised window")
+	}
+
+	batch, err = mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
+	if err != nil || len(batch) != 4 {
+		t.Fatal("incorrect bulk OUT count")
+	}
+
+	_, err = mux.accept(deviceTCP(muxACK, 0, mux.sent+1, nil), &session)
+	if err == nil {
+		t.Fatal("accepted impossible ack")
+	}
+
+	_, err = mux.accept(deviceTCP(muxACK, 99, mux.sent, []byte{1}), &session)
+	if err == nil {
+		t.Fatal("accepted gap")
+	}
+
+	err = mux.consume([]byte{255, 255, 255, 255}, &session)
+	if err == nil {
+		t.Fatal("oversized plist")
+	}
+
+	err = serveRestore(bytes.NewReader([]byte{0, 0, 0, 0}), new(bytes.Buffer), &session)
+	if err == nil {
+		t.Fatal("disconnect reported success")
+	}
+}
+
+func TestRestoreTransportCompletion(t *testing.T) {
+	session := restoreSession{serial: "VM0123456789", media: testRestoreMedia(t)}
+
+	mux := restoreMux{connected: true}
+
+	frame := func(msg dict) []byte {
+		encoded, err := plist.Marshal(msg, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(encoded))), encoded...)
+	}
+
+	// Coalesced frames must not promote a progress update to completion.
+	payload := append(frame(queryResponse()), frame(dict{"MsgType": "ProgressMsg", "Operation": uint64(13), "Progress": uint64(100)})...)
+
+	batch, err := mux.accept(deviceTCP(muxACK, 0, 0, payload), &session)
+	if err != nil || len(batch) != 1 || !bytes.Contains(batch[0], []byte("StartRestore")) || session.finished {
+		t.Fatalf("start: %v", err)
+	}
+
+	batch, err = mux.accept(deviceTCP(muxACK, mux.received, mux.sent, frame(dict{"MsgType": "StatusMsg", "Status": uint64(0)})), &session)
+	if err != nil || len(batch) != 1 || !bytes.Contains(batch[0], []byte("ReceivedFinalStatusMsg")) || !session.finished || mux.sent == mux.acknowledged {
+		t.Fatal("missing final status handshake")
+	}
+}
+
+func TestRestoreProbePipe(t *testing.T) {
+	var (
+		request  bytes.Buffer
+		response bytes.Buffer
+	)
+
+	write := func(encoded []byte) {
+		request.Write(binary.BigEndian.AppendUint32(nil, uint32(len(encoded))))
+		request.Write(encoded)
+	}
+
+	write(nil)
+	write(deviceTCP(muxACK|muxSYN, 0, 1, nil))
+
+	query, err := plist.Marshal(dict{"Request": "QueryType", "Label": "mago"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encoded, err := plist.Marshal(queryResponse(), plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write(deviceTCP(muxACK, 1, uint32(5+len(query)), append(binary.BigEndian.AppendUint32(nil, uint32(len(encoded))), encoded...)))
+
+	session := restoreSession{serial: "VM0123456789"}
+
+	err = serveRestore(&request, &response, &session)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if response.Bytes()[response.Len()-1] != endSession || !session.finished || bytes.Contains(response.Bytes(), []byte("StartRestore")) {
+		t.Fatal("expected query-only close")
+	}
+}
+
+func TestDFUTicket(t *testing.T) {
+	descriptor := " NONC:" + strings.Repeat("AB", 32) + " SNON:" + strings.Repeat("cd", 20) + " DCC:0:0:0"
+
+	nonces, err := parseFirmwareNonces(descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invalid := []string{
+		"",
+		descriptor + descriptor,
+		strings.Replace(descriptor, "AB", "pq", 1),
+		strings.Replace(descriptor, "cd", "", 1),
+	}
+
+	for _, bad := range invalid {
+		_, err := parseFirmwareNonces(bad)
+		if err == nil {
+			t.Fatal("accepted invalid nonces")
+		}
+	}
+
+	session := restoreSession{nonces: nonces, ecid: 0xf0123456789abcde, media: testRestoreMedia(t)}
+
+	identity := session.media.erase
+	identity["ApSecurityDomain"] = "0x1"
+
+	fields := [...]string{"Ap,OSLongVersion", "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform", "Ap,Target", "Ap,TargetType"}
+
+	for _, key := range fields {
+		identity[key] = "fixture"
+	}
+
+	identity["UniqueBuildID"] = []byte{1, 2}
+
+	secure := dict{"Conditions": dict{"ApRequiresImage4": true, "ApRawSecurityMode": true}, "Actions": dict{"ESEC": true}}
+	prod := dict{"Conditions": dict{"ApCurrentProductionMode": true}, "Actions": dict{"EPRO": true}}
+	other := dict{"Conditions": dict{"ApRawProductionMode": false}, "Actions": dict{"EPRO": false}}
+	component := dict{"Digest": make([]byte, 48), "Trusted": true, "Info": dict{"RestoreRequestRules": []any{secure, prod, other}}}
+
+	identity["Manifest"] = dict{"OS": component, "RestoreKernelCache": component, "BaseSystem": component}
+
+	variants := [...]bool{false, true}
+
+	for _, recovery := range variants {
+		req, err := session.ticketRequest(recovery)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		obj := req["OS"].(dict)
+		if obj["ESEC"] != true || obj["EPRO"] != true || obj["Info"] != nil {
+			t.Fatal("wrong production component")
+		}
+
+		if req["ApECID"] != session.ecid || req["BaseSystem"] != nil || (req["RestoreKernelCache"] == nil) != recovery {
+			t.Fatal("wrong production request")
+		}
+
+		if _, ok := component["EPRO"]; ok {
+			t.Fatal("mutated build identity")
+		}
+	}
+
+	args := dict{"Ap,VolumeUUID": uuid(), "Ap,NextStageIM4MHash": make([]byte, 48), "Ap,RecoveryOSPolicyNonceHash": make([]byte, 32)}
+
+	req, payload, err := session.policyRequest(args)
+	if err != nil || len(payload) != 22 || req["Ap,LocalBoot"] != true || req["ApNonce"] != nil || len(req["Ap,VolumeUUID"].([]byte)) != 16 {
+		t.Fatal("invalid recovery policy request", err)
+	}
+
+	delete(args, "Ap,VolumeUUID")
+
+	_, _, err = session.policyRequest(args)
+	if err == nil {
+		t.Fatal("missing recovery UUID")
+	}
+}
+
+func TestSigningTransport(t *testing.T) {
+	// Exercise envelope encoding only. This test never submits a ticket to a guest.
+	fixture, err := asn1.Marshal(testManifest{Magic: "IM4M", Version: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encoded, err := plist.Marshal(dict{"ApImg4Ticket": fixture}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply := "STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=" + string(encoded)
+	status := 200
+
+	transport := restoreTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != "https://gs.apple.com/TSS/controller?action=2" || req.Method != "POST" {
+			t.Fatal("unexpected ticket destination")
+		}
+
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})
+
+	client := &http.Client{Transport: transport}
+
+	ticket, err := requestTicket(t.Context(), client, dict{"@ApImg4Ticket": true})
+	if err != nil || !bytes.Equal(ticket, fixture) {
+		t.Fatal("invalid ticket framing", err)
+	}
+
+	payload, err := asn1.Marshal(im4p{"IM4P", "test", "1", []byte{1, 2, 3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := image4(payload, ticket)
+	if err != nil || !bytes.Contains(wrapped, payload) || !bytes.Contains(wrapped, ticket) {
+		t.Fatal("invalid image framing", err)
+	}
+
+	_, err = image4(payload, payload)
+	if err == nil {
+		t.Fatal("accepted a payload as a ticket")
+	}
+
+	status = 503
+
+	_, err = requestTicket(t.Context(), client, dict{})
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatal("HTTP failure lost")
+	}
+
+	invalid := []string{
+		reply[:30],
+		"STATUS=94&MESSAGE=REJECTED",
+		"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=<plist><dict/></plist>",
+		"",
+		strings.Replace(reply, "STATUS=0", "STATUS=4", 1),
+	}
+
+	for _, bad := range invalid {
+		_, err := parseTicket([]byte(bad))
+		if err == nil {
+			t.Fatal("accepted invalid ticket response")
+		}
+	}
+}
+
+func TestASR(t *testing.T) {
+	source := bytes.Repeat([]byte{9, 7}, asrChunk+5)
+
+	image := &asrImage{
+		remote: asrPort,
+		size:   uint64(len(source)),
+		read: func(offset, size int64) io.Reader {
+			return bytes.NewReader(source[offset : offset+size])
+		},
+	}
+
+	session := &restoreSession{asr: image, started: true}
+	link := restoreLink{control: restoreMux{connected: true}, nextPort: restoreLocal}
+
+	initial, err := link.receive(deviceTCP(muxACK, 0, 0, nil), session)
+	if err != nil || len(initial) != 1 || initial[0][29] != muxSYN {
+		t.Fatal("ASR open", err)
+	}
+
+	mux := link.asr
+
+	send := func(flags byte, payload []byte) []byte {
+		t.Helper()
+
+		packet := deviceTCP(flags, mux.received, mux.sent, payload)
+		binary.BigEndian.PutUint16(packet[16:], asrPort)
+		binary.BigEndian.PutUint16(packet[18:], mux.local)
+
+		tx := link.control.tx
+
+		packets, err := link.receive(packet, session)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var out []byte
+
+		for _, pkt := range packets {
+			if binary.BigEndian.Uint16(pkt[12:]) != tx {
+				t.Fatal("USB sequence gap")
+			}
+
+			tx++
+			out = append(out, pkt[muxHeader:]...)
+		}
+
+		return out
+	}
+
+	command := func(msg dict) []byte {
+		t.Helper()
+
+		payload, err := plist.Marshal(msg, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		send(muxACK, payload[:3])
+
+		return send(muxACK, payload[3:])
+	}
+
+	send(muxSYN|muxACK, nil)
+
+	packet := command(dict{"Command": "Initiate", "Checksum Chunks": true})
+
+	var info dict
+
+	_, err = plist.Unmarshal(packet, &info)
+	if err != nil || info["Payload"].(dict)["Size"] != uint64(len(source)) {
+		t.Fatalf("invalid ASR info: %v", err)
+	}
+
+	validation := command(dict{"Command": "OOBData", "OOB Offset": uint64(1), "OOB Length": uint64(9)})
+	if !bytes.Equal(validation, source[1:10]) {
+		t.Fatal("validation bytes differ")
+	}
+
+	offsets := [...]uint64{uint64(len(source)), ^uint64(0)}
+
+	for _, offset := range offsets {
+		_, err := image.command(dict{"Command": "OOBData", "OOB Offset": offset, "OOB Length": uint64(1)})
+		if err == nil {
+			t.Fatal("unsafe validation range")
+		}
+	}
+
+	data := command(dict{"Command": "Payload"})
+
+	for attempt := 0; attempt < 30 && !mux.closing; attempt++ {
+		data = append(data, send(muxACK, nil)...)
+	}
+
+	chunks := (len(source) + asrChunk - 1) / asrChunk
+	expected := make([]byte, 0, len(source)+chunks*sha1.Size)
+
+	for len(source) > 0 {
+		size := min(len(source), asrChunk)
+		expected = append(expected, source[:size]...)
+		sum := sha1.Sum(source[:size])
+		expected = append(expected, sum[:]...)
+		source = source[size:]
+	}
+
+	if !bytes.Equal(data, expected) || !mux.closing {
+		t.Fatal("incorrect ASR stream or missing FIN")
+	}
+
+	send(muxFIN|muxACK, nil)
+
+	if link.asr != nil || session.asr != nil || session.finished {
+		t.Fatal("ASR close completed the restore")
+	}
+}
+
+func TestRestoreAssetDestinations(t *testing.T) {
+	targets := []string{
+		"http://wkms-public.apple.com/fcs-keys/test",
+		"https://wkms-public.apple.com.evil.example/fcs-keys/1234567890123456",
+		"https://wkms-public.apple.com/fcs-keys/../0123456789012345",
+		"https://wkms-public.apple.com/fcs-keys/0000000000000000?extra",
+		"file:///tmp/other",
+		"https://localhost/",
+	}
+
+	for _, url := range targets {
+		_, err := restoreAsset(t.Context(), dict{"RequestMethod": "GET", "RequestURL": url})
+		if err == nil || !strings.Contains(err.Error(), "destination") {
+			t.Fatal("did not reject before network access", err)
+		}
+	}
+}
+
+func TestRestoreFileTransfer(t *testing.T) {
+	data := bytes.Repeat([]byte{1, 2, 3}, 8193)
+	session := restoreSession{started: true, fileData: data}
+
+	out := make([]byte, 0, len(data))
+
+	for session.fileData != nil {
+		msg := session.nextFileData()
+		if msg["FileDataDone"] == true {
+			if !bytes.Equal(out, data) {
+				t.Fatal("early end of file")
+			}
+
+			return
+		}
+
+		chunk := msg["FileData"].([]byte)
+		if len(chunk) > 8192 {
+			t.Fatal("oversized file chunk")
+		}
+
+		out = append(out, chunk...)
+	}
+
+	t.Fatal("missing terminal file message")
+}
+
+func testRestoreMedia(t *testing.T) *restoreMedia {
+	t.Helper()
+
+	identity := func(variant string) dict {
+		return dict{
+			"ApChipID":  "0xFE00",
+			"ApBoardID": "0x20",
+			"Info": dict{
+				"Variant":                variant,
+				"DeviceClass":            "vma2macosap",
+				"RestoreBehavior":        "Erase",
+				"MinimumSystemPartition": uint64(13175),
+				"BuildNumber":            ipswBuild,
+				"MacOSVariant":           "macOS Customer",
+			},
+		}
+	}
+
+	erase := identity("Customer Erase Install (IPSW)")
+	recovery := identity("macOS Customer")
+
+	wrong := identity("Customer Erase Install (IPSW)")
+	wrong["ApBoardID"] = "0x21"
+
+	_, err := selectIdentities([]dict{wrong, recovery})
+	if err == nil {
+		t.Fatal("accepted wrong model")
+	}
+
+	_, err = selectIdentities([]dict{erase, erase, recovery})
+	if err == nil {
+		t.Fatal("accepted duplicate identities")
+	}
+
+	media, err := selectIdentities([]dict{wrong, erase, recovery})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return media
+}
+
+func queryResponse() dict {
+	return dict{
+		"SupportsBootedOSUSB":    true,
+		"SerialNumber":           "VM0123456789",
+		"Type":                   "com.apple.mobile.restored",
+		"Result":                 "Success",
+		"HardwareModel":          "VMA2MACOSAP",
+		"RestoreProtocolVersion": uint64(15),
+	}
+}
+
+func deviceTCP(flags byte, seq, ack uint32, data []byte) []byte {
+	order := binary.BigEndian
+
+	packet := new(restoreMux).packet(flags, data)
+	order.PutUint32(packet[8:], muxDevice)
+	order.PutUint16(packet[16:], restorePort)
+	order.PutUint16(packet[18:], restoreLocal)
+	order.PutUint32(packet[20:], seq)
+	order.PutUint32(packet[24:], ack)
+
+	return packet
+}

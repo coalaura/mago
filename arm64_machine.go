@@ -132,6 +132,12 @@ func (disk restoreDisk) create(dir string) (string, error) {
 }
 
 func openRestoreMachine() (*restoreMachine, error) {
+	return openARMDisks(false)
+}
+
+// Every StartRestore targets a new machine. Even if a previous attempt
+// stopped halfway, never issue a second erase against the same disks.
+func openARMDisks(install bool) (*restoreMachine, error) {
 	dir := firmwareDir()
 	parents := [...]string{".mago", dir}
 
@@ -158,6 +164,17 @@ func openRestoreMachine() (*restoreMachine, error) {
 	}
 
 	machine.files[0] = guard
+
+	if install {
+		machine.dir = filepath.Join(dir, "install-"+randomHex(8))
+
+		err = createRestoreMachine(machine.dir)
+		if err != nil {
+			machine.Close()
+
+			return nil, err
+		}
+	}
 
 	err = machine.prepare()
 	if err != nil {

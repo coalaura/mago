@@ -58,6 +58,24 @@ impl Disk {
         })
     }
 
+    // BDIF and VirtIO must use the same locked file, including on Windows.
+    pub fn boot_io(&mut self, offset: u64, buf: &mut [u8], write: bool) -> Result<()> {
+        let end = offset.checked_add(buf.len() as u64);
+        ensure!(
+            !buf.is_empty() && end.is_some_and(|end| end <= self.capacity),
+            "invalid boot disk range"
+        );
+        self.file.seek(SeekFrom::Start(offset))?;
+        if write {
+            self.file.write_all(buf)?;
+            self.writes += 1;
+        } else {
+            self.file.read_exact(buf)?;
+            self.reads += 1;
+        }
+        Ok(())
+    }
+
     pub fn read_nvram(&mut self, data: &mut [u8]) -> Result<()> {
         // VMApple AUX region 2, the bank written by AppleVirtIOUtilStorageDevice.
         self.file.seek(SeekFrom::Start(10 << 20))?;

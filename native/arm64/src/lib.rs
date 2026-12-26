@@ -33,7 +33,7 @@ use vmm_core::vmtime_unit::run_vmtime;
 use vmotherboard::options::{BaseChipsetDevices, BaseChipsetFoundation};
 use vmotherboard::{BaseChipsetBuilder, PowerEvent, PowerEventHandler};
 
-pub use system::{check, firmware, linux, xnu};
+pub use system::{check, cold_boot, dfu, firmware, linux, xnu};
 
 const RODATA: u64 = 0x3000;
 const DATA: u64 = 0x4000;

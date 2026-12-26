@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
 
-pub use apple::{firmware, xnu};
+pub use apple::{cold_boot, dfu, firmware, xnu};
 pub use console::Console;
 
 const BASE: u64 = 0x4000_0000;
@@ -298,10 +298,18 @@ impl Vp {
             );
         }
         if let Target::Xnu(dev) = &self.boot.target {
-            ensure!(
-                dev.config_read && apple::booted(&serial),
-                "restore boot ended without the expected restored_external readiness sequence"
-            );
+            dev.finish_restore()?;
+            if dev.disk_boot {
+                ensure!(
+                    dev.config_read && apple::installed_userspace(&serial),
+                    "cold boot exited without evidence of macOS 27 userspace on disk"
+                );
+            } else {
+                ensure!(
+                    dev.config_read && apple::booted(&serial),
+                    "restore boot ended without the expected restored_external readiness sequence"
+                );
+            }
             ensure!(
                 dev.user_calls >= 2
                     && self.mmu.sctlr & 1 != 0
@@ -309,7 +317,6 @@ impl Vp {
                     && self.mmu.tcr >> 14 & 3 == 2,
                 "missing EL0 syscall activity or unexpected XNU translation state"
             );
-            dev.finish_restore()?;
             if self.boot.verbose {
                 eprintln!("VMApple | {} Darwin SVCs from EL0", dev.user_calls);
             }
@@ -575,7 +582,10 @@ impl Vp {
                 );
             }
             if let Target::Xnu(dev) = &mut self.boot.target {
-                if self.entries.is_multiple_of(256) && dev.restore_waiting.load(Ordering::Relaxed) {
+                if !dev.disk_boot
+                    && self.entries.is_multiple_of(256)
+                    && dev.restore_waiting.load(Ordering::Relaxed)
+                {
                     // Posting the first USB read can complete guest descriptors
                     // outside an MMIO instruction. Recheck interrupts after DMA.
                     if dev.service_restore(ram, &mut self.cache, &self.gic.dist)? {
@@ -586,9 +596,8 @@ impl Vp {
                 }
                 if self.entries.is_multiple_of(4096) {
                     ensure!(
-                        self.instructions < 25_000_000_000
-                            && self.start.elapsed() < apple::RESTORE_TIMEOUT,
-                        "restore boot timed out waiting for restored_external QueryType"
+                        self.start.elapsed() < apple::RESTORE_TIMEOUT,
+                        "restore engine timed out"
                     );
                 }
             }

@@ -3,6 +3,7 @@
 use super::{Boot, Devices, RAM, Target};
 use anyhow::{Context, Result, ensure};
 use guestmem::GuestMemory;
+use minifb::{ScaleMode, Window, WindowOptions};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -399,7 +400,66 @@ pub(in crate::system) fn booted(output: &str) -> bool {
         && lines.any(waiting_for_host)
 }
 
-pub fn xnu(dir: &Path, state: &Path, verbose: bool) -> Result<()> {
+// Only sample the reserved boot framebuffer, never arbitrary addresses
+// supplied by a guest driver. The window owns no input or VM lifetime.
+fn display(ram: GuestMemory) -> Result<()> {
+    let width = VIDEO_WIDTH as usize;
+    let height = VIDEO_HEIGHT as usize;
+    let mut bytes = vec![0; width * height * 4];
+    let mut pixels = vec![0; width * height];
+    let mut window = Window::new(
+        "mago | ARM64 | Waiting for boot video",
+        width,
+        height,
+        WindowOptions {
+            resize: true,
+            scale_mode: ScaleMode::AspectRatioStretch,
+            ..Default::default()
+        },
+    )?;
+    window.set_target_fps(20);
+    let mut active = false;
+    while window.is_open() {
+        ram.read_at(VIDEO, &mut bytes)?;
+        let (colors, _) = bytes.as_chunks::<4>();
+        for (pixel, &color) in pixels.iter_mut().zip(colors) {
+            *pixel = u32::from_le_bytes(color) & 0x00ff_ffff;
+        }
+        if !active && pixels.iter().any(|&pixel| pixel != 0) {
+            active = true;
+            window.set_title("mago | ARM64 | Boot display (view only)");
+        }
+        window.update_with_buffer(&pixels, width, height)?;
+    }
+    Ok(())
+}
+
+// A fresh processor starts at the AVPBooter reset vector. Only the disks
+// and private VM identity survive. Never supply the restore tree, kernel,
+// boot arguments or ramdisk to an installed-system attempt.
+pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
+    let mut dev = Devices::new(RAM, super::read_identity(state)?, verbose);
+    dev.disk_boot = true;
+    dev.platform.bus = Some(super::pci::Bus::open(state, verbose)?);
+    dev.platform.aes = super::engine::Engine::from_keys(&component(state, "device.keys", 96)?)?;
+    let mut bytes = Vec::new();
+    File::open(rom)?
+        .take(super::ROM_SIZE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let ram = dev.memory(&bytes)?;
+    super::super::boot(
+        ram,
+        Boot {
+            target: Target::Xnu(Box::new(dev)),
+            pc: super::RESET,
+            arg: 0,
+            verbose,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn xnu(dir: &Path, state: &Path, verbose: bool, watch: bool) -> Result<()> {
     ensure!(
         is_x86_feature_detected!("aes"),
         "the restore kernel requires host AES-NI"
@@ -432,6 +492,16 @@ pub fn xnu(dir: &Path, state: &Path, verbose: bool) -> Result<()> {
     ram.write_at(TRUST + 8, &trust)?;
     ram.write_at(ARGS, &boot_args(base))?;
     load_disk(dir, &ram)?;
+    if watch {
+        let view = ram.clone();
+        std::thread::Builder::new()
+            .name("boot display".into())
+            .spawn(move || {
+                if let Err(err) = display(view) {
+                    eprintln!("VMApple | boot display unavailable: {err:#}");
+                }
+            })?;
+    }
 
     if verbose {
         eprintln!(
@@ -450,10 +520,6 @@ pub fn xnu(dir: &Path, state: &Path, verbose: bool) -> Result<()> {
             verbose,
         },
     )?;
-    println!(
-        "macOS restore services verified | APFS ramdisk, launchd, VirtIO storage, restored_external QueryType"
-    );
-    println!("Stopped before installation. Private restore disks retained.");
     Ok(())
 }
 
@@ -560,6 +626,12 @@ mod tests {
         );
         let args = boot_args(base);
         assert_eq!(u64_at(&args, 32).unwrap(), base + DISK + DISK_LEN);
+        assert_eq!(u64_at(&args, 40).unwrap(), base + VIDEO);
+        assert_eq!(u64_at(&args, 56).unwrap(), 4 * VIDEO_WIDTH);
+        assert_eq!(u64_at(&args, 64).unwrap(), VIDEO_WIDTH);
+        assert_eq!(u64_at(&args, 72).unwrap(), VIDEO_HEIGHT);
+        assert_eq!(u64_at(&args, 80).unwrap(), 32);
+        assert_eq!(VIDEO + VIDEO_HEIGHT * VIDEO_STRIDE, PRAM);
         assert_eq!(u64_at(&args, 96).unwrap(), VIRT + TREE);
         assert_eq!(u64_at(&args, 0x478).unwrap(), RAM as u64);
         bytes.pop();

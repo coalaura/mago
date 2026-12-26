@@ -84,6 +84,28 @@ impl Bus {
         Ok(())
     }
 
+    pub fn boot_disk(&mut self, index: usize) -> Result<&mut Disk> {
+        // BDIF orders root before AUX, unlike the PCI slots.
+        let slot = match index {
+            0 => 1,
+            1 => 0,
+            _ => anyhow::bail!("invalid boot disk"),
+        };
+        self.functions[slot]
+            .disk
+            .as_mut()
+            .context("missing boot disk")
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        for dev in &self.functions {
+            if let Some(disk) = &dev.disk {
+                disk.flush()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn nvram(&mut self, data: &mut [u8]) -> Result<()> {
         self.functions[0]
             .disk
@@ -92,32 +114,23 @@ impl Bus {
             .read_nvram(data)
     }
 
-    pub fn query(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
+    pub fn poll_restore(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
         let controller = &mut self.functions[USB_SLOT - 1];
-        if controller.usb.query() {
+        if controller.usb.connect()? {
             ensure!(controller.ready(), "USB controller offline");
             controller.service(dma)?;
             controller.update_irq(dist, USB_SLOT);
         }
-        Ok(controller.usb.reply().is_some())
+        Ok(controller.usb.done)
     }
 
-    pub fn finish(&self, identity: u64) -> Result<()> {
-        let reply = self.functions[USB_SLOT - 1]
-            .usb
-            .reply()
-            .context("restore service did not answer QueryType")?;
-        ensure!(
-            reply.serial == super::serial_number(identity),
-            "restore service returned a different machine identity"
-        );
-        println!(
-            "VMApple | com.apple.mobile.restored, protocol {} (USBMux v2)",
-            reply.version
-        );
+    pub fn finish(&self) -> Result<()> {
+        let usb = &self.functions[USB_SLOT - 1].usb;
+        ensure!(usb.done, "restore host did not finish");
+        self.flush()?;
+
         for dev in &self.functions {
             if let Some(disk) = &dev.disk {
-                disk.flush()?;
                 if dev.verbose {
                     eprintln!(
                         "VMApple | {} reads={} writes={}",
@@ -125,6 +138,11 @@ impl Bus {
                     );
                 }
                 ensure!(disk.reads > 0, "{} never read by the guest", disk.name);
+                ensure!(
+                    !usb.confirm_writes || disk.writes > 0,
+                    "restore reported success without writing {}",
+                    disk.name
+                );
             }
         }
         Ok(())

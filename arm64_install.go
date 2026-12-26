@@ -1,0 +1,377 @@
+package main
+
+import (
+	"compress/flate"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"howett.net/plist"
+)
+
+// These are the deflated BuildManifest.plist bytes in the same pinned
+// UniversalMac IPSW as restoreParts. Authenticate before parsing paths.
+const (
+	manifestOffset = 23_927_524_139
+	manifestPacked = 1_813_074
+	manifestSize   = 36_513_175
+	manifestSHA    = "c041140b13e70c8619aa6cddd5ec73adc9bcae198af2b1c9c48527b915fe2182"
+)
+
+type buildManifest struct {
+	ProductBuildVersion string
+	BuildIdentities     []dict
+}
+
+type restoreMedia struct {
+	erase, recovery dict
+	source          string
+}
+
+type restoreSession struct {
+	fileData                     []byte
+	asr                          *asrImage
+	ctx                          context.Context
+	ecid                         uint64
+	nonces                       firmwareNonces
+	systemTicket, recoveryTicket []byte
+	serial                       string
+	media                        *restoreMedia
+	started, finished            bool
+	failure                      string
+}
+
+func (session *restoreSession) start(response dict) (dict, error) {
+	restored := response["Type"] == "com.apple.mobile.restored" && response["Result"] == "Success"
+	machine := response["HardwareModel"] == "VMA2MACOSAP" && response["SerialNumber"] == session.serial
+
+	if !restored || !machine || response["RestoreProtocolVersion"] != uint64(15) {
+		return nil, errors.New("unexpected restored identity, serial or protocol version")
+	}
+
+	debug("VMApple | com.apple.mobile.restored, protocol 15 (USBMux v2)")
+
+	if session.media == nil {
+		session.finished = true
+
+		return nil, nil
+	}
+
+	info := session.media.erase["Info"].(dict)
+
+	// Protocol 15 marks optional types with true. Required types must
+	// also be present, including the status and provisioning vocabulary.
+	opts := dict{
+		"UUID":                         uuid(),
+		"AuthInstallRestoreBehavior":   "Erase",
+		"AuthInstallRecoveryOSVariant": info["MacOSVariant"],
+		"CreateFilesystemPartitions":   true,
+		"FormatForAPFS":                true,
+		"FitSystemPartitionToContent":  true,
+		"AddSystemPartitionPadding":    true,
+		"SystemPartitionSize":          info["MinimumSystemPartition"],
+		"FlashNOR":                     true,
+		"ShouldRestoreSystemImage":     true,
+		"SystemImage":                  true,
+		"RootToInstall":                false,
+		"InstallRecoveryOS":            true,
+		"RecoveryOSUnpack":             true,
+		"MacOSSwapPerformed":           true,
+		"MacOSVariantPresent":          true,
+		"AllowUntetheredRestore":       false,
+		"AutoBootDelay":                uint64(0),
+		"SkipPreflightPersonalization": false,
+		"SupportedDataTypes":           restoreDataTypes(),
+		"SupportedMessageTypes": dict{
+			"MsgType":                false,
+			"StatusMsg":              false,
+			"DataRequestMsg":         false,
+			"ProgressMsg":            false,
+			"CheckpointMsg":          true,
+			"PreviousRestoreLogMsg":  false,
+			"ReceivedFinalStatusMsg": false,
+			"ProvisioningInfo":       false,
+			"ProvisioningAck":        false,
+			"ProvisioningStatusMsg":  false,
+			"BBUpdateStatusMsg":      false,
+		},
+	}
+
+	session.started = true
+
+	if !quiet {
+		log.Stepln("Requesting an erase install on the new ARM64 disks")
+	}
+
+	return dict{
+		"Label":                  "mago",
+		"Request":                "StartRestore",
+		"RestoreProtocolVersion": uint64(15),
+		"RestoreOptions":         opts,
+	}, nil
+}
+
+func (session *restoreSession) handle(message dict) (dict, error) {
+	if session.finished {
+		return nil, errors.New("unexpected message after restore completion")
+	}
+
+	if !session.started {
+		return session.start(message)
+	}
+
+	kind, _ := message["MsgType"].(string)
+
+	switch kind {
+	case "ProgressMsg":
+		operation, _ := message["Operation"].(uint64)
+
+		percent, ok := message["Progress"].(uint64)
+		if !quiet && ok && percent <= 100 {
+			log.Subf("Restore operation %d  %d%%\n", operation, percent)
+		}
+	case "CheckpointMsg":
+		name, _ := message["CHECKPOINT_NAME"].(string)
+
+		result, _ := message["CHECKPOINT_RESULT"].(uint64)
+		complete, _ := message["CHECKPOINT_COMPLETE"].(bool)
+
+		if complete && result != 0 && session.failure == "" {
+			detail, _ := message["CHECKPOINT_ERROR"].(string)
+			session.failure = fmt.Sprintf("%.100q (%d) %.240q", name, result, detail)
+		}
+
+		if !complete && !quiet {
+			log.Subf("Restore checkpoint %.100q\n", name)
+		}
+	case "ProvisioningInfo":
+		return dict{"MsgType": "ProvisioningAck"}, nil
+	case "PreviousRestoreLogMsg", "BBUpdateStatusMsg", "ProvisioningStatusMsg":
+		debug("VMApple | %s", kind)
+	case "StatusMsg":
+		if session.fileData != nil {
+			return nil, errors.New("incomplete restore object transfer")
+		}
+
+		code, ok := message["Status"].(uint64)
+
+		if session.failure != "" {
+			return nil, fmt.Errorf("restore failed at %s (status %d)", session.failure, code)
+		}
+
+		if !ok || code != 0 || message["AMRError"] != nil || message["Error"] != nil {
+			return nil, fmt.Errorf("restore failed (status %v, AMRError %v)", message["Status"], message["AMRError"])
+		}
+
+		session.finished = true
+
+		return dict{"MsgType": "ReceivedFinalStatusMsg"}, nil
+	case "DataRequestMsg":
+		return session.dataRequest(message)
+	default:
+		return nil, fmt.Errorf("unsupported restored message %q", kind)
+	}
+
+	return nil, nil
+}
+
+func (session *restoreSession) dataRequest(message dict) (dict, error) {
+	name, _ := message["DataType"].(string)
+	args, _ := message["Arguments"].(dict)
+
+	if name == "SystemImageData" || name == "RecoveryOSASRImage" {
+		return nil, session.startASR(message)
+	}
+
+	if message["DataPort"] != nil && message["DataPort"] != uint64(0) {
+		return nil, fmt.Errorf("unsupported restore request %.100q on data port %v", name, message["DataPort"])
+	}
+
+	switch name {
+	case "SourceBootObjectV4", "SourceBootObjectV5", "PersonalizedBootObjectV3":
+		return session.bootObject(name, args)
+	case "URLAsset":
+		return restoreAsset(session.ctx, args)
+	case "RecoveryOSLocalPolicy":
+		return session.recoveryPolicy(args)
+	case "KernelCache", "DeviceTree", "SystemImageRootHash", "SystemImageCanonicalMetadata":
+		key := name
+
+		switch name {
+		case "SystemImageRootHash":
+			key = "SystemVolume"
+		case "SystemImageCanonicalMetadata":
+			key = "Ap,SystemVolumeCanonicalMetadata"
+		}
+
+		obj, err := session.signedObject(key, false)
+		if err != nil {
+			return nil, err
+		}
+
+		return dict{name + "File": obj}, nil
+	case "RecoveryOSRootTicketData", "RootTicket":
+		ticket, err := session.ticket(name == "RecoveryOSRootTicketData")
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+
+		return dict{"RootTicketData": ticket}, nil
+	case "BuildIdentityDict":
+		identity := session.media.erase
+
+		if args["IsRecoveryOS"] == true {
+			identity = session.media.recovery
+		}
+
+		variant, _ := args["Variant"].(string)
+		if variant == "" {
+			variant = "Erase"
+		}
+
+		debug("VMApple | serving %s (%s)", name, variant)
+
+		return dict{"BuildIdentityDict": identity, "Variant": variant}, nil
+	default:
+		return nil, fmt.Errorf("unsupported restore request %.100q", name)
+	}
+}
+
+func loadRestoreMedia(ctx context.Context, source string) (*restoreMedia, error) {
+	var compressed io.Reader
+
+	if source == "apple" {
+		client := mediaClient()
+		compressed = &appleExtent{ctx: ctx, client: client, offset: manifestOffset, end: manifestOffset + manifestPacked}
+	} else {
+		file, err := os.Open(source)
+		if err != nil {
+			return nil, err
+		}
+
+		defer file.Close()
+		compressed = io.NewSectionReader(file, manifestOffset, manifestPacked)
+	}
+
+	stream := flate.NewReader(compressed)
+	defer stream.Close()
+
+	data, err := io.ReadAll(io.LimitReader(stream, manifestSize+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(data) != manifestSize || fmt.Sprintf("%x", sha256.Sum256(data)) != manifestSHA {
+		return nil, errors.New("incorrect 26C91 BuildManifest.plist")
+	}
+
+	var manifest buildManifest
+
+	_, err = plist.Unmarshal(data, &manifest)
+	if err != nil {
+		return nil, err
+	}
+
+	if manifest.ProductBuildVersion != ipswBuild {
+		return nil, errors.New("unexpected IPSW build")
+	}
+
+	media, err := selectIdentities(manifest.BuildIdentities)
+	if err != nil {
+		return nil, err
+	}
+
+	media.source = source
+
+	return media, nil
+}
+
+func selectIdentities(identities []dict) (*restoreMedia, error) {
+	media := &restoreMedia{}
+
+	for _, identity := range identities {
+		info, _ := identity["Info"].(dict)
+		if identity["ApChipID"] != "0xFE00" || identity["ApBoardID"] != "0x20" || info["DeviceClass"] != "vma2macosap" {
+			continue
+		}
+
+		if info["RestoreBehavior"] != "Erase" || info["BuildNumber"] != ipswBuild {
+			continue
+		}
+
+		switch info["Variant"] {
+		case "Customer Erase Install (IPSW)":
+			if media.erase != nil {
+				return nil, errors.New("ambiguous VMApple erase identity")
+			}
+
+			media.erase = identity
+		case "macOS Customer":
+			if media.recovery != nil {
+				return nil, errors.New("ambiguous VMApple recovery identity")
+			}
+
+			media.recovery = identity
+		}
+	}
+
+	if media.erase == nil || media.recovery == nil {
+		return nil, errors.New("missing VMApple erase or recovery identity")
+	}
+
+	return media, nil
+}
+
+func newRestoreSession(dir string, media *restoreMedia) (*restoreSession, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "ecid"))
+	if err != nil {
+		return nil, err
+	}
+
+	ecid, err := strconv.ParseUint(strings.TrimSpace(string(data)), 16, 64)
+	if err != nil {
+		return nil, err
+	}
+
+	return &restoreSession{
+		ecid:   ecid,
+		serial: fmt.Sprintf("VM%010X", ecid&0xffffffffff),
+		media:  media,
+	}, nil
+}
+
+// The pinned daemon requires the protocol's common vocabulary even on
+// VirtualMac, which lacks e.g. a cellular baseband. Dispatch is separate:
+// an unhandled request always stops the session, never returns empty data.
+func restoreDataTypes() dict {
+	names := []string{
+		"BasebandBootData", "BasebandData", "BasebandStackData",
+		"BasebandUpdaterOutputData", "BootabilityBundle", "BootabilityBundleV2",
+		"BuildIdentityDict", "BuildIdentityDictV2", "DataType",
+		"DiagData", "EANData", "FDRMemoryCommit",
+		"FDRTrustData", "FUDData", "FileData",
+		"FileDataDone", "FirmwareUpdaterData", "FirmwareUpdaterDataV2",
+		"GrapeFWData", "HPMFWData", "KernelCache",
+		"MessageUseStreamedImageFile", "NORData", "OpalFWData",
+		"OverlayRootDataCount", "PersonalizedBootObjectV3", "ProvisioningData",
+		"RecoveryOSLocalPolicy", "RecoveryOSOverlayRootDataCount", "RootData",
+		"RootTicket", "S3EOverride", "SourceBootObjectV3",
+		"SourceBootObjectV4", "SsoServiceTicket", "StockholmPostflight",
+		"SystemImageCanonicalMetadata", "SystemImageData", "SystemImageRootHash",
+		"USBCFWData", "USBCOverride",
+	}
+
+	types := make(dict, len(names))
+
+	for _, name := range names {
+		types[name] = false
+	}
+
+	return types
+}

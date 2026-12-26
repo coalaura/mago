@@ -16,6 +16,7 @@ guestmem.workspace = true
 iced-x86 = { workspace = true, features = ["std", "code_asm"] }
 memmap2 = "0.9"
 memory_range.workspace = true
+minifb = { version = "=0.28.0", default-features = false, features = ["x11"] }
 pal_async.workspace = true
 serial_core.workspace = true
 serial_pl011.workspace = true

@@ -4,6 +4,12 @@
 //! insufficient for a restore, even when it exposes a pair of bulk pipes.
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+
+// Supervisor pipe framing, shared with arm64_mux.go.
+const CONFIRM_WRITES: u8 = 254;
+const END_SESSION: u8 = 255;
+const MAX_TRANSFERS: u8 = 4;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 enum Stage {
@@ -14,7 +20,7 @@ enum Stage {
     SetConfig,
     Version,
     Connected,
-    Query,
+    Session,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -73,7 +79,8 @@ pub(super) struct Usb {
     stage: Stage,
     requests: VecDeque<Vec<u8>>,
     endpoints: Endpoints,
-    client: super::mux::Client,
+    pub done: bool,
+    pub confirm_writes: bool,
 }
 
 impl Usb {
@@ -86,10 +93,15 @@ impl Usb {
         self.requests.pop_front()
     }
 
-    fn send(&mut self, endpoint: u8, bytes: &[u8]) {
-        let mut request = Vec::with_capacity(6 + bytes.len());
-        request.extend((bytes.len() as u32).to_le_bytes());
+    fn request(endpoint: u8, len: usize) -> Vec<u8> {
+        let mut request = Vec::with_capacity(6 + len);
+        request.extend((len as u32).to_le_bytes());
         request.extend([endpoint, 1]);
+        request
+    }
+
+    fn send(&mut self, endpoint: u8, bytes: &[u8]) {
+        let mut request = Self::request(endpoint, bytes.len());
         request.extend_from_slice(bytes);
         self.requests.push_back(request);
     }
@@ -99,20 +111,56 @@ impl Usb {
             .push_back(vec![0, 64, 0, 0, self.endpoints.input, 1]);
     }
 
-    pub fn query(&mut self) -> bool {
+    pub fn connect(&mut self) -> Result<bool> {
         if self.stage != Stage::Connected {
-            return false;
+            return Ok(false);
         }
-
-        let syn = self.client.connect();
-        self.send(self.endpoints.output, &syn);
-        self.receive();
-        self.stage = Stage::Query;
-        true
+        self.exchange(&[], io::stdin().lock(), io::stdout().lock())?;
+        self.stage = Stage::Session;
+        Ok(true)
     }
 
-    pub fn reply(&self) -> Option<&super::mux::Reply> {
-        self.client.reply.as_ref()
+    // Child stdout is a private pipe, never the guest console. Each bulk IN
+    // transfer is followed by a bounded batch of OUT transfers. Blocking here
+    // pauses the single VP while the supervisor fetches restore components.
+    fn exchange(
+        &mut self,
+        data: &[u8],
+        mut input: impl Read,
+        mut output: impl Write,
+    ) -> Result<()> {
+        // The guest can complete a larger mux packet than the bulk
+        // request size, in particular when returning a failure log.
+        ensure!(data.len() <= 1 << 20, "oversize USB IN transfer");
+        output.write_all(&(data.len() as u32).to_be_bytes())?;
+        output.write_all(data)?;
+        output.flush()?;
+        let mut header = [0];
+        input
+            .read_exact(&mut header)
+            .context("restore host disconnected")?;
+        let [count] = header;
+        if matches!(count, CONFIRM_WRITES | END_SESSION) {
+            self.confirm_writes = count == CONFIRM_WRITES;
+            self.done = true;
+            return Ok(());
+        }
+
+        ensure!(count <= MAX_TRANSFERS, "invalid restore transfer count");
+        for _ in 0..count {
+            let mut size = [0; 4];
+            input.read_exact(&mut size)?;
+            let len = u32::from_be_bytes(size) as usize;
+            ensure!((16..=16_384).contains(&len), "invalid USB OUT length");
+
+            let mut request = Self::request(self.endpoints.output, len);
+            let start = request.len();
+            request.resize(start + len, 0);
+            input.read_exact(&mut request[start..])?;
+            self.requests.push_back(request);
+        }
+        self.receive();
+        Ok(())
     }
 
     pub fn response(&mut self, reply: &[u8], verbose: bool) -> Result<()> {
@@ -137,7 +185,7 @@ impl Usb {
             return Ok(());
         }
         let expected = match self.stage {
-            Stage::Query | Stage::Version => self.endpoints.input,
+            Stage::Session | Stage::Version => self.endpoints.input,
             _ => 0,
         };
         ensure!(ep == expected, "unexpected VMApple USB endpoint");
@@ -171,13 +219,8 @@ impl Usb {
                 self.receive();
                 self.stage = Stage::Version;
             }
-            Stage::Query => {
-                for msg in self.client.accept(data, verbose)? {
-                    self.send(self.endpoints.output, &msg);
-                }
-                if self.reply().is_none() {
-                    self.receive();
-                }
+            Stage::Session => {
+                self.exchange(data, io::stdin().lock(), io::stdout().lock())?;
             }
             Stage::Version => {
                 ensure!(
@@ -239,11 +282,28 @@ mod tests {
             .unwrap();
         assert_eq!(usb.stage, Stage::Connected);
         assert_eq!(usb.next().unwrap()[22], 7);
-        assert!(usb.query());
-        assert!(!usb.query());
-        assert_eq!(usb.next().unwrap()[4], 3);
+
+        let mut frames = vec![1, 0, 0, 0, 16];
+        frames.extend(0..16);
+        let mut sent = Vec::new();
+        usb.exchange(&[], frames.as_slice(), &mut sent).unwrap();
+        assert_eq!(sent, [0; 4]);
+        let request = usb.next().unwrap();
+        assert_eq!(request[..6], [16, 0, 0, 0, 3, 1]);
+        assert_eq!(request[6..], frames[5..]);
         assert_eq!(usb.next().unwrap()[4], 132);
-        assert!(usb.reply().is_none());
+        assert!(!usb.done);
+
+        assert!(usb.exchange(&[], &[1, 0, 1, 0, 0][..], Vec::new()).is_err());
+        assert!(usb.exchange(&[], &[5][..], Vec::new()).is_err());
+        assert!(usb.exchange(&[], &[][..], Vec::new()).is_err());
+        usb.exchange(&[], &[255][..], Vec::new()).unwrap();
+        assert!(usb.done);
+        assert!(!usb.confirm_writes);
+
+        let mut installed = Usb::default();
+        installed.exchange(&[], &[254][..], Vec::new()).unwrap();
+        assert!(installed.done && installed.confirm_writes);
     }
 
     #[test]

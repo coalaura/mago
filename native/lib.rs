@@ -24,6 +24,7 @@ pub extern "C" fn mago_openvmm() {
 fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
     let mut args = args.peekable();
     let verbose = args.next_if(|arg| arg == "--verbose").is_some();
+    let watch = args.next_if(|arg| arg == "--watch").is_some();
     let mode = args.next();
     let mode = mode.as_deref().and_then(OsStr::to_str);
     let first = args.next();
@@ -37,12 +38,25 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
                 mago_arm64::probe(iterations).map(|suite| print_arm64_probe(&suite, verbose))
             }),
         (Some("check"), None, None, None) => Some(mago_arm64::check(verbose)),
-        (Some("restore"), Some(dir), Some(state), None) => {
-            Some(mago_arm64::xnu(Path::new(&dir), Path::new(&state), verbose))
+        (Some("restore"), Some(dir), Some(state), None) => Some(mago_arm64::xnu(
+            Path::new(&dir),
+            Path::new(&state),
+            verbose,
+            watch,
+        )),
+        (Some("cold-boot"), Some(path), Some(dir), None) => Some(mago_arm64::cold_boot(
+            Path::new(&path),
+            Path::new(&dir),
+            verbose,
+        )),
+        (Some("dfu"), Some(path), Some(dir), None) => {
+            Some(mago_arm64::dfu(Path::new(&path), Path::new(&dir), verbose))
         }
-        (Some("firmware"), Some(path), Some(dir), None) => {
-            Some(mago_arm64::firmware(Path::new(&path), Path::new(&dir), verbose))
-        }
+        (Some("firmware"), Some(path), Some(dir), None) => Some(mago_arm64::firmware(
+            Path::new(&path),
+            Path::new(&dir),
+            verbose,
+        )),
         (Some("linux"), Some(image), initrd, None) => {
             let initrd = initrd.as_deref().map(Path::new);
             Some(mago_arm64::linux(Path::new(&image), initrd, verbose))

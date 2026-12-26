@@ -1,0 +1,420 @@
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+
+	"howett.net/plist"
+)
+
+// The OpenVMM child owns the USB endpoints. It yields one bulk IN transfer
+// at a time, then accepts up to four OUT transfers before resuming the VP.
+// Keep restore traffic private to these pipes, including on Windows.
+const (
+	endSession    = 255
+	confirmWrites = 254
+	muxHost       = 0xfeedface
+	muxDevice     = 0xfaceface
+	muxHeader     = 36
+	muxLimit      = 1 << 20
+	muxChunk      = 12 << 10
+	muxBatchSize  = 4
+	muxTCP        = 6
+	muxSYN        = 2
+	muxFIN        = 1
+	muxRST        = 4
+	muxPSH        = 8
+	muxACK        = 16
+	restorePort   = 62078
+	restoreLocal  = 49152
+	plistLimit    = 8 << 20
+)
+
+type restoreMux struct {
+	image                        *asrImage
+	local                        uint16
+	closing, closed              bool
+	tx, rx                       uint16
+	sent, received, acknowledged uint32
+	connected                    bool
+	incoming, outgoing           []byte
+}
+
+// All ports share USB transfer sequence numbers. Each connection owns
+// its TCP sequence space, receive window, and framing.
+type restoreLink struct {
+	control  restoreMux
+	asr      *restoreMux
+	nextPort uint16
+}
+
+func (mux *restoreMux) ports() (uint16, uint16) {
+	if mux.image != nil {
+		return mux.local, mux.image.remote
+	}
+
+	return restoreLocal, restorePort
+}
+
+func (mux *restoreMux) packet(flags byte, data []byte) []byte {
+	order := binary.BigEndian
+
+	packet := make([]byte, muxHeader+len(data))
+	order.PutUint32(packet, muxTCP)
+	order.PutUint32(packet[4:], uint32(len(packet)))
+	order.PutUint32(packet[8:], muxHost)
+	order.PutUint16(packet[12:], mux.tx)
+	order.PutUint16(packet[14:], mux.rx)
+
+	mux.tx++
+
+	local, remote := mux.ports()
+	order.PutUint16(packet[16:], local)
+	order.PutUint16(packet[18:], remote)
+	order.PutUint32(packet[20:], mux.sent)
+	order.PutUint32(packet[24:], mux.received)
+	packet[28] = 0x50
+	packet[29] = flags
+	order.PutUint16(packet[30:], 512)
+	copy(packet[muxHeader:], data)
+
+	mux.sent += uint32(len(data))
+
+	if flags&(muxSYN|muxFIN) != 0 {
+		mux.sent++
+	}
+
+	return packet
+}
+
+func (mux *restoreMux) enqueue(message dict) error {
+	format := plist.XMLFormat
+	limit := plistLimit
+
+	// A component response can be a single large file, including the
+	// canonical system volume metadata. Keep inbound limits independent.
+	if message["KernelCacheFile"] != nil || message["SystemImageCanonicalMetadataFile"] != nil {
+		limit = 96 << 20
+		format = plist.BinaryFormat
+	}
+
+	data, err := plist.Marshal(message, format)
+	if err != nil {
+		return err
+	}
+
+	if len(data)+len(mux.outgoing) > limit {
+		return errors.New("oversized outgoing restore plist")
+	}
+
+	mux.outgoing = binary.BigEndian.AppendUint32(mux.outgoing, uint32(len(data)))
+	mux.outgoing = append(mux.outgoing, data...)
+
+	return nil
+}
+
+// An IN transfer can contain a partial length, part of a plist, or
+// multiple plists. Only advance the protocol on complete messages.
+func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
+	if mux.image != nil {
+		return mux.consumeASR(data)
+	}
+
+	mux.incoming = append(mux.incoming, data...)
+
+	for len(mux.incoming) >= 4 {
+		size := int(binary.BigEndian.Uint32(mux.incoming))
+		if size == 0 || size > plistLimit {
+			return fmt.Errorf("invalid restore plist length %d", size)
+		}
+
+		if len(mux.incoming) < 4+size {
+			break
+		}
+
+		var message dict
+
+		format, err := plist.Unmarshal(mux.incoming[4:4+size], &message)
+		if err != nil || message == nil || (format != plist.BinaryFormat && format != plist.XMLFormat) {
+			return errors.New("invalid restored response")
+		}
+
+		mux.incoming = mux.incoming[4+size:]
+
+		reply, err := session.handle(message)
+		if err != nil {
+			return err
+		}
+
+		if reply != nil {
+			err = mux.enqueue(reply)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if len(mux.incoming) == 0 {
+		mux.incoming = nil
+	}
+
+	return nil
+}
+
+func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, error) {
+	order := binary.BigEndian
+
+	if len(frame) == 0 {
+		return nil, nil
+	}
+
+	if len(frame) < 16 || order.Uint32(frame[4:]) != uint32(len(frame)) || order.Uint32(frame[8:]) != muxDevice {
+		return nil, errors.New("invalid USBMux transfer")
+	}
+
+	mux.rx = order.Uint16(frame[12:])
+
+	if order.Uint32(frame) == 1 {
+		return nil, nil
+	}
+
+	local, remote := mux.ports()
+	if order.Uint32(frame) != muxTCP || len(frame) < muxHeader || order.Uint16(frame[16:]) != remote || order.Uint16(frame[18:]) != local {
+		return nil, errors.New("unexpected USBMux protocol or port")
+	}
+
+	seq := order.Uint32(frame[20:])
+	ack := order.Uint32(frame[24:])
+
+	start := 16 + int(frame[28]>>4)*4
+	flags := frame[29]
+
+	if start < muxHeader || start > len(frame) || flags&muxRST != 0 {
+		return nil, errors.New("invalid or reset restore connection")
+	}
+
+	data := frame[start:]
+
+	var packets [][]byte
+
+	if !mux.connected {
+		if flags != muxSYN|muxACK || ack != 1 || len(data) != 0 {
+			return nil, errors.New("expected USBMux SYN-ACK")
+		}
+
+		mux.connected = true
+		mux.received = seq + 1
+
+		packets = append(packets, mux.packet(muxACK, nil))
+
+		if mux.image != nil {
+			mux.acknowledged = ack
+
+			return packets, nil
+		}
+
+		err := mux.enqueue(dict{"Label": "mago", "Request": "QueryType"})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Sequence numbers wrap during a full system image transfer.
+		if flags&^(muxPSH|muxFIN) != muxACK || int32(ack-mux.acknowledged) < 0 || int32(mux.sent-ack) < 0 {
+			return nil, errors.New("unexpected USBMux acknowledgement")
+		}
+
+		if len(data) != 0 {
+			if seq != mux.received {
+				return nil, errors.New("out-of-order USBMux payload")
+			}
+
+			mux.received += uint32(len(data))
+
+			err := mux.consume(data, session)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	mux.acknowledged = ack
+
+	if flags&muxFIN != 0 {
+		complete := mux.image != nil && mux.image.stream != nil && mux.image.offset == mux.image.size
+		if !complete || len(mux.outgoing) != 0 || seq+uint32(len(data)) != mux.received || mux.closed {
+			return nil, errors.New("premature restore disconnect")
+		}
+
+		mux.received++
+		mux.closed = true
+
+		flags := byte(muxACK)
+
+		if !mux.closing {
+			flags |= muxFIN
+			mux.closing = true
+		}
+
+		return [][]byte{mux.packet(flags, nil)}, nil
+	}
+
+	if mux.image != nil && !mux.closing && len(mux.outgoing) == 0 && mux.image.stream != nil {
+		if mux.image.offset == mux.image.size && mux.sent == ack {
+			mux.closing = true
+
+			return [][]byte{mux.packet(muxACK|muxFIN, nil)}, nil
+		}
+
+		var err error
+
+		mux.outgoing, err = mux.image.next()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if mux.image == nil && len(mux.outgoing) == 0 && session.fileData != nil {
+		err := mux.enqueue(session.nextFileData())
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// USBMux advertises its receive window in 256-byte units.
+	window := int(order.Uint16(frame[30:])) << 8
+
+	for len(mux.outgoing) > 0 && len(packets) < muxBatchSize {
+		size := min(muxChunk, len(mux.outgoing), window-int(mux.sent-ack))
+		if size <= 0 {
+			break
+		}
+
+		packets = append(packets, mux.packet(muxACK, mux.outgoing[:size]))
+
+		mux.outgoing = mux.outgoing[size:]
+	}
+
+	if len(data) > 0 && len(packets) == 0 {
+		packets = append(packets, mux.packet(muxACK, nil))
+	}
+
+	return packets, nil
+}
+
+func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byte, error) {
+	order := binary.BigEndian
+	mux := &link.control
+
+	if len(frame) >= muxHeader && order.Uint32(frame) == muxTCP && order.Uint16(frame[18:]) != restoreLocal {
+		if link.asr == nil {
+			return nil, errors.New("unexpected USBMux connection")
+		}
+
+		mux = link.asr
+		mux.tx = link.control.tx
+		mux.rx = link.control.rx
+	}
+
+	packets, err := mux.accept(frame, session)
+	if err != nil {
+		return nil, err
+	}
+
+	link.control.tx = mux.tx
+	link.control.rx = mux.rx
+
+	if link.asr != nil && link.asr.closed && link.asr.sent == link.asr.acknowledged {
+		link.asr.image.close()
+		link.asr = nil
+
+		session.asr = nil
+	}
+
+	if session.asr != nil && link.asr == nil {
+		if len(packets) >= muxBatchSize || link.nextPort == 65535 {
+			return nil, errors.New("no available ASR transfer slot")
+		}
+
+		link.nextPort++
+		link.asr = &restoreMux{image: session.asr, local: link.nextPort, tx: link.control.tx, rx: link.control.rx}
+
+		packets = append(packets, link.asr.packet(muxSYN, nil))
+
+		link.control.tx = link.asr.tx
+	}
+
+	if session.finished && link.asr != nil && (!link.asr.closing || link.asr.image.offset != link.asr.image.size) {
+		return nil, errors.New("restore completed before ASR transfer")
+	}
+
+	return packets, nil
+}
+
+func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) error {
+	// Sequence zero was consumed by USBMux v2 setup in the child.
+	link := restoreLink{control: restoreMux{tx: 1, rx: 0xffff}, nextPort: restoreLocal}
+	control := &link.control
+
+	defer func() {
+		session.asr.close()
+	}()
+
+	frame := make([]byte, muxLimit)
+	batch := make([]byte, 1, 1+muxBatchSize*(4+muxHeader+muxChunk))
+
+	for first := true; ; first = false {
+		_, err := io.ReadFull(reader, frame[:4])
+		if err != nil {
+			return fmt.Errorf("reading restore transport: %w", err)
+		}
+
+		size := binary.BigEndian.Uint32(frame[:4])
+		if size > muxLimit || (first && size != 0) {
+			return errors.New("invalid restore transport length")
+		}
+
+		_, err = io.ReadFull(reader, frame[:size])
+		if err != nil {
+			return err
+		}
+
+		var packets [][]byte
+
+		if first {
+			packets = [][]byte{control.packet(muxSYN, nil)}
+		} else {
+			packets, err = link.receive(frame[:size], session)
+			if err != nil {
+				return err
+			}
+
+			// Do not release the engine until the guest has acknowledged
+			// the final response (including ReceivedFinalStatusMsg).
+			if session.finished && session.fileData == nil && len(control.outgoing) == 0 && control.acknowledged == control.sent {
+				end := byte(endSession)
+
+				if session.started {
+					end = confirmWrites
+				}
+
+				_, err = writer.Write([]byte{end})
+				return err
+			}
+		}
+
+		batch = batch[:1]
+		batch[0] = byte(len(packets))
+
+		for _, packet := range packets {
+			batch = binary.BigEndian.AppendUint32(batch, uint32(len(packet)))
+			batch = append(batch, packet...)
+		}
+
+		_, err = writer.Write(batch)
+		if err != nil {
+			return err
+		}
+	}
+}

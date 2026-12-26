@@ -48,6 +48,10 @@ type appleExtent struct {
 	unread      []byte
 }
 
+type multiUnwrapper interface {
+	Unwrap() []error
+}
+
 // VirtualMac2,1 (vma2macosap) erase identity. Each offset points past the
 // local ZIP header to the start of the deflated IM4P container.
 var restoreParts = [...]restorePart{
@@ -142,14 +146,8 @@ func (extent *appleExtent) fetch() error {
 	}
 
 	count, err := io.ReadFull(response.Body, extent.buffer[:size+1])
-	if err != nil {
-		// ReadFull reports the extra byte missing with a bare ErrUnexpectedEOF.
-		// A transport error wrapping or joining it still invalidates the response.
-		var joined interface{ Unwrap() []error }
-
-		if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Unwrap(err) != nil || errors.As(err, &joined) {
-			return err
-		}
+	if err != nil && !isBareUnexpectedEOF(err) {
+		return err
 	}
 
 	if int64(count) != size {
@@ -339,4 +337,12 @@ func prepareRestore(ctx context.Context, source string) (string, error) {
 	}
 
 	return dir, nil
+}
+
+// ReadFull reports the extra byte missing with a bare ErrUnexpectedEOF.
+// A transport error wrapping or joining it still invalidates the response.
+func isBareUnexpectedEOF(err error) bool {
+	var joined multiUnwrapper
+
+	return errors.Is(err, io.ErrUnexpectedEOF) && errors.Unwrap(err) == nil && !errors.As(err, &joined)
 }

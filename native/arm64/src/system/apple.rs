@@ -1,8 +1,8 @@
 //! VMApple v2. The firmware probe stops after scanning AUX and USB.
 //! The separate restore path starts XNU directly with an in-memory root.
 mod block;
+mod dfu;
 mod engine;
-mod mux;
 mod pci;
 pub(super) mod platform;
 mod queue;
@@ -24,11 +24,11 @@ use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
-pub use xnu::xnu;
 pub(super) use xnu::{booted, waiting_for_host};
+pub use xnu::{cold_boot, xnu};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
-pub(super) const RESTORE_TIMEOUT: Duration = Duration::from_secs(1200);
+pub(super) const RESTORE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
 const RAM: usize = 4 << 30;
 const AUX_SIZE: u64 = 32 << 20;
 const ROOT_SIZE: u64 = 64 << 30;
@@ -47,6 +47,7 @@ pub(super) struct Devices {
     buffer: Vec<u8>,
     verbose: bool,
     pub(super) restore_waiting: Arc<AtomicBool>,
+    pub(super) disk_boot: bool,
     pub(super) user_calls: u64,
     pub(super) config_read: bool,
     reads: u64,
@@ -56,6 +57,7 @@ pub(super) struct Devices {
     user_keys: Option<[u64; 4]>,
     borrowed_keys: Option<[u64; 4]>,
     usb_probe: bool,
+    dfu: Option<dfu::Dfu>,
 }
 
 impl Vp {
@@ -155,15 +157,15 @@ impl Devices {
             .bus
             .as_mut()
             .context("missing PCI bus")?
-            .query(&mut dma, dist)
+            .poll_restore(&mut dma, dist)
     }
 
     pub(super) fn finish_restore(&self) -> Result<()> {
-        self.platform
-            .bus
-            .as_ref()
-            .context("missing VMApple storage")?
-            .finish(self.identity)
+        let bus = self.platform.bus.as_ref();
+        if self.disk_boot {
+            return bus.context("missing boot storage")?.flush();
+        }
+        bus.context("missing VMApple storage")?.finish()
     }
 
     fn keys(&mut self, group: u32, id: u64) -> Result<[u64; 4]> {
@@ -199,6 +201,7 @@ impl Devices {
             buffer: Vec::new(),
             verbose,
             restore_waiting: Arc::default(),
+            disk_boot: false,
             user_calls: 0,
             config_read: false,
             reads: 0,
@@ -208,6 +211,7 @@ impl Devices {
             user_keys: None,
             borrowed_keys: None,
             usb_probe: false,
+            dfu: None,
         }
     }
 
@@ -253,6 +257,10 @@ impl Devices {
         ] {
             cfg[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
+        if self.dfu.is_some() {
+            cfg[40] = 1;
+            cfg[52] = 1;
+        }
         cfg[24..32].copy_from_slice(&self.identity.to_le_bytes());
         cfg[32..40].copy_from_slice(&(self.board.size as u64).to_le_bytes());
         getrandom::fill(&mut cfg[56..60]).map_err(|e| anyhow::anyhow!("VMApple seed: {e}"))?;
@@ -277,6 +285,9 @@ impl Devices {
     }
 
     pub fn probed(&self) -> bool {
+        if let Some(usb) = &self.dfu {
+            return usb.descriptor.get().is_some();
+        }
         self.config_read && self.reads > 0 && self.usb_probe
     }
 
@@ -307,8 +318,18 @@ impl Devices {
         );
         let index = ((pa - BDIF) >> 16) as usize;
         let reg = pa & 0xffff;
+        if index == 16
+            && let Some(usb) = &mut self.dfu
+        {
+            return usb.access(self.board, ram, cache, reg, bytes, load);
+        }
         // An empty AUX disk leads AVPBooter to enumerate USB restore media.
         if index == 16 && reg == 0 && load {
+            ensure!(
+                !self.disk_boot,
+                "VMApple cold boot fell back to USB restore after {} boot reads",
+                self.reads
+            );
             self.usb_probe = self.config_read && self.reads > 0;
             if self.verbose {
                 eprintln!("VMApple | USB status read at {pa:#x}");
@@ -377,7 +398,9 @@ impl Devices {
         let status_byte = match flags {
             0x30001 => {
                 self.buffer.resize(len, 0);
-                if let Some(file) = &mut self.disks[index] {
+                if self.disk_boot {
+                    self.boot_io(index, offset, false)?;
+                } else if let Some(file) = &mut self.disks[index] {
                     file.seek(SeekFrom::Start(offset))?;
                     file.read_exact(&mut self.buffer)?;
                 } else {
@@ -396,12 +419,27 @@ impl Devices {
                 self.reads += 1;
                 0u8
             }
+            0x10001 if self.disk_boot => {
+                self.buffer.resize(len, 0);
+                ram.read_at(target, &mut self.buffer)?;
+                self.boot_io(index, offset, true)?;
+                0
+            }
             0x10001 => 1, // Disks are read-only during the probe.
             _ => bail!("unknown BDIF operation {flags:#x}"),
         };
         cache.written(result);
         ram.write_plain(status, &status_byte)?;
         Ok(())
+    }
+
+    fn boot_io(&mut self, index: usize, offset: u64, write: bool) -> Result<()> {
+        self.platform
+            .bus
+            .as_mut()
+            .context("missing boot storage")?
+            .boot_disk(index)?
+            .boot_io(offset, &mut self.buffer, write)
     }
 }
 
@@ -418,7 +456,26 @@ fn read_identity(dir: &Path) -> Result<u64> {
     Ok(u64::from_str_radix(identity, 16)?)
 }
 
+pub(super) fn installed_userspace(output: &str) -> bool {
+    let mut lines = output.lines();
+    !output.contains("Restore environment starting.")
+        && !output.contains("BSD root: md0")
+        && lines.any(|line| line.starts_with("Darwin Kernel Version 27."))
+        && lines.any(|line| line.starts_with("BSD root: disk"))
+        && lines.any(|line| {
+            line.starts_with("com.apple.xpc.launchd|") && line.contains("hello, launchd UUID:")
+        })
+}
+
 pub fn firmware(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
+    run_firmware(path, dir, verbose, false)
+}
+
+pub fn dfu(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
+    run_firmware(path, dir, verbose, true)
+}
+
+fn run_firmware(path: &Path, dir: &Path, verbose: bool, read_nonces: bool) -> Result<()> {
     let mut rom = Vec::new();
     File::open(path)
         .with_context(|| path.display().to_string())?
@@ -450,6 +507,15 @@ pub fn firmware(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
         );
     }
 
+    if read_nonces {
+        let usb = dfu::Dfu::default();
+        let descriptor = usb.descriptor.clone();
+        devices.dfu = Some(usb);
+        devices.start(&rom)?;
+        println!("{}", descriptor.get().context("missing DFU descriptor")?);
+        return Ok(());
+    }
+
     devices.start(&rom)?;
     println!("VMApple firmware probe passed | boot storage read, USB restore probe reached");
     Ok(())
@@ -467,6 +533,19 @@ pub(super) fn check(verbose: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::system::{Access, board::CFG};
+
+    #[test]
+    fn disk_boot_rejects_restore_or_partial_output() {
+        let serial = "Darwin Kernel Version 27.3.0\nBSD root: disk3s1\ncom.apple.xpc.launchd|t <Notice>: hello, launchd UUID: test\n";
+        assert!(installed_userspace(serial));
+        assert!(!installed_userspace(&serial.replace("disk3s1", "md0")));
+        assert!(!installed_userspace(
+            &serial.replace("launchd UUID", "unrelated")
+        ));
+        assert!(!installed_userspace(&format!(
+            "{serial}Restore environment starting."
+        )));
+    }
 
     #[test]
     fn pac_context_switch_and_el1_borrow() {

@@ -18,13 +18,13 @@ import (
 )
 
 type options struct {
-	action, dir, mode, gpu, audio, source, output, script      string
-	args                                                       []string
-	mounts                                                     []mount
-	temporary, license, clt, stdin, force, json, autoLogin     bool
-	cpus, memory, disk, iterations                             int
-	user, resolution, macos, kernel, initrd, firmware, restore string
-	timeout                                                    time.Duration
+	action, dir, mode, gpu, audio, source, output, script           string
+	args                                                            []string
+	mounts                                                          []mount
+	install, temporary, license, clt, stdin, force, json, autoLogin bool
+	cpus, memory, disk, iterations                                  int
+	user, resolution, macos, kernel, initrd, firmware, restore      string
+	timeout                                                         time.Duration
 }
 
 type exitCode int
@@ -279,7 +279,16 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("arm64", "Test ARM64 translation, VMApple firmware, Linux and XNU (experimental)", &cli.StringFlag{
 		Name:  "restore",
-		Usage: "Probe macOS 27.3.1 restore services on private sparse disks (apple or local " + ipswBuild + " IPSW, no installation)",
+		Usage: "Boot macOS 27.3.1 restore services (apple or local " + ipswBuild + " IPSW). Probe only by default",
+	}, &cli.BoolFlag{
+		Name:  "install",
+		Usage: "Start experimental erase restore on a fresh 64 GiB sparse disk. Requires Apple signing online",
+	}, &cli.BoolFlag{
+		Name:  "accept-license",
+		Usage: "Accept Apple's macOS license for this installation",
+	}, &cli.BoolFlag{
+		Name:  "watch",
+		Usage: "Show the guest boot framebuffer in a view-only window",
 	}, &cli.StringFlag{
 		Name:  "firmware",
 		Usage: "Probe the VMApple boot ROM (apple or a local raw image path)",
@@ -310,9 +319,15 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			action:     cmd.Name,
 			firmware:   cmd.String("firmware"),
 			restore:    cmd.String("restore"),
+			install:    cmd.Bool("install"),
+			license:    cmd.Bool("accept-license"),
 			kernel:     cmd.String("kernel"),
 			initrd:     cmd.String("initrd"),
 			iterations: cmd.Int("bench"),
+		}
+
+		if cmd.Bool("watch") {
+			opts.mode = "watch"
 		}
 
 		bench := cmd.IsSet("bench")
@@ -322,6 +337,12 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		initrdSet := cmd.IsSet("initrd")
 
 		switch {
+		case !restoreSet && (opts.install || opts.license || opts.mode == "watch"):
+			return options{}, errors.New("--install, --accept-license and --watch require --restore")
+		case opts.install && !opts.license:
+			return options{}, errors.New("--install requires --accept-license")
+		case opts.license && !opts.install:
+			return options{}, errors.New("--accept-license requires --install")
 		case restoreSet && strings.TrimSpace(opts.restore) == "":
 			return options{}, errors.New("--restore requires apple or a " + ipswBuild + " IPSW path")
 		case restoreSet && (firmwareSet || bench || kernelSet || initrdSet):

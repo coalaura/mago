@@ -32,10 +32,14 @@ impl Vp {
             return Console::interactive();
         }
 
-        Ok(Console::capture(match &self.boot.target {
-            Target::Xnu(dev) => Some(dev.restore_waiting.clone()),
-            _ => None,
-        }))
+        Ok(match &self.boot.target {
+            Target::Xnu(dev) if dev.disk_boot => Console {
+                disk_boot: true,
+                ..Console::capture(None)
+            },
+            Target::Xnu(dev) => Console::capture(Some(dev.restore_waiting.clone())),
+            _ => Console::capture(None),
+        })
     }
 
     pub fn serial_irq(&self) -> LineInterrupt {
@@ -46,6 +50,7 @@ impl Vp {
 
 pub struct Console {
     pub bytes: Vec<u8>,
+    disk_boot: bool,
     restore_waiting: Option<Arc<AtomicBool>>,
     input: Option<mpsc::Receiver<u8>>,
 }
@@ -72,6 +77,7 @@ impl Console {
         };
         Self {
             bytes: Vec::with_capacity(capacity),
+            disk_boot: false,
             restore_waiting,
             input: None,
         }
@@ -80,12 +86,20 @@ impl Console {
     fn capture_output(&mut self, data: &[u8]) -> io::Result<()> {
         let start = self.bytes.len();
         let Some(done) = &self.restore_waiting else {
-            let remaining = CAPTURE_LIMIT.saturating_sub(start);
+            let limit = if self.disk_boot {
+                RESTORE_LIMIT
+            } else {
+                CAPTURE_LIMIT
+            };
+            let remaining = limit.saturating_sub(start);
             self.bytes
                 .extend_from_slice(&data[..data.len().min(remaining)]);
             return Ok(());
         };
 
+        if done.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if data.len() > RESTORE_LIMIT.saturating_sub(start) {
             return Err(io::Error::other("restore serial capture limit exceeded"));
         }
@@ -117,6 +131,7 @@ impl Console {
 
         Ok(Self {
             bytes: Vec::new(),
+            disk_boot: false,
             restore_waiting: None,
             input: Some(receiver),
         })
@@ -140,18 +155,21 @@ impl Read for Console {
     }
 }
 
+fn write_console(mut out: impl Write, data: &[u8]) -> io::Result<()> {
+    for &byte in data {
+        if matches!(byte, b'\n' | b'\r' | b'\t' | 32..=126) {
+            out.write_all(&[byte])?;
+        }
+    }
+    out.flush()
+}
+
 impl Write for Console {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.restore_waiting.is_some() || self.input.is_some() {
-            let mut out = io::stdout().lock();
-            for &byte in data {
-                if matches!(byte, b'\n' | b'\r' | b'\t' | 32..=126) {
-                    out.write_all(&[byte])?;
-                }
-            }
-
-            // Shell prompts often lack a trailing newline.
-            out.flush()?;
+        if self.disk_boot || self.restore_waiting.is_some() {
+            write_console(io::stderr().lock(), data)?;
+        } else if self.input.is_some() {
+            write_console(io::stdout().lock(), data)?;
         }
 
         if self.input.is_none() {
@@ -188,6 +206,14 @@ mod tests {
         assert!(!done.load(Ordering::Relaxed));
         console.capture_output(b"\nnext line\n").unwrap();
         assert!(done.load(Ordering::Relaxed));
+        let len = console.bytes.len();
+        console.capture_output(b"installation output").unwrap();
+        assert_eq!(console.bytes.len(), len);
+    }
+
+    #[test]
+    fn pre_handshake_capture_stays_bounded() {
+        let mut console = Console::capture(Some(Arc::default()));
         console.bytes.resize(RESTORE_LIMIT, 0);
         assert!(console.capture_output(b"x").is_err());
         assert_eq!(console.bytes.len(), RESTORE_LIMIT);

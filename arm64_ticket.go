@@ -1,0 +1,323 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/asn1"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"howett.net/plist"
+)
+
+const ticketResponseLimit = 4 << 20
+
+// DFU and the restore OS use the same private VM identity. Nonces and
+// personalized tickets only live for this attempt.
+type firmwareNonces struct {
+	ap, sep []byte
+}
+
+type ticketResponse struct {
+	ApImg4Ticket []byte
+}
+
+func (session *restoreSession) ticketIdentity() (dict, error) {
+	identity := session.media.erase
+
+	if len(session.nonces.ap) != 32 || len(session.nonces.sep) != 20 || session.ecid == 0 {
+		return nil, errors.New("incomplete personalization identity")
+	}
+
+	data := dict{
+		"@ApImg4Ticket":     true,
+		"@UUID":             uuid(),
+		"@VersionInfo":      "mago-" + version,
+		"@HostPlatformInfo": runtime.GOOS,
+		"ApProductionMode":  true,
+		"ApSecurityMode":    true,
+		"ApECID":            session.ecid,
+	}
+
+	fields := [...]string{"ApChipID", "ApBoardID", "ApSecurityDomain"}
+
+	for _, key := range fields {
+		val, _ := identity[key].(string)
+
+		num, err := strconv.ParseUint(val, 0, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s in build identity", key)
+		}
+
+		data[key] = num
+	}
+
+	return data, nil
+}
+
+// Build personalization requests only from the authenticated 26C91 erase
+// identity. Both tickets describe that identity, but the recovery ticket
+// omits the restore and DFU boot chain.
+func (session *restoreSession) ticketRequest(recovery bool) (dict, error) {
+	data, err := session.ticketIdentity()
+	if err != nil {
+		return nil, err
+	}
+
+	data["ApNonce"] = session.nonces.ap
+	data["SepNonce"] = session.nonces.sep
+
+	identity := session.media.erase
+
+	fields := [...]string{"UniqueBuildID", "Ap,OSLongVersion", "Ap,ProductMarketingVersion", "Ap,ProductType", "Ap,SDKPlatform", "Ap,Target", "Ap,TargetType"}
+
+	for _, key := range fields {
+		if identity[key] == nil {
+			return nil, fmt.Errorf("missing %s in build identity", key)
+		}
+
+		data[key] = identity[key]
+	}
+
+	manifest, _ := identity["Manifest"].(dict)
+	if manifest["OS"] == nil {
+		return nil, errors.New("missing system image in manifest")
+	}
+
+	for name, value := range manifest {
+		switch name {
+		case "BaseSystem":
+			continue
+		case "Ap,rOSLogo1", "Ap,rOSLogo2", "AppleLogo", "LLB", "RecoveryMode", "RestoreDeviceTree", "RestoreKernelCache", "RestoreLogo", "RestoreRamDisk", "iBSS", "iBEC":
+			if recovery {
+				continue
+			}
+		}
+
+		component, _ := value.(dict)
+
+		digest, _ := component["Digest"].([]byte)
+		if len(digest) != 48 {
+			return nil, fmt.Errorf("invalid digest for %s", name)
+		}
+
+		entry := dict{"Digest": digest}
+
+		if trusted, ok := component["Trusted"].(bool); ok {
+			entry["Trusted"] = trusted
+		}
+
+		// Only production, secure Image4 requests are supported. Select
+		// the corresponding actions from this component's manifest rules.
+		info, _ := component["Info"].(dict)
+		rules, _ := info["RestoreRequestRules"].([]any)
+
+		for _, raw := range rules {
+			rule, _ := raw.(dict)
+
+			conditions, _ := rule["Conditions"].(dict)
+			if !productionRule(conditions) {
+				continue
+			}
+
+			actions, _ := rule["Actions"].(dict)
+
+			for key, flag := range actions {
+				if (key != "EPRO" && key != "ESEC") || flag != true {
+					return nil, fmt.Errorf("unexpected rule for %s", name)
+				}
+
+				entry[key] = true
+			}
+		}
+
+		if entry["ESEC"] != true {
+			return nil, fmt.Errorf("missing security rule for %s", name)
+		}
+
+		data[name] = entry
+	}
+
+	return data, nil
+}
+
+func (session *restoreSession) ticket(recovery bool) ([]byte, error) {
+	dst := &session.systemTicket
+
+	if recovery {
+		dst = &session.recoveryTicket
+	}
+
+	if *dst != nil {
+		return *dst, nil
+	}
+
+	data, err := session.ticketRequest(recovery)
+	if err != nil {
+		return nil, err
+	}
+
+	if !quiet {
+		log.Subln("Requesting a personalized Image4 ticket from Apple")
+	}
+
+	client := mediaClient()
+
+	ticket, err := requestTicket(session.ctx, client, data)
+	if err != nil {
+		return nil, fmt.Errorf("request to Apple signing service: %w", err)
+	}
+
+	*dst = ticket
+
+	return ticket, nil
+}
+
+func readFirmwareNonces(ctx context.Context, self, dir string) (firmwareNonces, error) {
+	rom, err := cachedFirmware(ctx)
+	if err != nil {
+		return firmwareNonces{}, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	cmd := arm64Command(ctx, self, "--single-process", "--ovm-arm64", "dfu", rom, dir)
+	prepareChild(cmd)
+
+	data, err := cmd.Output()
+	if err != nil {
+		return firmwareNonces{}, err
+	}
+
+	return parseFirmwareNonces(string(data))
+}
+
+func parseFirmwareNonces(descriptor string) (firmwareNonces, error) {
+	var values firmwareNonces
+
+	for field := range strings.FieldsSeq(descriptor) {
+		key, text, _ := strings.Cut(field, ":")
+
+		var dst *[]byte
+
+		switch key {
+		case "NONC":
+			dst = &values.ap
+		case "SNON":
+			dst = &values.sep
+		default:
+			continue
+		}
+
+		data, err := hex.DecodeString(text)
+		if err != nil || *dst != nil {
+			return firmwareNonces{}, errors.New("invalid or duplicate DFU nonce")
+		}
+
+		*dst = data
+	}
+
+	if len(values.ap) != 32 || len(values.sep) != 20 {
+		return firmwareNonces{}, errors.New("missing or malformed VMApple DFU nonces")
+	}
+
+	return values, nil
+}
+
+func productionRule(conditions dict) bool {
+	for name, value := range conditions {
+		switch name {
+		case "ApRawProductionMode", "ApCurrentProductionMode", "ApRawSecurityMode", "ApRequiresImage4":
+			if value != true {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	return len(conditions) > 0
+}
+
+func requestTicket(ctx context.Context, client *http.Client, data dict) ([]byte, error) {
+	body, err := plist.Marshal(data, plist.XMLFormat)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://gs.apple.com/TSS/controller?action=2", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	response, err := io.ReadAll(io.LimitReader(resp.Body, ticketResponseLimit+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(response) > ticketResponseLimit {
+		return nil, errors.New("oversized ticket response")
+	}
+
+	return parseTicket(response)
+}
+
+func parseTicket(data []byte) ([]byte, error) {
+	header, content, ok := bytes.Cut(data, []byte("&REQUEST_STRING="))
+	status, detail, _ := strings.Cut(string(header), "&MESSAGE=")
+
+	if status != "STATUS=0" || detail != "SUCCESS" || !ok {
+		if strings.HasPrefix(status, "STATUS=") {
+			return nil, fmt.Errorf("ticket refused (%.40q, %.160q)", status, detail)
+		}
+
+		return nil, errors.New("invalid ticket response")
+	}
+
+	var resp ticketResponse
+
+	_, err := plist.Unmarshal(content, &resp)
+	if err != nil {
+		return nil, errors.New("invalid response property list")
+	}
+
+	if !isManifest(resp.ApImg4Ticket) {
+		return nil, errors.New("response has no Image4 manifest")
+	}
+
+	return resp.ApImg4Ticket, nil
+}
+
+// Check framing only. The Apple guest authenticates the ticket.
+func isManifest(data []byte) bool {
+	var item asn1.RawValue
+
+	rest, err := asn1.Unmarshal(data, &item)
+	if err != nil || len(rest) != 0 || item.Class != asn1.ClassUniversal {
+		return false
+	}
+
+	return item.Tag == asn1.TagSequence && item.IsCompound && bytes.HasPrefix(item.Bytes, []byte("\x16\x04IM4M"))
+}
