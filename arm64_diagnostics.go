@@ -10,6 +10,7 @@ import (
 const (
 	requestSelectorChars = firmwareTypeChars + "_-., ()"
 	requestArgumentLimit = 16
+	transferErrorFormat  = "%w (ASR port=%d, acknowledged=%d/%d, read=%d, URLAsset replies=%d/%d, checkpoint=%.100q)"
 )
 
 func (session *restoreSession) requestError(message dict, err error) error {
@@ -24,6 +25,15 @@ func (session *restoreSession) requestError(message dict, err error) error {
 	args := requestArguments(message["Arguments"])
 
 	return fmt.Errorf("%w (checkpoint=%.100q, DataType=%.100q, DataPort=%s, Arguments=%s)", err, session.lastCheckpoint, kind, port, args)
+}
+
+func (session *restoreSession) transferError(err error) error {
+	image := session.asr
+	if image == nil {
+		return err
+	}
+
+	return fmt.Errorf(transferErrorFormat, err, image.remote, image.acked, image.size, image.offset, session.assetReplies, session.assetRequests, session.lastCheckpoint)
 }
 
 // Restore requests may contain nonces, tickets, asset URLs and headers.

@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/go-compressions/lzfse"
@@ -44,6 +46,7 @@ type appleExtent struct {
 	ctx         context.Context
 	client      *http.Client
 	offset, end int64
+	retries     int
 	buffer      []byte
 	unread      []byte
 }
@@ -51,6 +54,13 @@ type appleExtent struct {
 type multiUnwrapper interface {
 	Unwrap() []error
 }
+
+type errorMatcher interface {
+	error
+	Is(error) bool
+}
+
+var errRangeUnavailable = errors.New("temporary IPSW range failure")
 
 // VirtualMac2,1 (vma2macosap) erase identity. Each offset points past the
 // local ZIP header to the start of the deflated IM4P container.
@@ -98,10 +108,24 @@ var restoreParts = [...]restorePart{
 }
 
 func (extent *appleExtent) Read(data []byte) (int, error) {
-	if len(extent.unread) == 0 {
+	// fetch publishes bytes and advances the offset only after validating
+	// the entire range. Retrying here cannot duplicate a partial ASR chunk.
+	for attempt := 0; len(extent.unread) == 0; attempt++ {
 		err := extent.fetch()
-		if err != nil {
+		if err == nil {
+			break
+		}
+
+		if attempt >= extent.retries || !retryableRangeError(err) {
 			return 0, err
+		}
+
+		debug("VMApple | retrying IPSW range at %d (%d/%d): %v", extent.offset, attempt+1, extent.retries, err)
+
+		select {
+		case <-extent.ctx.Done():
+			return 0, extent.ctx.Err()
+		case <-time.After(time.Second << attempt):
 		}
 	}
 
@@ -133,6 +157,11 @@ func (extent *appleExtent) fetch() error {
 
 	defer response.Body.Close()
 
+	switch response.StatusCode {
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return fmt.Errorf("%w: HTTP %d", errRangeUnavailable, response.StatusCode)
+	}
+
 	expected := fmt.Sprintf("bytes %s/%d", span, ipswSize)
 
 	header := response.Header.Get("Content-Range")
@@ -146,7 +175,11 @@ func (extent *appleExtent) fetch() error {
 	}
 
 	count, err := io.ReadFull(response.Body, extent.buffer[:size+1])
-	if err != nil && !isBareUnexpectedEOF(err) {
+	if int64(count) < size && (isBareEOF(err) || isBareReadError(err, io.ErrUnexpectedEOF)) {
+		return fmt.Errorf("truncated IPSW range %s: %w", span, io.ErrUnexpectedEOF)
+	}
+
+	if err != nil && !isBareReadError(err, io.ErrUnexpectedEOF) {
 		return err
 	}
 
@@ -339,10 +372,28 @@ func prepareRestore(ctx context.Context, source string) (string, error) {
 	return dir, nil
 }
 
-// ReadFull reports the extra byte missing with a bare ErrUnexpectedEOF.
-// A transport error wrapping or joining it still invalidates the response.
-func isBareUnexpectedEOF(err error) bool {
+func retryableRangeError(err error) bool {
+	if errors.Is(err, errRangeUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+
+	failure, ok := errors.AsType[net.Error](err)
+
+	return ok && failure.Timeout()
+}
+
+// Only EOF itself indicates an empty range. Preserve transport errors
+// that implement Is to match EOF without wrapping it.
+func isBareEOF(err error) bool {
+	_, custom := errors.AsType[errorMatcher](err)
+
+	return !custom && isBareReadError(err, io.EOF)
+}
+
+// ReadFull reports short reads with EOF or ErrUnexpectedEOF. A transport
+// error wrapping or joining either sentinel still invalidates the response.
+func isBareReadError(err, target error) bool {
 	var joined multiUnwrapper
 
-	return errors.Is(err, io.ErrUnexpectedEOF) && errors.Unwrap(err) == nil && !errors.As(err, &joined)
+	return errors.Is(err, target) && errors.Unwrap(err) == nil && !errors.As(err, &joined)
 }

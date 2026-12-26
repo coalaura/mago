@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"compress/flate"
-	"context"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/asn1"
@@ -11,16 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
-	"strconv"
-	"strings"
-)
-
-const (
-	restoreAssetBase  = "https://wkms-public.apple.com/fcs-keys/"
-	restoreAssetChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_="
-	restoreAssetLimit = 1 << 20
 )
 
 type image4Envelope struct {
@@ -73,7 +63,7 @@ func (session *restoreSession) object(name string) ([]byte, error) {
 	var raw io.Reader
 
 	if session.media.source == "apple" {
-		raw = &appleExtent{ctx: session.ctx, client: mediaClient(), offset: part.offset, end: part.offset + part.packed}
+		raw = &appleExtent{ctx: session.ctx, client: session.downloadClient(), offset: part.offset, end: part.offset + part.packed}
 	} else {
 		file, err := os.Open(session.media.source)
 		if err != nil {
@@ -91,7 +81,7 @@ func (session *restoreSession) object(name string) ([]byte, error) {
 	data := make([]byte, part.size+1)
 
 	count, err := io.ReadFull(reader, data)
-	if count != int(part.size) || !isBareUnexpectedEOF(err) {
+	if count != int(part.size) || !isBareReadError(err, io.ErrUnexpectedEOF) {
 		return nil, fmt.Errorf("invalid length for restore object %s (%d bytes, %v)", name, count, err)
 	}
 
@@ -303,51 +293,4 @@ func image4(payload, ticket []byte) ([]byte, error) {
 		Payload:  object,
 		Manifest: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: ticket},
 	})
-}
-
-// RestoreOS can request a public Apple asset for the encrypted image.
-// Restrict this to the 26C91 WKMS service and an opaque asset ID. Do not
-// forward guest headers, credentials, query strings, or follow redirects.
-func restoreAsset(ctx context.Context, args dict) (dict, error) {
-	target, _ := args["RequestURL"].(string)
-
-	key, ok := strings.CutPrefix(target, restoreAssetBase)
-	if args["RequestMethod"] != http.MethodGet || !ok || len(key) < 16 || len(key) > 128 || strings.Trim(key, restoreAssetChars) != "" {
-		return nil, errors.New("unsupported restore asset destination or method")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return nil, errors.New("invalid Apple asset request")
-	}
-
-	resp, err := mediaClient().Do(req)
-	if err != nil {
-		return nil, errors.New("failed to contact Apple for restore asset")
-	}
-
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetching Apple restore asset: HTTP %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, restoreAssetLimit+1))
-	if err != nil || len(body) == 0 || len(body) > restoreAssetLimit {
-		return nil, errors.New("invalid Apple restore asset")
-	}
-
-	headers := dict{"Content-Length": strconv.Itoa(len(body))}
-
-	contentType := resp.Header.Get("Content-Type")
-	if contentType != "" {
-		headers["Content-Type"] = contentType
-	}
-
-	return dict{
-		"ResponseBody":     body,
-		"ResponseBodyDone": true,
-		"ResponseHeaders":  headers,
-		"ResponseStatus":   uint64(resp.StatusCode),
-	}, nil
 }

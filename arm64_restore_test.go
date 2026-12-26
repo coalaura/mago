@@ -29,6 +29,16 @@ type restoreExtentCase struct {
 	valid   bool
 }
 
+type transportEOF struct{}
+
+func (transportEOF) Error() string {
+	return "transport closed"
+}
+
+func (transportEOF) Is(target error) bool {
+	return target == io.EOF
+}
+
 func (transport restoreTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return transport(req)
 }
@@ -39,8 +49,12 @@ func TestRestoreExtent(t *testing.T) {
 		{http.StatusPartialContent, span, "abcd", nil, true},
 		{http.StatusOK, span, "abcd", nil, false},
 		{http.StatusPartialContent, span + "0", "abcd", nil, false},
+		{http.StatusPartialContent, span, "", nil, false},
 		{http.StatusPartialContent, span, "abc", nil, false},
 		{http.StatusPartialContent, span, "abcde", nil, false},
+		{http.StatusPartialContent, span, "", transportEOF{}, false},
+		{http.StatusPartialContent, span, "", fmt.Errorf("transport: %w", io.EOF), false},
+		{http.StatusPartialContent, span, "abc", errors.Join(io.EOF, io.ErrClosedPipe), false},
 		{http.StatusPartialContent, span, "abcd", fmt.Errorf("transport: %w", io.ErrUnexpectedEOF), false},
 		{http.StatusPartialContent, span, "abcd", errors.Join(io.ErrUnexpectedEOF, io.ErrClosedPipe), false},
 	}
@@ -75,6 +89,49 @@ func TestRestoreExtent(t *testing.T) {
 		if (err == nil) != test.valid || test.valid && string(got) != test.body {
 			t.Fatalf("%+v: %q, %v", test, got, err)
 		}
+
+		if test.readErr != nil && !errors.Is(err, test.readErr) {
+			t.Fatalf("lost transport error %v: %v", test.readErr, err)
+		}
+
+		if test.readErr == nil && len(test.body) < 4 && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected a truncated range, got %v", err)
+		}
+	}
+}
+
+func TestASRRangeRetry(t *testing.T) {
+	client := mediaClient()
+	span := fmt.Sprintf("%d-%d", osImageOffset, osImageOffset+3)
+	calls := 0
+
+	client.Transport = restoreTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+
+		if req.Header.Get("Range") != "bytes="+span {
+			t.Fatal("resumed an unverified partial range")
+		}
+
+		body := "AEA1"
+
+		if calls == 1 {
+			body = "bad"
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header:     http.Header{"Content-Range": {fmt.Sprintf("bytes %s/%d", span, ipswSize)}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+
+	session := restoreSession{started: true, media: &restoreMedia{source: "apple"}, download: client, ctx: t.Context()}
+	request := dict{"MsgType": "DataRequestMsg", "DataType": "RecoveryOSASRImage", "DataPort": uint64(asrPort)}
+
+	_, err := session.handle(request)
+
+	if err != nil || session.asr == nil || calls != 2 {
+		t.Fatal("ASR retry", err)
 	}
 }
 

@@ -45,7 +45,7 @@ type firmwareTransfer struct {
 
 type restoreMux struct {
 	image                        *asrImage
-	local                        uint16
+	local, assetPort             uint16
 	closing, closed              bool
 	tx, rx                       uint16
 	sent, received, acknowledged uint32
@@ -64,9 +64,17 @@ type restoreLink struct {
 
 var errRestoreRead = errors.New("reading restore transport")
 
+func (mux *restoreMux) controlChannel() bool {
+	return mux.image == nil && mux.assetPort == 0
+}
+
 func (mux *restoreMux) ports() (uint16, uint16) {
 	if mux.image != nil {
 		return mux.local, mux.image.remote
+	}
+
+	if mux.assetPort != 0 {
+		return mux.local, mux.assetPort
 	}
 
 	return restoreLocal, restorePort
@@ -107,10 +115,13 @@ func (mux *restoreMux) enqueue(message dict) error {
 	format := plist.XMLFormat
 	limit := plistLimit
 
-	// Keep inbound limits independent and small replies in XML.
+	// The separate URLAsset port always uses binary plists.
 	name, large := firmwareReply(message)
 	if large {
 		limit = 96 << 20
+	}
+
+	if large || mux.assetPort != 0 {
 		format = plist.BinaryFormat
 	}
 
@@ -171,6 +182,10 @@ func (mux *restoreMux) acknowledgeFirmware(ack uint32) {
 func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
 	if mux.image != nil {
 		return mux.consumeASR(data)
+	}
+
+	if mux.assetPort != 0 {
+		return errors.New("unexpected payload on URLAsset reply port")
 	}
 
 	mux.incoming = append(mux.incoming, data...)
@@ -242,8 +257,12 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 	start := 16 + int(frame[28]>>4)*4
 	flags := frame[29]
 
-	if start < muxHeader || start > len(frame) || flags&muxRST != 0 {
-		return nil, errors.New("invalid or reset restore connection")
+	if start < muxHeader || start > len(frame) {
+		return nil, errors.New("invalid USBMux header length")
+	}
+
+	if flags&muxRST != 0 {
+		return nil, fmt.Errorf("guest reset USBMux port %d (local %d, %d bytes in flight)", remote, local, mux.sent-mux.acknowledged)
 	}
 
 	data := frame[start:]
@@ -266,9 +285,11 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 			return packets, nil
 		}
 
-		err := mux.enqueue(dict{"Label": "mago", "Request": "QueryType"})
-		if err != nil {
-			return nil, err
+		if mux.controlChannel() {
+			err := mux.enqueue(dict{"Label": "mago", "Request": "QueryType"})
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		// Sequence numbers wrap during a full system image transfer.
@@ -278,7 +299,7 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 
 		mux.acknowledgeFirmware(ack)
 
-		fileQueued := mux.image == nil && session.fileName != "" && session.fileData == nil
+		fileQueued := mux.controlChannel() && session.fileName != "" && session.fileData == nil
 		if fileQueued && len(mux.outgoing) == 0 && ack == mux.sent {
 			debug("VMApple | USBMux acknowledged %s through FileDataDone", session.fileName)
 
@@ -301,9 +322,17 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 
 	mux.acknowledged = ack
 
+	if mux.image != nil && !mux.closing {
+		mux.image.acknowledge(uint64(len(mux.outgoing)) + uint64(mux.sent-ack))
+	}
+
+	// Both data services must drain before closing, even if the guest sends FIN first.
+	imageDone := mux.image != nil && mux.image.stream != nil && mux.image.acked == mux.image.size
+	drained := len(mux.outgoing) == 0 && (mux.sent == ack || mux.closing)
+	canClose := drained && (mux.assetPort != 0 || imageDone)
+
 	if flags&muxFIN != 0 {
-		complete := mux.image != nil && mux.image.stream != nil && mux.image.offset == mux.image.size
-		if !complete || len(mux.outgoing) != 0 || seq+uint32(len(data)) != mux.received || mux.closed {
+		if !canClose || seq+uint32(len(data)) != mux.received || mux.closed {
 			return nil, errors.New("premature restore disconnect")
 		}
 
@@ -320,12 +349,13 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		return [][]byte{mux.packet(flags, nil)}, nil
 	}
 
-	streaming := mux.image != nil && !mux.closing && mux.image.stream != nil
-	if streaming && len(mux.outgoing) == 0 && mux.image.offset == mux.image.size && mux.sent == ack {
+	if canClose && !mux.closing {
 		mux.closing = true
 
 		return [][]byte{mux.packet(muxACK|muxFIN, nil)}, nil
 	}
+
+	streaming := mux.image != nil && !mux.closing && mux.image.stream != nil
 
 	// USBMux advertises its receive window in 256-byte units.
 	window := int(order.Uint16(frame[30:])) << 8
@@ -349,7 +379,7 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 
 		// The peer may wait for FileDataDone before sending another ACK.
 		// Fill the segment across plist boundaries while the window is open.
-		for mux.image == nil && session.fileData != nil && len(mux.outgoing) < room {
+		for mux.controlChannel() && session.fileData != nil && len(mux.outgoing) < room {
 			err := mux.enqueue(session.nextFileData())
 			if err != nil {
 				return nil, err
@@ -377,50 +407,85 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 	return packets, nil
 }
 
+func (link *restoreLink) open(mux *restoreMux, packets [][]byte) ([][]byte, error) {
+	if len(packets) >= muxBatchSize || link.nextPort == 65535 {
+		return nil, errors.New("no available USBMux transfer slot")
+	}
+
+	link.nextPort++
+	mux.local = link.nextPort
+	mux.tx = link.control.tx
+	mux.rx = link.control.rx
+	packets = append(packets, mux.packet(muxSYN, nil))
+
+	link.control.tx = mux.tx
+
+	return packets, nil
+}
+
 func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byte, error) {
 	order := binary.BigEndian
 	mux := &link.control
 
 	if len(frame) >= muxHeader && order.Uint32(frame) == muxTCP && order.Uint16(frame[18:]) != restoreLocal {
-		if link.asr == nil {
-			return nil, errors.New("unexpected USBMux connection")
+		local := order.Uint16(frame[18:])
+
+		switch {
+		case link.asr != nil && local == link.asr.local:
+			mux = link.asr
+		case session.asset != nil && local == session.asset.local:
+			mux = session.asset
+		default:
+			return nil, fmt.Errorf("unexpected USBMux connection on port %d", local)
 		}
 
-		mux = link.asr
 		mux.tx = link.control.tx
 		mux.rx = link.control.rx
 	}
 
 	packets, err := mux.accept(frame, session)
 	if err != nil {
-		return nil, err
+		return nil, session.transferError(err)
 	}
 
 	link.control.tx = mux.tx
 	link.control.rx = mux.rx
 
-	if link.asr != nil && link.asr.closed && link.asr.sent == link.asr.acknowledged {
-		link.asr.image.close()
-		link.asr = nil
-
-		session.asr = nil
+	if mux.closed && mux.sent == mux.acknowledged {
+		if mux.image != nil {
+			mux.image.close()
+			link.asr = nil
+			session.asr = nil
+		} else if mux.assetPort != 0 {
+			debug("VMApple | USBMux acknowledged URLAsset on guest port %d", mux.assetPort)
+			session.asset = nil
+		}
 	}
 
 	if session.asr != nil && link.asr == nil {
-		if len(packets) >= muxBatchSize || link.nextPort == 65535 {
-			return nil, errors.New("no available ASR transfer slot")
+		link.asr = &restoreMux{image: session.asr}
+
+		packets, err = link.open(link.asr, packets)
+		if err != nil {
+			return nil, err
 		}
-
-		link.nextPort++
-		link.asr = &restoreMux{image: session.asr, local: link.nextPort, tx: link.control.tx, rx: link.control.rx}
-
-		packets = append(packets, link.asr.packet(muxSYN, nil))
-
-		link.control.tx = link.asr.tx
 	}
 
-	if session.finished && link.asr != nil && (!link.asr.closing || link.asr.image.offset != link.asr.image.size) {
-		return nil, errors.New("restore completed before ASR transfer")
+	if session.asset != nil && session.asset.local == 0 {
+		packets, err = link.open(session.asset, packets)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if session.finished {
+		if session.asset != nil && !session.asset.closing {
+			return nil, errors.New("restore completed before URLAsset transfer")
+		}
+
+		if link.asr != nil && (!link.asr.closing || link.asr.image.acked != link.asr.image.size) {
+			return nil, errors.New("restore completed before ASR transfer")
+		}
 	}
 
 	return packets, nil

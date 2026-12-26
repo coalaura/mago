@@ -22,13 +22,15 @@ const (
 	osImageSize     = 11_274_289_152
 	asrChunk        = 128 << 10
 	asrPort         = 12345
+	asrLogInterval  = 256 << 20
 	asrCommandLimit = 64 << 10
 	asrCommandEnd   = "</plist>"
 )
 
 type asrImage struct {
 	remote                uint16
-	size, offset          uint64
+	size, offset, acked   uint64
+	started               time.Time
 	read                  func(offset, size int64) io.Reader
 	file                  *os.File
 	stream                io.Reader
@@ -48,8 +50,8 @@ func (session *restoreSession) startASR(msg dict) error {
 		return errors.New("overlapping ASR requests")
 	}
 
-	port, ok := msg["DataPort"].(uint64)
-	if (!ok && msg["DataPort"] != nil) || port > 65535 || port == restorePort {
+	port, ok := restoreDataPort(msg)
+	if !ok {
 		return errors.New("invalid ASR port")
 	}
 
@@ -57,10 +59,14 @@ func (session *restoreSession) startASR(msg dict) error {
 		port = asrPort
 	}
 
-	image := &asrImage{remote: uint16(port), size: osImageSize}
+	if session.asset != nil && session.asset.assetPort == port {
+		return errors.New("ASR port already in use for URLAsset")
+	}
+
+	image := &asrImage{remote: port, size: osImageSize}
 
 	if session.media.source == "apple" {
-		image.read = appleImageReader(session.ctx, mediaClient())
+		image.read = appleImageReader(session.ctx, session.downloadClient())
 	} else {
 		file, err := os.Open(session.media.source)
 		if err != nil {
@@ -77,7 +83,13 @@ func (session *restoreSession) startASR(msg dict) error {
 	var magic [4]byte
 
 	_, err := io.ReadFull(image.read(0, 4), magic[:])
-	if err != nil || string(magic[:]) != "AEA1" {
+	if err != nil {
+		image.close()
+
+		return fmt.Errorf("reading ASR image header: %w", err)
+	}
+
+	if string(magic[:]) != "AEA1" {
 		image.close()
 
 		return errors.New("missing 26C91 encrypted system image")
@@ -102,6 +114,7 @@ func (image *asrImage) command(msg dict) ([]byte, error) {
 	case "Initiate":
 		image.checksum = msg["Checksum Chunks"] == true
 		image.initialized = true
+		debug("VMApple | ASR initiated (%d bytes, checksum chunks=%t)", image.size, image.checksum)
 
 		info := dict{
 			"Version":             uint64(1),
@@ -125,16 +138,24 @@ func (image *asrImage) command(msg dict) ([]byte, error) {
 			return nil, errors.New("invalid ASR validation range")
 		}
 
-		data := make([]byte, size)
-		_, err := io.ReadFull(image.read(int64(offset), int64(size)), data)
+		debug("VMApple | ASR validating offset=%d length=%d", offset, size)
 
-		return data, err
+		data := make([]byte, size)
+
+		_, err := io.ReadFull(image.read(int64(offset), int64(size)), data)
+		if err != nil {
+			return nil, fmt.Errorf("ASR validation at byte %d: %w", offset, err)
+		}
+
+		return data, nil
 	case "Payload":
 		if !image.initialized {
 			return nil, errors.New("uninitialized ASR transfer")
 		}
 
 		image.stream = image.read(0, int64(image.size))
+		image.started = time.Now()
+		debug("VMApple | ASR payload started on guest port %d", image.remote)
 
 		return nil, nil
 	}
@@ -207,18 +228,61 @@ func (image *asrImage) next() ([]byte, error) {
 	}
 
 	image.offset += size
-	if !quiet && (image.offset%(256<<20) == 0 || image.offset == image.size) {
-		log.Subf("ASR sent %d of %d MiB\n", image.offset>>20, image.size>>20)
-	}
 
 	return data, nil
+}
+
+// Pending includes the unsent chunk tail and bytes in flight. Subtracting
+// it from the wire total keeps progress valid across TCP sequence wraps.
+func (image *asrImage) acknowledge(pending uint64) {
+	if image.offset == 0 || image.acked == image.size {
+		return
+	}
+
+	wireBytes := image.offset
+
+	if image.checksum {
+		chunks := (image.offset + asrChunk - 1) / asrChunk
+		wireBytes += chunks * sha1.Size
+	}
+
+	if pending >= wireBytes {
+		return
+	}
+
+	// Count the final short chunk only after its checksum arrives.
+	acked := wireBytes - pending
+
+	if pending == 0 {
+		acked = image.offset
+	} else if image.checksum {
+		acked = acked / (asrChunk + sha1.Size) * asrChunk
+	}
+
+	if acked <= image.acked {
+		return
+	}
+
+	before := image.acked
+	image.acked = acked
+
+	if before == 0 {
+		debug("VMApple | ASR first payload acknowledgement (%d bytes)", acked)
+	}
+
+	if !quiet && (acked/asrLogInterval != before/asrLogInterval || acked == image.size) {
+		seconds := max(time.Since(image.started).Seconds(), 0.001)
+		speed := float64(acked) / (1 << 20) / seconds
+
+		log.Subf("ASR acknowledged %d of %d MiB (%d%%, %.1f MiB/s)\n", acked>>20, image.size>>20, acked*100/image.size, speed)
+	}
 }
 
 func appleImageReader(ctx context.Context, client *http.Client) func(int64, int64) io.Reader {
 	return func(offset, size int64) io.Reader {
 		start := osImageOffset + offset
 
-		return &appleExtent{ctx: ctx, client: client, offset: start, end: start + size}
+		return &appleExtent{ctx: ctx, client: client, offset: start, end: start + size, retries: 2}
 	}
 }
 

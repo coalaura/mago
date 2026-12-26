@@ -39,6 +39,9 @@ type restoreSession struct {
 	fileName                     string
 	fileData                     []byte
 	asr                          *asrImage
+	asset                        *restoreMux
+	assetRequests, assetReplies  int
+	download                     *http.Client
 	ctx                          context.Context
 	ecid                         uint64
 	nonces                       firmwareNonces
@@ -49,6 +52,14 @@ type restoreSession struct {
 	started, finished            bool
 	lastCheckpoint               string
 	failure                      string
+}
+
+func (session *restoreSession) downloadClient() *http.Client {
+	if session.download == nil {
+		session.download = mediaClient()
+	}
+
+	return session.download
 }
 
 func (session *restoreSession) start(response dict) (dict, error) {
@@ -83,6 +94,7 @@ func (session *restoreSession) start(response dict) (dict, error) {
 		"FlashNOR":                     true,
 		"ShouldRestoreSystemImage":     true,
 		"SystemImage":                  true,
+		"SystemImageFormat":            "AEAWrappedDiskImage",
 		"RootToInstall":                false,
 		"InstallRecoveryOS":            true,
 		"RecoveryOSUnpack":             true,
@@ -107,6 +119,7 @@ func (session *restoreSession) start(response dict) (dict, error) {
 		},
 	}
 
+	debug("VMApple | ASR enabled (AEAWrappedDiskImage, RecoveryOSASRImage, URLAsset)")
 	session.started = true
 
 	if !quiet {
@@ -185,7 +198,13 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 		session.finished = true
 
 		return dict{"MsgType": "ReceivedFinalStatusMsg"}, nil
-	case "DataRequestMsg":
+	case "DataRequestMsg", "AsyncDataRequestMsg":
+		// Keep restore checkpoints synchronous. An asset may arrive on a
+		// separate service while the image stream is still in flight.
+		if kind == "AsyncDataRequestMsg" && message["DataType"] != "URLAsset" {
+			return nil, session.requestError(message, errors.New("unsupported async restore request"))
+		}
+
 		reply, err := session.dataRequest(message)
 		if err != nil {
 			return nil, session.requestError(message, err)
@@ -207,8 +226,11 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 		return nil, errors.New("invalid restore request arguments")
 	}
 
-	if name == "SystemImageData" || name == "RecoveryOSASRImage" {
+	switch name {
+	case "SystemImageData", "RecoveryOSASRImage":
 		return nil, session.startASR(message)
+	case "URLAsset":
+		return session.serveAsset(message, args)
 	}
 
 	if message["DataPort"] != nil && message["DataPort"] != uint64(0) {
@@ -237,8 +259,6 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 		return norData(args, ticket, session.object)
 	case "SourceBootObjectV4", "SourceBootObjectV5", "PersonalizedBootObjectV3":
 		return session.bootObject(name, args)
-	case "URLAsset":
-		return restoreAsset(session.ctx, args)
 	case "RecoveryOSLocalPolicy":
 		return session.recoveryPolicy(args)
 	case "KernelCache", "DeviceTree", "SystemImageRootHash", "SystemImageCanonicalMetadata":
@@ -406,6 +426,20 @@ func newRestoreSession(dir string, media *restoreMedia, signing *http.Client) (*
 	}, nil
 }
 
+func restoreDataPort(message dict) (uint16, bool) {
+	value := message["DataPort"]
+	if value == nil {
+		return 0, true
+	}
+
+	port, ok := value.(uint64)
+	if !ok || port > 65535 || port == restorePort {
+		return 0, false
+	}
+
+	return uint16(port), true
+}
+
 // The pinned daemon requires the protocol's common vocabulary even on
 // VirtualMac, which lacks e.g. a cellular baseband. Dispatch is separate:
 // an unhandled request always stops the session, never returns empty data.
@@ -427,13 +461,15 @@ func restoreDataTypes() dict {
 		"USBCFWData", "USBCOverride",
 	}
 
-	types := make(dict, len(names)+1)
+	types := make(dict, len(names)+3)
 
 	for _, name := range names {
 		types[name] = false
 	}
 
 	types["PersonalizedData"] = true
+	types["RecoveryOSASRImage"] = true
+	types["URLAsset"] = true
 
 	return types
 }

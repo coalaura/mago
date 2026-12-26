@@ -111,6 +111,12 @@ func TestRestoreProtocol(t *testing.T) {
 	}
 
 	opts := reply["RestoreOptions"].(dict)
+	dataTypes := opts["SupportedDataTypes"].(dict)
+
+	if dataTypes["URLAsset"] != true || dataTypes["RecoveryOSASRImage"] != true || opts["SystemImageFormat"] != "AEAWrappedDiskImage" {
+		t.Fatal("missing ASR capabilities")
+	}
+
 	types := opts["SupportedMessageTypes"].(dict)
 
 	required := [...]string{"MsgType", "ProvisioningInfo", "ProvisioningAck", "BBUpdateStatusMsg", "ProvisioningStatusMsg", "ReceivedFinalStatusMsg"}
@@ -927,20 +933,25 @@ func TestASR(t *testing.T) {
 	}
 }
 
-func TestRestoreAssetDestinations(t *testing.T) {
-	targets := []string{
-		"http://wkms-public.apple.com/fcs-keys/test",
-		"https://wkms-public.apple.com.evil.example/fcs-keys/1234567890123456",
-		"https://wkms-public.apple.com/fcs-keys/../0123456789012345",
-		"https://wkms-public.apple.com/fcs-keys/0000000000000000?extra",
-		"file:///tmp/other",
-		"https://localhost/",
+func TestASRReset(t *testing.T) {
+	image := &asrImage{remote: asrPort, size: osImageSize, offset: asrChunk * 2, acked: asrChunk}
+	session := restoreSession{started: true, asr: image, lastCheckpoint: "restore_system_image", assetRequests: 1, assetReplies: 1}
+	link := restoreLink{asr: &restoreMux{image: image, connected: true, local: restoreLocal + 1}}
+
+	frame := deviceTCP(muxRST, 0, 0, nil)
+	binary.BigEndian.PutUint16(frame[16:], asrPort)
+	binary.BigEndian.PutUint16(frame[18:], link.asr.local)
+
+	_, err := link.receive(frame, &session)
+	if err == nil || session.finished || link.asr == nil {
+		t.Fatal("ignored ASR reset")
 	}
 
-	for _, url := range targets {
-		_, err := restoreAsset(t.Context(), dict{"RequestMethod": "GET", "RequestURL": url})
-		if err == nil || !strings.Contains(err.Error(), "destination") {
-			t.Fatal("did not reject before network access", err)
+	expected := []string{"guest reset", "port=12345", "acknowledged=131072/11274289152", "URLAsset replies=1/1", "restore_system_image"}
+
+	for _, text := range expected {
+		if !strings.Contains(err.Error(), text) {
+			t.Fatal("missing ASR context", err)
 		}
 	}
 }
