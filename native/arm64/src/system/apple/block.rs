@@ -13,6 +13,8 @@ const READ: u32 = 0;
 const WRITE: u32 = 1;
 const FLUSH: u32 = 4;
 const GET_ID: u32 = 8;
+const APPLE_BARRIER: u32 = 0x10000;
+
 const IO_ERROR: u8 = 1;
 const UNSUPPORTED: u8 = 2;
 
@@ -23,6 +25,9 @@ pub(super) struct Disk {
     capacity: u64,
     pub reads: u64,
     pub writes: u64,
+    pub flushes: u64,
+    pub barriers: u64,
+    pub unsupported: u64,
     verbose: bool,
 }
 
@@ -54,6 +59,9 @@ impl Disk {
             config,
             reads: 0,
             writes: 0,
+            flushes: 0,
+            barriers: 0,
+            unsupported: 0,
             verbose,
         })
     }
@@ -109,13 +117,38 @@ impl Disk {
         let sector = u64::from_le_bytes(header[8..].try_into()?);
         let mut reply = vec![0; chain.writable];
         let (status, data) = reply.split_last_mut().unwrap();
+        let no_data = payload.is_empty() && data.is_empty();
 
         match op {
             READ | WRITE => *status = self.transfer(op, sector, payload, data)?,
-            FLUSH if data.is_empty() => self.flush()?,
+            FLUSH if no_data => {
+                self.flush()?;
+                self.flushes += 1;
+            }
+            APPLE_BARRIER if no_data => {
+                // The disk's single queue waits for this sync before processing later writes.
+                self.flush()?;
+                self.barriers += 1;
+
+                if self.verbose && self.barriers == 1 {
+                    eprintln!("VMApple | {} first Apple write barrier completed", self.name);
+                }
+            }
             GET_ID if data.len() == 20 => data[..self.name.len()].copy_from_slice(self.name.as_bytes()),
-            _ => *status = UNSUPPORTED,
+            _ => {
+                self.unsupported += 1;
+
+                if self.verbose && self.unsupported == 1 {
+                    eprintln!(
+                        "VMApple | {} unsupported block request op={op:#x} readable={} writable={}",
+                        self.name, chain.readable, chain.writable
+                    );
+                }
+
+                *status = UNSUPPORTED;
+            }
         }
+
         chain.write(dma, &reply)
     }
 

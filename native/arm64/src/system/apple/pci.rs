@@ -133,10 +133,16 @@ impl Bus {
             if let Some(disk) = &dev.disk {
                 if dev.verbose {
                     eprintln!(
-                        "VMApple | {} reads={} writes={}",
-                        disk.name, disk.reads, disk.writes
+                        "VMApple | {} reads={} writes={} flushes={} barriers={} unsupported={}",
+                        disk.name,
+                        disk.reads,
+                        disk.writes,
+                        disk.flushes,
+                        disk.barriers,
+                        disk.unsupported
                     );
                 }
+
                 ensure!(disk.reads > 0, "{} never read by the guest", disk.name);
                 ensure!(
                     !usb.confirm_writes || disk.writes > 0,

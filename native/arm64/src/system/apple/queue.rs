@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn split_ring_disk_round_trip_flush_bounds_and_wrap() {
+    fn split_ring_disk_round_trip_barrier_flush_bounds_and_wrap() {
         let dir =
             std::env::temp_dir().join(format!("mago-disk-{:016x}", getrandom::u64().unwrap()));
         fs::create_dir(&dir).unwrap();
@@ -257,38 +257,59 @@ mod tests {
         };
         let mut q = queue(base);
         q.cursor = u16::MAX;
-        for (op, sector, status) in [
-            (1u32, 1u64, 0),
-            (4, 0, 0),
-            (0, 1, 0),
-            (1, size / 512, 1),
-            (0, u64::MAX, 1),
-            (99, 0, 2),
+
+        let readable = Some(NEXT);
+        let writable = Some(NEXT | WRITE);
+
+        for (op, sector, data_flags, status) in [
+            (1u32, 1u64, readable, 0),
+            (0x10000, 0, None, 0), // Apple write barrier
+            (0, 1, writable, 0),
+            (4, 0, None, 0),
+            (1, size / 512, readable, 1),
+            (0, u64::MAX, writable, 1),
+            (4, 0, readable, 2),
+            (4, 0, writable, 2),
+            (0x10000, 0, readable, 2),
+            (0x10000, 0, writable, 2),
+            (0x10001, 0, None, 2), // unknown vendor command
+            (99, 0, writable, 2),
         ] {
-            let flush = op == 4;
-            descriptor(&mut dma, 0, 1024, 16, 1, if flush { 3 } else { 1 });
-            let flags = if op == 1 { 1 } else { 3 };
-            descriptor(&mut dma, 1, 2048, 200, flags, 2);
-            descriptor(&mut dma, 2, 2248, 312, flags, 3);
-            descriptor(&mut dma, 3, 3000, 1, 2, 0);
+            let next = if data_flags.is_some() { 1 } else { 3 };
+            descriptor(&mut dma, 0, 1024, 16, NEXT, next);
+            if let Some(flags) = data_flags {
+                descriptor(&mut dma, 1, 2048, 200, flags, 2);
+                descriptor(&mut dma, 2, 2248, 312, flags, 3);
+            }
+            descriptor(&mut dma, 3, 3000, 1, WRITE, 0);
+
             dma.store(base + 1024, &op.to_le_bytes()).unwrap();
             dma.store(base + 1032, &sector.to_le_bytes()).unwrap();
             dma.store(base + 2048, &[if op == 1 { 77 } else { 0 }; 512])
                 .unwrap();
             dma.store(base + 3000, &[255]).unwrap();
+
+            let slot = u64::from(q.cursor % q.size);
             let end = q.cursor.wrapping_add(1);
             dma.store(q.avail + 2, &end.to_le_bytes()).unwrap();
             assert!(
                 q.drain(&mut dma, |d, c| disk.request(d, c).map(Some))
                     .unwrap()
             );
+
+            let used = q.used + 4 + slot * 8;
+            let used_len = if data_flags == writable { 513u32 } else { 1 };
             assert_eq!(dma.fetch::<2>(q.used + 2).unwrap(), end.to_le_bytes());
-            assert_eq!(dma.fetch::<1>(base + 3000).unwrap(), [status]);
+            assert_eq!(dma.fetch::<1>(base + 3000).unwrap(), [status], "op={op:#x}");
+            assert_eq!(dma.fetch::<4>(used + 4).unwrap(), used_len.to_le_bytes());
+
             if op == 0 && status == 0 {
                 assert_eq!(dma.fetch::<512>(base + 2048).unwrap(), [77; 512]);
             }
         }
+
         assert_eq!((disk.reads, disk.writes), (1, 1));
+        assert_eq!((disk.flushes, disk.barriers, disk.unsupported), (1, 1, 6));
         drop(disk);
         assert_eq!(fs::metadata(&path).unwrap().len(), size);
         fs::remove_file(path).unwrap();
