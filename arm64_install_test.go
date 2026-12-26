@@ -638,6 +638,113 @@ func TestSigningTransport(t *testing.T) {
 	}
 }
 
+func TestNORData(t *testing.T) {
+	// Synthetic IM4M and IM4P values exercise framing without a signing service or IPSW.
+	ticket, err := asn1.Marshal(testManifest{Magic: "IM4M"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(name string) ([]byte, error) {
+		if _, ok := restoreObjects[name]; !ok {
+			t.Fatal("unpinned NOR component", name)
+		}
+
+		return asn1.Marshal(im4p{"IM4P", "test", "1", []byte(name)})
+	}
+
+	keyed, err := norData(dict{"FlashVersion1": false}, ticket, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacy, err := norData(nil, ticket, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	names := [...]string{"iBoot", "Ap,rOSLogo1", "Ap,rOSLogo2", "AppleLogo", "DeviceTree", "RecoveryMode"}
+
+	images, ok := keyed["NorImageData"].(dict)
+	if !ok || len(images) != len(names) || images["LLB"] != nil {
+		t.Fatal("incorrect NOR image dictionary with FlashVersion1=false")
+	}
+
+	ordered, ok := legacy["NorImageData"].([]any)
+	if !ok || len(ordered) != len(names) {
+		t.Fatal("incorrect legacy NOR image array")
+	}
+
+	check := func(name string, keyedImage, legacyImage any) {
+		t.Helper()
+
+		payload, err := read(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want, err := image4(payload, ticket)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		keyedData, _ := keyedImage.([]byte)
+		if !bytes.Equal(keyedData, want) {
+			t.Fatalf("incorrect %s envelope in keyed NOR reply", name)
+		}
+
+		legacyData, _ := legacyImage.([]byte)
+		if !bytes.Equal(legacyData, want) {
+			t.Fatalf("incorrect %s envelope in legacy NOR reply", name)
+		}
+	}
+
+	check("LLB", keyed["LlbImageData"], legacy["LlbImageData"])
+
+	for index, name := range names {
+		check(name, images[name], ordered[index])
+	}
+
+	fail := func(name string) ([]byte, error) {
+		if name == "RecoveryMode" {
+			return nil, io.ErrUnexpectedEOF
+		}
+
+		return read(name)
+	}
+
+	reply, err := norData(nil, ticket, fail)
+	if reply != nil || !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "RecoveryMode") {
+		t.Fatal("expected component failure without a partial NOR reply", err)
+	}
+}
+
+func TestRestoreNORRequest(t *testing.T) {
+	media := testRestoreMedia(t)
+	media.source = filepath.Join(t.TempDir(), "missing.ipsw")
+
+	session := restoreSession{
+		started:      true,
+		media:        media,
+		systemTicket: []byte("cached"),
+		fileData:     []byte{1},
+	}
+
+	request := dict{"MsgType": "DataRequestMsg", "DataType": "NORData"}
+
+	reply, err := session.handle(request)
+	if reply != nil || err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatal("started NOR transfer during a boot object transfer")
+	}
+
+	session.fileData = nil
+
+	reply, err = session.handle(request)
+	if reply != nil || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "LLB") {
+		t.Fatal("expected NOR request to report missing LLB source", err)
+	}
+}
+
 func TestASR(t *testing.T) {
 	source := bytes.Repeat([]byte{9, 7}, asrChunk+5)
 

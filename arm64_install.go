@@ -207,6 +207,17 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	}
 
 	switch name {
+	case "NORData":
+		if session.fileData != nil {
+			return nil, errors.New("NORData during boot object transfer")
+		}
+
+		ticket, err := session.ticket(false)
+		if err != nil {
+			return nil, fmt.Errorf("NORData: %w", err)
+		}
+
+		return norData(args, ticket, session.object)
 	case "SourceBootObjectV4", "SourceBootObjectV5", "PersonalizedBootObjectV3":
 		return session.bootObject(name, args)
 	case "URLAsset":

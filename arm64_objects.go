@@ -40,9 +40,12 @@ type restoreObject struct {
 var restoreObjects = map[string]restoreObject{
 	"Ap,BaseSystemTrustCache":          {23_941_576_472, 24_368, 26_759, ""},
 	"Ap,SystemVolumeCanonicalMetadata": {23_942_664_603, 78_377_253, 79_251_040, ""},
+	"Ap,rOSLogo1":                      {24_311_368_767, 192_512, 216_954, ""},
+	"Ap,rOSLogo2":                      {24_311_614_713, 128_276, 146_878, ""},
 	"DeviceTree":                       {24_145_511_505, 6_555, 6_597, ""},
 	"KernelCache":                      {25_707_997_257, 23_293_292, 23_325_952, ""},
 	"LLB":                              {24_233_187_834, 347_531, 347_555, ""},
+	"RecoveryMode":                     {24_311_252_320, 29_013, 155_804, ""},
 	"StaticTrustCache":                 {24_021_042_137, 400_437, 445_897, ""},
 	"SystemVolume":                     {24_021_041_926, 140, 229, ""},
 	"iBoot":                            {24_307_055_844, 413_237, 413_222, ""},
@@ -233,6 +236,53 @@ func (session *restoreSession) recoveryPolicy(args dict) (dict, error) {
 	}
 
 	return dict{"Ap,LocalPolicy": policy}, nil
+}
+
+// The 26C91 VMApple erase identity has seven IsFirmwarePayload entries.
+// LLB travels separately. The legacy array requires iBoot first.
+func norData(args dict, ticket []byte, read func(string) ([]byte, error)) (dict, error) {
+	names := [...]string{"LLB", "iBoot", "Ap,rOSLogo1", "Ap,rOSLogo2", "AppleLogo", "DeviceTree", "RecoveryMode"}
+
+	var images [len(names)][]byte
+
+	for index, name := range names {
+		payload, err := read(name)
+		if err != nil {
+			return nil, fmt.Errorf("NORData %s: %w", name, err)
+		}
+
+		images[index], err = image4(payload, ticket)
+		if err != nil {
+			return nil, fmt.Errorf("NORData %s: %w", name, err)
+		}
+	}
+
+	reply := dict{"LlbImageData": images[0]}
+	firmware := images[1:]
+
+	// FlashVersion1 selects the dictionary form even when its value is false.
+	_, keyed := args["FlashVersion1"]
+	if keyed {
+		byName := make(dict, len(firmware))
+
+		for index, name := range names[1:] {
+			byName[name] = firmware[index]
+		}
+
+		reply["NorImageData"] = byName
+	} else {
+		ordered := make([]any, len(firmware))
+
+		for index, image := range firmware {
+			ordered[index] = image
+		}
+
+		reply["NorImageData"] = ordered
+	}
+
+	debug("VMApple | serving NORData (LLB and %d images, FlashVersion1=%t)", len(firmware), keyed)
+
+	return reply, nil
 }
 
 // Preserve the signed IM4P bytes exactly. The IM4M comes from Apple's
