@@ -11,8 +11,23 @@ const (
 	requestSelectorChars = firmwareTypeChars + "_-., ()"
 	requestArgumentLimit = 16
 	requestErrorFormat   = "%w (checkpoint=%.100q, MsgType=%.100q, DataType=%.100q, DataPort=%s, Arguments=%s)"
-	transferErrorFormat  = "%w (%sURLAsset replies=%d/%d, async requests=%d, waits=%d, checkpoint=%.100q)"
+	transferErrorFormat  = "%w (%s%s, async requests=%d, waits=%d, checkpoint=%.100q)"
+	assetStatsFormat     = "URLAsset requests=%d queued=%d sent=%d acknowledged=%d"
+	resetDetailFormat    = "port %d (local %d, flags=%#x seq=%d expected=%d ack=%d previous=%d sent=%d unsent=%d in-flight=%d reason=%q size=%d)"
 )
+
+var resetReasons = [...]string{
+	"connection refused",
+	"connection reset",
+	"broken pipe",
+	"timed out",
+	"amnesia",
+	"overflow",
+	"closed",
+	"aborted",
+	"disconnect",
+	"eof",
+}
 
 func (session *restoreSession) requestError(message dict, err error) error {
 	messageType, _ := message["MsgType"].(string)
@@ -29,8 +44,12 @@ func (session *restoreSession) requestError(message dict, err error) error {
 	return fmt.Errorf(requestErrorFormat, err, session.lastCheckpoint, messageType, dataType, port, args)
 }
 
+func (session *restoreSession) assetStats() string {
+	return fmt.Sprintf(assetStatsFormat, session.assetRequests, session.assetQueued, session.assetSent, session.assetAcked)
+}
+
 func (session *restoreSession) transferError(err error) error {
-	if len(session.services) == 0 {
+	if len(session.services) == 0 && session.assetRequests == 0 {
 		return err
 	}
 
@@ -43,11 +62,31 @@ func (session *restoreSession) transferError(err error) error {
 		if image != nil {
 			fmt.Fprintf(&progress, "ASR port=%d, acknowledged=%d/%d, read=%d, ", image.remote, image.acked, image.size, image.offset)
 		} else {
-			fmt.Fprintf(&progress, "URLAsset port=%d, closing=%t, ", service.assetPort, service.closing)
+			inFlight := service.sent - service.acknowledged
+
+			fmt.Fprintf(&progress, "URLAsset port=%d, unsent=%d, in-flight=%d, ", service.assetPort, len(service.outgoing), inFlight)
 		}
 	}
 
-	return fmt.Errorf(transferErrorFormat, err, progress.String(), session.assetReplies, session.assetRequests, session.asyncRequests, session.asyncWaits, session.lastCheckpoint)
+	return fmt.Errorf(transferErrorFormat, err, progress.String(), session.assetStats(), session.asyncRequests, session.asyncWaits, session.lastCheckpoint)
+}
+
+// A reset can carry arbitrary guest data. Classify known reasons without
+// echoing URLs, opaque IDs, control characters or binary plist contents.
+func resetReason(data []byte) string {
+	if len(data) == 0 {
+		return "none"
+	}
+
+	text := strings.ToLower(string(data[:min(len(data), 128)]))
+
+	for _, reason := range resetReasons {
+		if strings.Contains(text, reason) {
+			return reason
+		}
+	}
+
+	return "unrecognized"
 }
 
 // Restore requests may contain nonces, tickets, asset URLs and headers.

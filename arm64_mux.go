@@ -40,7 +40,7 @@ const (
 
 	// Bound simultaneous image buffers, open files and asset downloads.
 	maxRestoreServices = 8
-	restoreStatsFormat = "VMApple | restore transport: %d async requests, %d waits, URLAsset replies=%d/%d, %d outstanding transfers"
+	restoreStatsFormat = "VMApple | restore transport: %d async requests, %d waits, %s, %d outstanding transfers"
 )
 
 type firmwareTransfer struct {
@@ -52,12 +52,12 @@ type restoreMux struct {
 	image                        *asrImage
 	fetch                        *assetFetch
 	local, assetPort             uint16
-	closing, closed              bool
 	tx, rx                       uint16
 	sent, received, acknowledged uint32
-	connected                    bool
+	connected, closed            bool
 	incoming, outgoing           []byte
 	firmware                     []firmwareTransfer
+	assetEnds                    []uint32
 }
 
 // All ports share USB transfer sequence numbers. Each connection owns
@@ -65,6 +65,15 @@ type restoreMux struct {
 type restoreLink struct {
 	control  restoreMux
 	nextPort uint16
+	recent   [maxRestoreServices]closedPort
+	nextSlot int
+}
+
+// Local ports are never reused. Keep only the endpoints and final sequence
+// numbers needed to recognize a peer close crossing our own teardown.
+type closedPort struct {
+	local, remote  uint16
+	sent, received uint32
 }
 
 var errRestoreRead = errors.New("reading restore transport")
@@ -87,14 +96,23 @@ func (session *restoreSession) servicePort(message dict, dataType string) (uint1
 		return 0, errors.New("too many concurrent restore services")
 	}
 
-	for _, service := range session.services {
-		_, remote := service.ports()
-		if remote == port && !service.closing {
-			return 0, fmt.Errorf("guest port %d already in use for %s", port, service.serviceName())
-		}
+	service := session.listener(port)
+	if service != nil {
+		return 0, fmt.Errorf("guest port %d already in use for %s", port, service.serviceName())
 	}
 
 	return port, nil
+}
+
+func (session *restoreSession) listener(port uint16) *restoreMux {
+	for _, service := range session.services {
+		_, remote := service.ports()
+		if remote == port {
+			return service
+		}
+	}
+
+	return nil
 }
 
 func (session *restoreSession) addService(service *restoreMux) {
@@ -103,18 +121,6 @@ func (session *restoreSession) addService(service *restoreMux) {
 	}
 
 	session.services = append(session.services, service)
-}
-
-func (session *restoreSession) pendingServices() int {
-	pending := 0
-
-	for _, service := range session.services {
-		if !service.closing {
-			pending++
-		}
-	}
-
-	return pending
 }
 
 func (session *restoreSession) closeServices() {
@@ -232,6 +238,62 @@ func (mux *restoreMux) enqueue(message dict) error {
 	return nil
 }
 
+// A URLAsset can share the control stream with other plists. Track the
+// end of its frame, including the length prefix, in USBMux sequence space.
+func (mux *restoreMux) queueReply(reply dict, session *restoreSession) error {
+	err := mux.enqueue(reply)
+	if err != nil {
+		return err
+	}
+
+	if reply["ResponseBodyDone"] != true {
+		return nil
+	}
+
+	end := mux.sent + uint32(len(mux.outgoing))
+
+	if !mux.connected {
+		end++ // Synchronous data ports queue their reply before SYN.
+	}
+
+	mux.assetEnds = append(mux.assetEnds, end)
+	session.assetQueued++
+
+	debug("VMApple | URLAsset queued on port %d (end=%d)", mux.assetPort, end)
+
+	return nil
+}
+
+func (mux *restoreMux) recordSentAssets(before uint32, session *restoreSession) {
+	for _, end := range mux.assetEnds {
+		if int32(mux.sent-end) < 0 {
+			break
+		}
+
+		if int32(before-end) < 0 {
+			session.assetSent++
+
+			debug("VMApple | URLAsset sent on port %d (end=%d)", mux.assetPort, end)
+		}
+	}
+}
+
+func (mux *restoreMux) acknowledge(ack uint32, session *restoreSession) {
+	mux.acknowledgeFirmware(ack)
+	mux.acknowledged = ack
+
+	for len(mux.assetEnds) != 0 && int32(ack-mux.assetEnds[0]) >= 0 {
+		mux.assetEnds = mux.assetEnds[1:]
+		session.assetAcked++
+
+		debug("VMApple | URLAsset acknowledged on port %d (ack=%d)", mux.assetPort, ack)
+	}
+
+	if mux.image != nil {
+		mux.image.acknowledge(uint64(len(mux.outgoing)) + uint64(mux.sent-ack))
+	}
+}
+
 func (mux *restoreMux) acknowledgeFirmware(ack uint32) {
 	// Cumulative ACKs can cover adjacent plists and wrap the sequence number.
 	for len(mux.firmware) != 0 {
@@ -295,7 +357,7 @@ func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
 		}
 
 		if reply != nil {
-			err = mux.enqueue(reply)
+			err = mux.queueReply(reply, session)
 			if err != nil {
 				return session.requestError(message, err)
 			}
@@ -305,6 +367,56 @@ func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
 	if len(mux.incoming) == 0 {
 		mux.incoming = nil
 	}
+
+	return nil
+}
+
+func (mux *restoreMux) validAck(ack uint32) bool {
+	// Both ASR and the control stream can wrap their sequence numbers.
+	return int32(ack-mux.acknowledged) >= 0 && int32(mux.sent-ack) >= 0
+}
+
+func (mux *restoreMux) drained() bool {
+	if !mux.connected || len(mux.outgoing) != 0 || mux.sent != mux.acknowledged || len(mux.incoming) != 0 {
+		return false
+	}
+
+	if mux.image != nil {
+		return mux.image.stream != nil && mux.image.acked == mux.image.size
+	}
+
+	return mux.assetPort != 0 && mux.fetch == nil && mux.sent > 1 && len(mux.assetEnds) == 0
+}
+
+// USBMux uses RST for orderly disconnects as well as errors. A bare RST
+// can carry the final cumulative acknowledgement and an optional reason.
+func (mux *restoreMux) reset(flags byte, seq, ack uint32, data []byte, session *restoreSession) error {
+	previous := mux.acknowledged
+	validFlags := flags == muxRST || flags == muxRST|muxACK
+	valid := mux.connected && validFlags && seq == mux.received && mux.validAck(ack)
+
+	if valid && !mux.controlChannel() {
+		mux.acknowledge(ack, session)
+	}
+
+	// A refused connection or flow-control failure is never an orderly close.
+	reason := resetReason(data)
+	failed := reason == "connection refused" || reason == "overflow" || reason == "amnesia"
+	orderly := valid && mux.drained() && !failed
+
+	if !orderly || verbose {
+		local, remote := mux.ports()
+		inFlight := mux.sent - mux.acknowledged
+		detail := fmt.Sprintf(resetDetailFormat, remote, local, flags, seq, mux.received, ack, previous, mux.sent, len(mux.outgoing), inFlight, reason, len(data))
+
+		if !orderly {
+			return fmt.Errorf("guest reset USBMux %s", detail)
+		}
+
+		debug("VMApple | USBMux peer closed %s on %s", mux.serviceName(), detail)
+	}
+
+	mux.closed = true
 
 	return nil
 }
@@ -341,11 +453,11 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		return nil, errors.New("invalid USBMux header length")
 	}
 
-	if flags&muxRST != 0 {
-		return nil, fmt.Errorf("guest reset USBMux port %d (local %d, %d bytes in flight)", remote, local, mux.sent-mux.acknowledged)
-	}
-
 	data := frame[start:]
+
+	if flags&muxRST != 0 {
+		return nil, mux.reset(flags, seq, ack, data, session)
+	}
 
 	var packets [][]byte
 
@@ -356,22 +468,19 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 
 		mux.connected = true
 		mux.received = seq + 1
+		mux.acknowledged = ack
 
 		packets = append(packets, mux.packet(muxACK, nil))
 
 		if mux.image != nil {
-			mux.acknowledged = ack
-
 			return packets, nil
 		}
 
 		if mux.fetch != nil {
-			err := mux.finishAsset()
+			err := mux.finishAsset(session)
 			if err != nil {
 				return nil, fmt.Errorf("async URLAsset on guest port %d: %w", remote, err)
 			}
-
-			session.assetReplies++
 		}
 
 		if mux.controlChannel() {
@@ -381,12 +490,11 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 			}
 		}
 	} else {
-		// Sequence numbers wrap during a full system image transfer.
-		if flags&^(muxPSH|muxFIN) != muxACK || int32(ack-mux.acknowledged) < 0 || int32(mux.sent-ack) < 0 {
+		if flags&^(muxPSH|muxFIN) != muxACK || !mux.validAck(ack) {
 			return nil, errors.New("unexpected USBMux acknowledgement")
 		}
 
-		mux.acknowledgeFirmware(ack)
+		mux.acknowledge(ack, session)
 
 		fileQueued := mux.controlChannel() && session.fileName != "" && session.fileData == nil
 		if fileQueued && len(mux.outgoing) == 0 && ack == mux.sent {
@@ -409,42 +517,26 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		}
 	}
 
-	mux.acknowledged = ack
-
-	if mux.image != nil && !mux.closing {
-		mux.image.acknowledge(uint64(len(mux.outgoing)) + uint64(mux.sent-ack))
-	}
-
-	// Both data services must drain before closing, even if the guest sends FIN first.
-	imageDone := mux.image != nil && mux.image.stream != nil && mux.image.acked == mux.image.size
-	drained := len(mux.outgoing) == 0 && (mux.sent == ack || mux.closing)
-	canClose := drained && (mux.assetPort != 0 || imageDone)
-
 	if flags&muxFIN != 0 {
-		if !canClose || seq+uint32(len(data)) != mux.received || mux.closed {
+		if !mux.drained() || seq+uint32(len(data)) != mux.received {
 			return nil, errors.New("premature restore disconnect")
 		}
 
 		mux.received++
 		mux.closed = true
 
-		flags := byte(muxACK)
-
-		if !mux.closing {
-			flags |= muxFIN
-			mux.closing = true
-		}
-
-		return [][]byte{mux.packet(flags, nil)}, nil
+		return [][]byte{mux.packet(muxACK, nil)}, nil
 	}
 
-	if canClose && !mux.closing {
-		mux.closing = true
+	// Do not wait for a TCP FIN exchange on a USBMux data port.
+	if mux.drained() {
+		mux.closed = true
 
-		return [][]byte{mux.packet(muxACK|muxFIN, nil)}, nil
+		return [][]byte{mux.packet(muxRST, nil)}, nil
 	}
 
-	streaming := mux.image != nil && !mux.closing && mux.image.stream != nil
+	before := mux.sent
+	streaming := mux.image != nil && mux.image.stream != nil
 
 	// USBMux advertises its receive window in 256-byte units.
 	window := int(order.Uint16(frame[30:])) << 8
@@ -489,6 +581,8 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		mux.outgoing = mux.outgoing[size:]
 	}
 
+	mux.recordSentAssets(before, session)
+
 	if len(data) > 0 && len(packets) == 0 {
 		packets = append(packets, mux.packet(muxACK, nil))
 	}
@@ -496,13 +590,25 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 	return packets, nil
 }
 
-func (link *restoreLink) open(mux *restoreMux, packets [][]byte) ([][]byte, error) {
-	if len(packets) >= muxBatchSize || link.nextPort == 65535 {
-		return nil, errors.New("no available USBMux transfer slot")
+func (link *restoreLink) open(mux *restoreMux, packets [][]byte, session *restoreSession) ([][]byte, error) {
+	// Guest ephemeral ports can overlap our range. Preserve the requested
+	// DataPort and skip all active and queued listeners on the host side.
+	for {
+		if len(packets) >= muxBatchSize || link.nextPort == 65535 {
+			return nil, errors.New("no available USBMux transfer slot")
+		}
+
+		link.nextPort++
+		if link.nextPort != restorePort && session.listener(link.nextPort) == nil {
+			break
+		}
 	}
 
-	link.nextPort++
 	mux.local = link.nextPort
+
+	_, remote := mux.ports()
+	debug("VMApple | opening %s on guest port %d (local %d)", mux.serviceName(), remote, mux.local)
+
 	mux.tx = link.control.tx
 	mux.rx = link.control.rx
 	packets = append(packets, mux.packet(muxSYN, nil))
@@ -510,6 +616,42 @@ func (link *restoreLink) open(mux *restoreMux, packets [][]byte) ([][]byte, erro
 	link.control.tx = mux.tx
 
 	return packets, nil
+}
+
+// A final ACK and the peer's RST can already be in consecutive USB
+// transfers when we send our RST. Match only a recently retired endpoint.
+func (link *restoreLink) lateClose(frame []byte) bool {
+	order := binary.BigEndian
+	local := order.Uint16(frame[18:])
+
+	if local == 0 || order.Uint32(frame[4:]) != uint32(len(frame)) || order.Uint32(frame[8:]) != muxDevice || frame[28]>>4 != 5 {
+		return false
+	}
+
+	remote := order.Uint16(frame[16:])
+
+	for _, port := range link.recent {
+		if port.local != local || port.remote != remote {
+			continue
+		}
+
+		seq := order.Uint32(frame[20:])
+		ack := order.Uint32(frame[24:])
+
+		switch frame[29] {
+		case muxRST, muxRST | muxACK:
+			if verbose {
+				reason := resetReason(frame[muxHeader:])
+				debug("VMApple | late USBMux reset on port %d (local %d, seq=%d ack=%d reason=%q)", remote, local, seq, ack, reason)
+			}
+
+			return true
+		case muxACK, muxACK | muxFIN:
+			return len(frame) == muxHeader && seq == port.received && ack == port.sent
+		}
+	}
+
+	return false
 }
 
 func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byte, error) {
@@ -530,14 +672,18 @@ func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byt
 		}
 
 		if index == -1 {
+			if link.lateClose(frame) {
+				link.control.rx = order.Uint16(frame[12:])
+
+				return nil, nil
+			}
+
 			return nil, fmt.Errorf("unexpected USBMux connection on port %d", local)
 		}
 
 		mux.tx = link.control.tx
 		mux.rx = link.control.rx
 	}
-
-	wasClosing := mux.closing
 
 	packets, err := mux.accept(frame, session)
 	if err != nil {
@@ -547,16 +693,17 @@ func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byt
 	link.control.tx = mux.tx
 	link.control.rx = mux.rx
 
-	// Data is complete when the last byte is acknowledged. Keep routing
-	// the TCP connection until both FINs have also been acknowledged.
-	if !wasClosing && mux.closing {
-		_, port := mux.ports()
-		debug("VMApple | USBMux acknowledged %s on guest port %d (%d outstanding transfers)", mux.serviceName(), port, session.pendingServices())
-	}
+	if index >= 0 && mux.closed {
+		local, remote := mux.ports()
 
-	if index >= 0 && mux.closed && mux.sent == mux.acknowledged {
+		link.recent[link.nextSlot] = closedPort{local: local, remote: remote, sent: mux.sent, received: mux.received}
+		link.nextSlot = (link.nextSlot + 1) % len(link.recent)
+
 		mux.image.close()
+
 		session.services = slices.Delete(session.services, index, index+1)
+
+		debug("VMApple | USBMux acknowledged %s on guest port %d (%d outstanding transfers)", mux.serviceName(), remote, len(session.services))
 	}
 
 	// Several requests can share one control frame. Defer excess SYNs
@@ -570,7 +717,7 @@ func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byt
 			continue
 		}
 
-		packets, err = link.open(service, packets)
+		packets, err = link.open(service, packets, session)
 		if err != nil {
 			return nil, session.transferError(err)
 		}
@@ -586,7 +733,7 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 
 	defer func() {
 		if session.started {
-			debug(restoreStatsFormat, session.asyncRequests, session.asyncWaits, session.assetReplies, session.assetRequests, session.pendingServices())
+			debug(restoreStatsFormat, session.asyncRequests, session.asyncWaits, session.assetStats(), len(session.services))
 		}
 
 		session.closeServices()

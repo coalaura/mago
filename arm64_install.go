@@ -40,7 +40,8 @@ type restoreSession struct {
 	fileData                     []byte
 	services                     []*restoreMux
 	asyncRequests, asyncWaits    int
-	assetRequests, assetReplies  int
+	assetRequests, assetQueued   int
+	assetSent, assetAcked        int
 	download                     *http.Client
 	ctx                          context.Context
 	ecid                         uint64
@@ -208,12 +209,15 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			return nil, fmt.Errorf("restore failed (status %v, AMRError %v)", status, message["AMRError"])
 		}
 
-		for _, service := range session.services {
-			if !service.closing {
-				_, port := service.ports()
+		if len(session.services) != 0 {
+			service := session.services[0]
+			_, port := service.ports()
 
-				return nil, fmt.Errorf("restore completed before %s transfer on guest port %d", service.serviceName(), port)
-			}
+			return nil, fmt.Errorf("restore completed before %s transfer on guest port %d", service.serviceName(), port)
+		}
+
+		if session.assetAcked != session.assetRequests {
+			return nil, errors.New("restore completed before URLAsset acknowledgement")
 		}
 
 		session.finished = true
@@ -223,7 +227,7 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 		// AsyncWait is advisory. Data ports stay active without a plist reply.
 		session.asyncWaits++
 
-		debug("VMApple | AsyncWait %d (%d outstanding transfers, checkpoint=%.100q)", session.asyncWaits, session.pendingServices(), session.lastCheckpoint)
+		debug("VMApple | AsyncWait %d (%d outstanding transfers, checkpoint=%.100q)", session.asyncWaits, len(session.services), session.lastCheckpoint)
 	case "DataRequestMsg", "AsyncDataRequestMsg":
 		if kind == "AsyncDataRequestMsg" {
 			session.asyncRequests++

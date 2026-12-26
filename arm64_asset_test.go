@@ -232,27 +232,21 @@ func TestAssetDuringASR(t *testing.T) {
 		checkAssetReply(t, wire, body, format)
 		send(nil, channel, muxACK, nil)
 
-		if port != 0 {
-			if !channel.closing {
-				t.Fatal("no asset FIN")
-			}
-
-			send(nil, channel, muxACK|muxFIN, nil)
+		if port != 0 && !channel.closed {
+			t.Fatal("asset port still open")
 		}
 
-		for attempt := 0; attempt < 8 && !stream.closing; attempt++ {
+		if len(session.services) != 1 || session.services[0] != stream || session.assetAcked != 1 || session.finished {
+			t.Fatal("unexpected service state after asset transfer")
+		}
+
+		for attempt := 0; attempt < 8 && !stream.closed; attempt++ {
 			received = send(received, stream, muxACK, nil)
 		}
 
 		if !bytes.Equal(received, data) || image.acked != image.size {
 			t.Fatal("incomplete or corrupt concurrent transfer")
 		}
-
-		if len(session.services) != 1 || session.services[0] != stream || session.assetReplies != 1 || session.finished {
-			t.Fatal("unexpected service state after asset transfer")
-		}
-
-		send(nil, stream, muxACK|muxFIN, nil)
 
 		if len(session.services) != 0 {
 			t.Fatal("ASR did not close")

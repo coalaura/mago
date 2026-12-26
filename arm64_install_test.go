@@ -906,7 +906,7 @@ func TestASR(t *testing.T) {
 
 	data = append(data, second...)
 
-	for attempt := 0; attempt < 30 && !mux.closing; attempt++ {
+	for attempt := 0; attempt < 30 && !mux.closed; attempt++ {
 		data = append(data, send(muxACK, nil)...)
 	}
 
@@ -921,11 +921,9 @@ func TestASR(t *testing.T) {
 		source = source[size:]
 	}
 
-	if !bytes.Equal(data, expected) || !mux.closing {
-		t.Fatal("incorrect ASR stream or missing FIN")
+	if !bytes.Equal(data, expected) || !mux.closed {
+		t.Fatal("incorrect ASR stream or missing close")
 	}
-
-	send(muxFIN|muxACK, nil)
 
 	if len(session.services) != 0 || session.finished {
 		t.Fatal("ASR close completed the restore")
@@ -934,13 +932,15 @@ func TestASR(t *testing.T) {
 
 func TestASRReset(t *testing.T) {
 	image := &asrImage{remote: asrPort, size: osImageSize, offset: asrChunk * 2, acked: asrChunk}
-	mux := &restoreMux{image: image, connected: true, local: restoreLocal + 1}
+	mux := &restoreMux{image: image, connected: true, local: restoreLocal + 1, sent: asrChunk}
 
 	session := restoreSession{
 		started:        true,
 		lastCheckpoint: "restore_system_image",
 		assetRequests:  1,
-		assetReplies:   1,
+		assetQueued:    1,
+		assetSent:      1,
+		assetAcked:     1,
 		services:       []*restoreMux{mux},
 	}
 
@@ -955,7 +955,13 @@ func TestASRReset(t *testing.T) {
 		t.Fatal("ignored ASR reset")
 	}
 
-	expected := []string{"guest reset", "port=12345", "acknowledged=131072/11274289152", "URLAsset replies=1/1", "restore_system_image"}
+	expected := []string{
+		"guest reset",
+		"port=12345",
+		"acknowledged=131072/11274289152",
+		"URLAsset requests=1 queued=1 sent=1 acknowledged=1",
+		"restore_system_image",
+	}
 
 	for _, text := range expected {
 		if !strings.Contains(err.Error(), text) {

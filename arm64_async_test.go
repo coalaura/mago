@@ -16,7 +16,20 @@ import (
 	"howett.net/plist"
 )
 
-const secondAssetURL = restoreAssetBase + "other_asset_123456"
+const (
+	secondAssetURL = restoreAssetBase + "other_asset_123456"
+
+	// Port pair and reply size from the 26C91 restore trace.
+	traceAssetPort = restoreLocal + 2
+	traceAssetSize = 453
+	traceAssetEnd  = 1 + traceAssetSize // SYN consumes one sequence number.
+)
+
+type restoreResetCase struct {
+	name     string
+	flags    byte
+	seq, ack uint32
+}
 
 func TestRestoreAsyncCapabilities(t *testing.T) {
 	session := restoreSession{serial: "VM0123456789", media: testRestoreMedia(t)}
@@ -150,12 +163,11 @@ func TestRestoreAsyncServices(t *testing.T) {
 	wire = send(fast, muxSYN|muxACK, nil)
 	checkAssetReply(t, wire, []byte("second"), plist.BinaryFormat)
 
-	if session.pendingServices() != 3 {
+	if len(session.services) != 3 {
 		t.Fatal("counted unacknowledged asset as complete")
 	}
 
-	send(fast, muxACK, nil)
-	send(fast, muxFIN|muxACK, nil)
+	send(fast, muxRST, []byte("Connection closed"))
 
 	stream.image.size = 4
 	send(stream, muxSYN|muxACK, nil)
@@ -175,11 +187,10 @@ func TestRestoreAsyncServices(t *testing.T) {
 		t.Fatal("wrong ASR payload")
 	}
 
-	send(stream, muxACK, nil)
-	send(stream, muxFIN|muxACK, nil)
+	send(stream, muxRST|muxACK, nil)
 
 	wire = send(&link.control, muxACK, notice)
-	if len(wire) != 0 || session.asyncWaits != 2 || session.pendingServices() != 1 || session.services[0] != slow || session.finished {
+	if len(wire) != 0 || session.asyncWaits != 2 || len(session.services) != 1 || session.services[0] != slow || session.finished {
 		t.Fatal("wait disturbed pending transfer")
 	}
 
@@ -195,10 +206,9 @@ func TestRestoreAsyncServices(t *testing.T) {
 	wire = send(slow, muxSYN|muxACK, nil)
 	checkAssetReply(t, wire, []byte("first"), plist.BinaryFormat)
 
-	send(slow, muxACK, nil)
 	send(slow, muxFIN|muxACK, nil)
 
-	if len(session.services) != 0 || session.assetReplies != 2 || session.finished {
+	if len(session.services) != 0 || session.assetAcked != 2 || session.assetSent != 2 || session.assetQueued != 2 || session.finished {
 		t.Fatal("incorrect teardown")
 	}
 
@@ -236,7 +246,7 @@ func TestRestoreAsyncCancellation(t *testing.T) {
 	binary.BigEndian.PutUint16(syn[18:], restoreLocal+1)
 
 	_, err = link.receive(syn, &session)
-	if !errors.Is(err, context.Canceled) || session.assetReplies != 0 {
+	if !errors.Is(err, context.Canceled) || session.assetQueued != 0 {
 		t.Fatal("expected cancellation without a reply", err)
 	}
 
@@ -335,6 +345,239 @@ func TestRestorePendingAssetsOnDisconnect(t *testing.T) {
 	if !errors.Is(first.err, context.Canceled) || !errors.Is(second.err, context.Canceled) {
 		t.Fatal("pending requests survived disconnect", first.err, second.err)
 	}
+}
+
+func TestRestoreAssetTeardown(t *testing.T) {
+	body := bytes.Repeat([]byte{7}, 241)
+	closeFlags := [...]byte{muxRST, muxRST | muxACK, muxACK}
+
+	for _, flags := range closeFlags {
+		t.Run(fmt.Sprintf("flags_%02x", flags), func(t *testing.T) {
+			session := testAssetSession(t, body, http.Header{"Content-Type": {"application/test-asset"}})
+			image := &asrImage{
+				remote: 12346,
+				size:   2 * muxWindow,
+				stream: bytes.NewReader(make([]byte, 2*muxWindow)),
+			}
+
+			stream := &restoreMux{image: image, local: traceAssetPort - 1, connected: true}
+			link := restoreLink{control: restoreMux{connected: true, tx: 65534}, nextPort: stream.local}
+
+			session.addService(stream)
+			exchangeRestore(t, &link, session, stream, muxACK, nil)
+
+			open := exchangeRestore(t, &link, session, &link.control, muxACK, assetRequestFrame(t, traceAssetPort))
+			if len(session.services) != 2 || len(open) != 2 || open[0][29] != muxACK || open[1][29] != muxSYN {
+				t.Fatal("expected data port")
+			}
+
+			local := binary.BigEndian.Uint16(open[1][16:])
+			remote := binary.BigEndian.Uint16(open[1][18:])
+
+			if local != traceAssetPort+1 || remote != traceAssetPort {
+				t.Fatal("colliding source port or changed destination")
+			}
+
+			asset := session.services[1]
+
+			reply := exchangeRestore(t, &link, session, asset, muxSYN|muxACK, nil)
+			if len(reply) != 2 || len(reply[1]) != muxHeader+traceAssetSize {
+				t.Fatal("unexpected reply framing")
+			}
+
+			if session.assetQueued != 1 || session.assetSent != 1 || session.assetAcked != 0 {
+				t.Fatal("unexpected reply", session.assetStats(), asset.sent)
+			}
+
+			checkAssetReply(t, reply[1][muxHeader:], body, plist.BinaryFormat)
+
+			closePackets := exchangeRestore(t, &link, session, asset, flags, nil)
+
+			if flags == muxACK {
+				if len(closePackets) != 1 || closePackets[0][29] != muxRST {
+					t.Fatal("missing host USBMux disconnect")
+				}
+			} else if len(closePackets) != 0 {
+				t.Fatal("sent a reply to RST")
+			}
+
+			// A crossing RST must not acknowledge the asset a second time.
+			exchangeRestore(t, &link, session, asset, muxRST, []byte("Connection closed"))
+
+			if !asset.closed || session.assetAcked != 1 {
+				t.Fatal("expected one acknowledged asset", session.assetStats())
+			}
+
+			if len(session.services) != 1 || session.services[0] != stream || session.finished {
+				t.Fatal("asset teardown disturbed ASR")
+			}
+
+			exchangeRestore(t, &link, session, stream, muxACK, nil)
+
+			if image.acked != muxWindow || image.offset != image.size {
+				t.Fatal("ASR did not advance after URLAsset")
+			}
+
+			exchangeRestore(t, &link, session, stream, muxRST, nil)
+
+			if image.acked != image.size || len(session.services) != 0 || session.finished {
+				t.Fatal("ASR teardown must still wait for restore status")
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsPrematureReset(t *testing.T) {
+	// The trace did not record the reset's ACK field.
+	tests := []restoreResetCase{
+		{"no progress", muxRST, 1, 1},
+		{"partial", muxRST | muxACK, 1, traceAssetEnd - 1},
+		{"out of window", muxRST, 1, traceAssetEnd + 1},
+		{"stale", muxRST, 1, 0},
+		{"out of order", muxRST, 2, traceAssetEnd},
+		{"invalid flags", muxRST | muxSYN, 1, traceAssetEnd},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var link restoreLink
+
+			asset := &restoreMux{
+				connected:    true,
+				local:        restoreLocal + 1,
+				assetPort:    testAssetPort,
+				sent:         traceAssetEnd,
+				received:     1,
+				acknowledged: 1,
+				assetEnds:    []uint32{traceAssetEnd},
+			}
+
+			session := restoreSession{started: true, assetRequests: 1, assetQueued: 1, assetSent: 1}
+			session.addService(asset)
+
+			reason := []byte("Connection closed\n" + testAssetURL)
+			frame := deviceTCP(test.flags, test.seq, test.ack, reason)
+			binary.BigEndian.PutUint16(frame[16:], testAssetPort)
+			binary.BigEndian.PutUint16(frame[18:], asset.local)
+
+			_, err := link.receive(frame, &session)
+			if err == nil || asset.closed || session.assetAcked != 0 || len(session.services) != 1 {
+				t.Fatal("accepted incomplete delivery")
+			}
+
+			message := err.Error()
+			if strings.Contains(message, testAssetID) {
+				t.Fatal("reset diagnostics disclosed the asset ID")
+			}
+
+			if !strings.Contains(message, "closed") || !strings.Contains(message, "previous=1 sent=454") {
+				t.Fatal("invalid reset diagnostics", err)
+			}
+
+			if test.ack == traceAssetEnd-1 && !strings.Contains(message, "in-flight=1 ") {
+				t.Fatal("stale byte count", err)
+			}
+		})
+	}
+
+	asset := restoreMux{connected: true, local: restoreLocal + 1, assetPort: testAssetPort, sent: traceAssetEnd, received: 1}
+	frame := deviceTCP(muxRST, 1, traceAssetEnd, []byte("Connection refused"))
+	binary.BigEndian.PutUint16(frame[16:], asset.assetPort)
+	binary.BigEndian.PutUint16(frame[18:], asset.local)
+
+	_, err := asset.accept(frame, &restoreSession{})
+	if err == nil || asset.closed {
+		t.Fatal("accepted explicit refusal")
+	}
+
+	control := restoreMux{connected: true, sent: traceAssetEnd}
+
+	_, err = control.accept(deviceTCP(muxRST, 0, traceAssetEnd, nil), &restoreSession{})
+	if err == nil {
+		t.Fatal("accepted control reset")
+	}
+}
+
+func TestRestoreAssetPartialWindow(t *testing.T) {
+	session := testAssetSession(t, make([]byte, 512), nil)
+	link := restoreLink{control: restoreMux{connected: true}, nextPort: restoreLocal}
+	exchangeRestore(t, &link, session, &link.control, muxACK, restoreFrame(t, assetRequest(testAssetPort)))
+	asset := session.services[0]
+
+	frame := deviceTCP(muxSYN|muxACK, 0, 1, nil)
+	binary.BigEndian.PutUint16(frame[16:], asset.assetPort)
+	binary.BigEndian.PutUint16(frame[18:], asset.local)
+	binary.BigEndian.PutUint16(frame[30:], 1) // 256 bytes
+
+	_, err := link.receive(frame, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if session.assetQueued != 1 || session.assetSent != 0 || asset.sent != 257 || len(asset.outgoing) == 0 {
+		t.Fatal("counted partially transmitted asset")
+	}
+
+	frame[29] = muxRST
+	binary.BigEndian.PutUint32(frame[20:], asset.received)
+	binary.BigEndian.PutUint32(frame[24:], asset.sent)
+
+	_, err = link.receive(frame, session)
+	if err == nil || session.assetAcked != 0 || asset.closed {
+		t.Fatal("closed with unsent data")
+	}
+}
+
+func TestRestoreInlineAssetAccounting(t *testing.T) {
+	session := testAssetSession(t, []byte("ok"), nil)
+	start := ^uint32(0) - 7
+	control := restoreMux{connected: true, sent: start, acknowledged: start}
+	requests := bytes.Repeat(assetRequestFrame(t, 0), 2)
+
+	_, err := control.accept(deviceTCP(muxACK, 0, start, requests), session)
+	if err != nil || len(control.assetEnds) != 2 || session.assetQueued != 2 || session.assetSent != 2 || session.assetAcked != 0 {
+		t.Fatal("incorrect inline counters after wrap", session.assetStats(), err)
+	}
+
+	first := control.assetEnds[0]
+	acks := [...]uint32{first, first, control.sent - 1}
+
+	for _, ack := range acks {
+		_, err = control.accept(deviceTCP(muxACK, control.received, ack, nil), session)
+		if err != nil || session.assetAcked != 1 {
+			t.Fatal("incorrect partial acknowledgement", session.assetStats(), err)
+		}
+	}
+
+	final := dict{"MsgType": "StatusMsg", "Status": uint64(0)}
+
+	_, err = session.handle(final)
+	if err == nil || session.finished {
+		t.Fatal("accepted final status before last byte")
+	}
+
+	_, err = control.accept(deviceTCP(muxACK, control.received, control.sent, restoreFrame(t, final)), session)
+	if err != nil || !session.finished || session.assetAcked != 2 {
+		t.Fatal("missing cumulative acknowledgement on final status", session.assetStats(), err)
+	}
+}
+
+func testAssetSession(t *testing.T, body []byte, header http.Header) *restoreSession {
+	t.Helper()
+
+	session := &restoreSession{started: true, ctx: t.Context(), download: mediaClient()}
+	t.Cleanup(session.closeServices)
+
+	session.download.Transport = restoreTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        header,
+			ContentLength: int64(len(body)),
+			Body:          io.NopCloser(bytes.NewReader(body)),
+		}, nil
+	})
+
+	return session
 }
 
 func waitForAssetCancellation(req *http.Request) (*http.Response, error) {

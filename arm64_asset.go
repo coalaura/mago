@@ -74,27 +74,24 @@ func (session *restoreSession) serveAsset(port uint16, args dict, async bool) (d
 	}
 
 	if port == 0 {
-		session.assetReplies++
-
 		return reply, nil
 	}
 
 	mux := &restoreMux{assetPort: port}
 
-	err = mux.enqueue(reply)
+	err = mux.queueReply(reply, session)
 	if err != nil {
 		return nil, err
 	}
 
 	session.addService(mux)
-	session.assetReplies++
 
 	return nil, nil
 }
 
 // The guest may wait for the reply after SYN-ACK without sending another
 // packet. Wait here for this port's fetch only.
-func (mux *restoreMux) finishAsset() error {
+func (mux *restoreMux) finishAsset(session *restoreSession) error {
 	fetch := mux.fetch
 	<-fetch.done
 
@@ -105,7 +102,7 @@ func (mux *restoreMux) finishAsset() error {
 		return fetch.err
 	}
 
-	return mux.enqueue(fetch.reply)
+	return mux.queueReply(fetch.reply, session)
 }
 
 // Start the GET before opening the guest port so downloads can overlap.
