@@ -769,8 +769,12 @@ func TestRestoreLargeReply(t *testing.T) {
 
 	for len(wire) < len(expected) {
 		packets, err := mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
-		if err != nil || len(packets) > muxBatchSize || mux.norSize == 0 {
+		if err != nil || len(packets) > muxBatchSize {
 			t.Fatal("invalid reply batch", err)
+		}
+
+		if len(mux.firmware) != 1 || mux.firmware[0].name != "NORData" {
+			t.Fatal("expected one pending NOR transfer", mux.firmware)
 		}
 
 		before := len(wire)
@@ -789,7 +793,7 @@ func TestRestoreLargeReply(t *testing.T) {
 	}
 
 	packets, err := mux.accept(deviceTCP(muxACK, 0, mux.sent, nil), &session)
-	if err != nil || len(packets) != 0 || mux.sent != mux.acknowledged || mux.norSize != 0 {
+	if err != nil || len(packets) != 0 || mux.sent != mux.acknowledged || len(mux.firmware) != 0 {
 		t.Fatal("invalid final acknowledgement", err)
 	}
 

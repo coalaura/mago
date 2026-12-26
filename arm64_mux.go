@@ -31,12 +31,17 @@ const (
 	restoreLocal  = 49152
 	plistLimit    = 8 << 20
 
-	norLogInterval = 512 << 10
+	firmwareLogInterval = 512 << 10
 
 	// Reserve one extra transfer for a short ASR tail or an ACK.
 	// Keep in sync with MAX_TRANSFERS in usb.rs.
 	muxBatchSize = (muxWindow+muxChunk-1)/muxChunk + 1
 )
+
+type firmwareTransfer struct {
+	name        string
+	start, size uint32
+}
 
 type restoreMux struct {
 	image                        *asrImage
@@ -46,7 +51,7 @@ type restoreMux struct {
 	sent, received, acknowledged uint32
 	connected                    bool
 	incoming, outgoing           []byte
-	norStart, norSize            uint32
+	firmware                     []firmwareTransfer
 }
 
 // All ports share USB transfer sequence numbers. Each connection owns
@@ -102,9 +107,9 @@ func (mux *restoreMux) enqueue(message dict) error {
 	format := plist.XMLFormat
 	limit := plistLimit
 
-	// A component response can be a single large file, including the
-	// canonical system volume metadata. Keep inbound limits independent.
-	if message["KernelCacheFile"] != nil || message["SystemImageCanonicalMetadataFile"] != nil {
+	// Keep inbound limits independent and small replies in XML.
+	name, large := firmwareReply(message)
+	if large {
 		limit = 96 << 20
 		format = plist.BinaryFormat
 	}
@@ -118,11 +123,16 @@ func (mux *restoreMux) enqueue(message dict) error {
 		return errors.New("oversized outgoing restore plist")
 	}
 
-	if message["NorImageData"] != nil {
-		mux.norStart = mux.sent + uint32(len(mux.outgoing))
-		mux.norSize = uint32(4 + len(data))
+	if name != "" {
+		transfer := firmwareTransfer{
+			name:  name,
+			start: mux.sent + uint32(len(mux.outgoing)),
+			size:  uint32(4 + len(data)),
+		}
 
-		debug("VMApple | queued NORData (%d bytes)", mux.norSize)
+		mux.firmware = append(mux.firmware, transfer)
+
+		debug("VMApple | queued %s (%d bytes)", name, transfer.size)
 	}
 
 	mux.outgoing = binary.BigEndian.AppendUint32(mux.outgoing, uint32(len(data)))
@@ -131,20 +141,28 @@ func (mux *restoreMux) enqueue(message dict) error {
 	return nil
 }
 
-func (mux *restoreMux) acknowledgeNOR(ack uint32) {
+func (mux *restoreMux) acknowledgeFirmware(ack uint32) {
 	// Cumulative ACKs can cover adjacent plists and wrap the sequence number.
-	after := int32(ack - mux.norStart)
-	if after >= int32(mux.norSize) {
-		debug("VMApple | USBMux acknowledged NORData (%d bytes)", mux.norSize)
+	for len(mux.firmware) != 0 {
+		transfer := mux.firmware[0]
 
-		mux.norSize = 0
+		after := int32(ack - transfer.start)
+		if after >= int32(transfer.size) {
+			debug("VMApple | USBMux acknowledged %s (%d bytes)", transfer.name, transfer.size)
 
-		return
-	}
+			mux.firmware = mux.firmware[1:]
 
-	before := max(0, int32(mux.acknowledged-mux.norStart))
-	if after > before && (before == 0 || after/norLogInterval != before/norLogInterval) {
-		debug("VMApple | NORData acknowledged %d of %d bytes", after, mux.norSize)
+			continue
+		}
+
+		before := max(0, int32(mux.acknowledged-transfer.start))
+		interval := max(firmwareLogInterval, int32(transfer.size)/16)
+
+		if after > before && (before == 0 || after/interval != before/interval) {
+			debug("VMApple | %s acknowledged %d of %d bytes", transfer.name, after, transfer.size)
+		}
+
+		break
 	}
 }
 
@@ -184,7 +202,7 @@ func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
 		if reply != nil {
 			err = mux.enqueue(reply)
 			if err != nil {
-				return err
+				return session.requestError(message, err)
 			}
 		}
 	}
@@ -258,9 +276,7 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 			return nil, errors.New("unexpected USBMux acknowledgement")
 		}
 
-		if mux.norSize != 0 {
-			mux.acknowledgeNOR(ack)
-		}
+		mux.acknowledgeFirmware(ack)
 
 		fileQueued := mux.image == nil && session.fileName != "" && session.fileData == nil
 		if fileQueued && len(mux.outgoing) == 0 && ack == mux.sent {
@@ -475,4 +491,38 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 			return err
 		}
 	}
+}
+
+// Canonical volume metadata can arrive alone or in a firmware group.
+func firmwareReply(message dict) (string, bool) {
+	large := message["KernelCacheFile"] != nil || message["SystemImageCanonicalMetadataFile"] != nil
+
+	if message["NorImageData"] != nil {
+		return "NORData", large
+	}
+
+	for kind, group := range firmwareGroups {
+		if message[group.list] != nil || message[group.data] != nil {
+			return kind, largeFirmware(message[group.data])
+		}
+	}
+
+	return "", large
+}
+
+// Reserve room for base64 expansion, plist tags and framing.
+func largeFirmware(value any) bool {
+	var size int
+
+	switch data := value.(type) {
+	case []byte:
+		size = len(data)
+	case dict:
+		for _, raw := range data {
+			image, _ := raw.([]byte)
+			size += len(image)
+		}
+	}
+
+	return size > plistLimit/2
 }

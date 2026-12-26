@@ -186,9 +186,14 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 
 		return dict{"MsgType": "ReceivedFinalStatusMsg"}, nil
 	case "DataRequestMsg":
-		return session.dataRequest(message)
+		reply, err := session.dataRequest(message)
+		if err != nil {
+			return nil, session.requestError(message, err)
+		}
+
+		return reply, nil
 	default:
-		return nil, fmt.Errorf("unsupported restored message %q", kind)
+		return nil, session.requestError(message, fmt.Errorf("unsupported restored message %.100q", kind))
 	}
 
 	return nil, nil
@@ -196,14 +201,26 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 
 func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	name, _ := message["DataType"].(string)
-	args, _ := message["Arguments"].(dict)
+
+	args, ok := message["Arguments"].(dict)
+	if !ok && message["Arguments"] != nil {
+		return nil, errors.New("invalid restore request arguments")
+	}
 
 	if name == "SystemImageData" || name == "RecoveryOSASRImage" {
 		return nil, session.startASR(message)
 	}
 
 	if message["DataPort"] != nil && message["DataPort"] != uint64(0) {
-		return nil, fmt.Errorf("unsupported restore request %.100q on data port %v", name, message["DataPort"])
+		return nil, fmt.Errorf("unsupported restore request %.100q on separate data port", name)
+	}
+
+	if _, ok := firmwareGroups[name]; ok {
+		if session.fileData != nil {
+			return nil, errors.New("firmware request during boot object transfer")
+		}
+
+		return session.media.firmwareImages(name, args, session.signedObject)
 	}
 
 	switch name {
@@ -410,11 +427,13 @@ func restoreDataTypes() dict {
 		"USBCFWData", "USBCOverride",
 	}
 
-	types := make(dict, len(names))
+	types := make(dict, len(names)+1)
 
 	for _, name := range names {
 		types[name] = false
 	}
+
+	types["PersonalizedData"] = true
 
 	return types
 }
