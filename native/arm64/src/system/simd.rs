@@ -70,11 +70,107 @@ impl Vp {
         let q = w >> 30 & 1 != 0;
         let mask = if q { u128::MAX } else { u64::MAX as u128 };
 
+        let bits = 8u32 << (w >> 22 & 3);
+        let lanes = if q { 128 } else { 64 };
+        let narrow = (1u128 << bits) - 1;
         let value = match w & 0xfffffc00 {
+            // INS from a general-purpose register.
+            _ if w & 0xffe0fc00 == 0x4e001c00 => {
+                let imm = w >> 16 & 31;
+                ensure!(imm & 15 != 0, "invalid INS lane");
+                let bits = 8 << imm.trailing_zeros();
+                let shift = (imm * 4) & !(bits - 1);
+                let field = ((1u128 << bits) - 1) << shift;
+                (self.vectors[rd as usize] & !field)
+                    | ((u128::from(self.read(rn)) << shift) & field)
+            }
+            _ if w & 0xbfe08400 == 0x2e000000 => {
+                // EXT
+                let shift = (w >> 11 & 15) * 8;
+                ensure!(shift < lanes, "invalid EXT lane");
+                if shift == 0 {
+                    a & mask
+                } else {
+                    ((a & mask) >> shift | b << (lanes - shift)) & mask
+                }
+            }
+            _ if w & 0xbf3ffc00 == 0x0e212800 => {
+                // XTN / XTN2
+                ensure!(bits < 64, "invalid narrowing width");
+                let low = (0..64 / bits)
+                    .fold(0, |v, i| v | ((a >> (i * bits * 2)) & narrow) << (i * bits));
+                if q {
+                    low << 64 | self.vectors[rd as usize] & (u64::MAX as u128)
+                } else {
+                    low
+                }
+            }
+            _ if w & 0xbf20fc00 == 0x2e204400 => {
+                // USHL uses the signed low byte in each lane.
+                let mut out = 0;
+                for i in 0..lanes / bits {
+                    let shift = (b >> (i * bits)) as i8;
+                    let v = (a >> (i * bits)) & narrow;
+                    if u32::from(shift.unsigned_abs()) < bits {
+                        let part = if shift < 0 {
+                            v >> shift.unsigned_abs()
+                        } else {
+                            v << shift
+                        };
+                        out |= (part & narrow) << (i * bits);
+                    }
+                }
+                out
+            }
+            _ if w & 0x00780000 != 0 && matches!(w & 0xbf80fc00, 0x2f000400 | 0x0f005400) => {
+                // USHR / SHL
+                let imm = w >> 16 & 127;
+                ensure!(imm >= 8, "invalid shift width");
+                let bits = 1 << imm.ilog2();
+                let field = (1u128 << bits) - 1;
+                let mut out = 0;
+                for i in 0..lanes / bits {
+                    let part = (a >> (i * bits)) & field;
+                    let shifted = if w & (1 << 29) != 0 {
+                        part >> (2 * bits - imm)
+                    } else {
+                        part << (imm - bits)
+                    };
+                    out |= (shifted & field) << (i * bits);
+                }
+                out
+            }
+            _ if w & 0xbffffc00 == 0x0e200800 => a.swap_bytes().rotate_left(64) & mask, // REV64 .8b/.16b
+            _ if w & 0xbfe0fc00 == 0x0e601c00 => (a & !b) & mask,
+            _ if w & 0xbffffc00 == 0x2e205800 => !a & mask,
+            _ if w & 0xbfe09c00 == 0x0e000000 => {
+                // TBL
+                let count = 1 + (w >> 13 & 3);
+                let mut out = 0u128;
+                for i in 0..lanes / 8 {
+                    let j = (b >> (8 * i)) as u8 as u32;
+                    if j < 16 * count {
+                        let reg = self.vectors[((rn + j / 16) & 31) as usize];
+                        out |= ((reg >> (8 * (j % 16))) & 255) << (8 * i);
+                    }
+                }
+                out
+            }
+            _ if w & 0xbfe0fc00 == 0x0e000400 => {
+                // DUP element
+                let imm = w >> 16 & 31;
+                ensure!(imm & 15 != 0, "invalid element");
+                let bits = 8 << imm.trailing_zeros();
+                repeat(a >> ((imm * 4) & !(bits - 1)), bits) & mask
+            }
             0x9e670000 => u128::from(self.read(rn)), // FMOV Dd, Xn
             0x1e270000 => u128::from(self.read(rn) as u32),
             0x9e660000 | 0x1e260000 => {
-                let value = if w >> 31 != 0 { a as u64 } else { a as u32 as u64 };
+                let value = if w >> 31 != 0 {
+                    a as u64
+                } else {
+                    a as u32 as u64
+                };
                 self.write(rd, value);
                 return Ok(());
             }
@@ -94,10 +190,12 @@ impl Vp {
 
                 let op = w >> 12 & 3;
                 if w & (1 << 22) != 0 {
-                    let result = fp_arithmetic(op, f64::from_bits(a as u64), f64::from_bits(b as u64));
+                    let result =
+                        fp_arithmetic(op, f64::from_bits(a as u64), f64::from_bits(b as u64));
                     result.to_bits().into()
                 } else {
-                    let result = fp_arithmetic(op, f32::from_bits(a as u32), f32::from_bits(b as u32));
+                    let result =
+                        fp_arithmetic(op, f32::from_bits(a as u32), f32::from_bits(b as u32));
                     result.to_bits().into()
                 }
             }
@@ -151,21 +249,11 @@ impl Vp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::{BASE, Boot};
-
-    fn cpu() -> Vp {
-        Vp::new(Boot {
-            linux: false,
-            pc: BASE,
-            arg: 4,
-            verbose: false,
-        })
-        .unwrap()
-    }
+    use crate::system::BASE;
 
     #[test]
     fn fp_access_follows_cpacr() {
-        let mut vp = cpu();
+        let mut vp = Vp::for_test(BASE, 4);
         assert!(!vp.fp_enabled());
         vp.regs.insert(CPACR_EL1, 1 << 20);
         assert!(vp.fp_enabled());
@@ -177,7 +265,7 @@ mod tests {
 
     #[test]
     fn vector_lanes_and_zero_extension() {
-        let mut vp = cpu();
+        let mut vp = Vp::for_test(BASE, 4);
         vp.frame.x[9] = u64::MAX;
         vp.simd(0x4e080d20).unwrap(); // dup v0.2d,x9
         assert_eq!(vp.vectors[0], u128::MAX);
@@ -193,8 +281,19 @@ mod tests {
     }
 
     #[test]
+    fn immediate_and_shift_encodings_are_distinct() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.simd(0x2f000420).unwrap(); // mvni v0.2s,#1
+        assert_eq!(vp.vectors[0], 0xfffffffefffffffe);
+        vp.simd(0x2f3f0401).unwrap(); // ushr v1.2s,v0.2s,#1
+        assert_eq!(vp.vectors[1], 0x7fffffff7fffffff);
+        vp.simd(0x0f215422).unwrap(); // shl v2.2s,v1.2s,#1
+        assert_eq!(vp.vectors[2], vp.vectors[0]);
+    }
+
+    #[test]
     fn scalar_floating_point() {
-        let mut vp = cpu();
+        let mut vp = Vp::for_test(BASE, 4);
         vp.simd(0x1e6f1000).unwrap(); // fmov d0,#1.5
         vp.simd(0x1e201001).unwrap(); // fmov s1,#2
         vp.simd(0x1e22c021).unwrap(); // fcvt d1,s1

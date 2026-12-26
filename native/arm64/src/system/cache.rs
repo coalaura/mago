@@ -1,7 +1,7 @@
 //! Single-VP block cache. Generated code is immutable after publication.
 //! Only private, tagged slots can link blocks. The dispatcher owns every
 //! executable mapping and unlinks it before eviction.
-use super::{Access, BASE, Fault, Mmu, PAGE};
+use super::{Access, Board, Fault, Mmu, PAGE};
 use crate::decode::{Op, Test, decode};
 use crate::emit::Allocation;
 use crate::jit::{Frame, branch, executable};
@@ -14,9 +14,9 @@ use std::mem::offset_of;
 use std::time::{Duration, Instant};
 
 const LINES: usize = 256;
-const LINKS: usize = 4096;
-const RETURNS: usize = 64;
-const LIMIT: usize = 32768;
+const LINKS: usize = 16384;
+const RETURNS: usize = 512;
+const LIMIT: usize = 65536;
 const PC: i32 = offset_of!(Frame, pc) as i32;
 const INSTRUCTION: i32 = offset_of!(Frame, instruction) as i32;
 const LEFT: i32 = offset_of!(Frame, remaining) as i32;
@@ -99,7 +99,14 @@ impl Cache {
         let Some(code) = self.pages.remove(&page) else {
             return false;
         };
-        self.flush();
+        // Every shortcut to an executable mapping is indexed by its VA.
+        // Unlink all aliases before the mappings drop. Keep unrelated links
+        // and data translations warm across self-modifying code and DMA.
+        for &pc in code.blocks.keys() {
+            let index = pc as usize / 4;
+            self.tables.links[index % LINKS] = EMPTY;
+            self.tables.returns[index % RETURNS] = EMPTY;
+        }
         self.resident -= code.blocks.len();
         true
     }
@@ -107,7 +114,11 @@ impl Cache {
     // Sample recency on link misses only. Reclaim cold pages in batches so
     // we don't flush links or recompile the entire kernel at the limit.
     fn reclaim(&mut self, target: usize) {
-        let mut pages: Vec<_> = self.pages.iter().map(|(&page, code)| (code.last_used, page)).collect();
+        let mut pages: Vec<_> = self
+            .pages
+            .iter()
+            .map(|(&page, code)| (code.last_used, page))
+            .collect();
         pages.sort_unstable();
 
         self.flush();
@@ -122,7 +133,10 @@ impl Cache {
         }
     }
 
-    pub fn fill(&mut self, va: u64, pa: u64, access: Access) {
+    pub fn fill(&mut self, board: Board, va: u64, pa: u64, access: Access) {
+        let Some(offset) = board.ram(pa, 1) else {
+            return;
+        };
         let table = match access {
             Access::Read => &mut self.tables.load,
             Access::Write if !self.pages.contains_key(&(pa / PAGE)) => &mut self.tables.store,
@@ -130,7 +144,7 @@ impl Cache {
         };
         table[(va / PAGE) as usize % LINES] = Slot {
             tag: va & !(PAGE - 1),
-            value: (pa - BASE).wrapping_sub(va),
+            value: offset.wrapping_sub(va),
         };
     }
 
@@ -147,18 +161,23 @@ impl Cache {
         let index = pc as usize / 4;
         let slot = self.tables.links[index % LINKS];
         if slot.tag == pc {
-            return self.enter(frame, ram, fuel, slot.value as *const u8);
+            return self.enter(frame, ram, mmu.board, fuel, slot.value as *const u8);
         }
 
         let pa = match mmu.walk(ram, pc, user, Access::Fetch) {
-            Ok(pa) if super::is_ram(pa, 4) => pa,
-            Ok(_) => return Ok(Stop::Fault(Fault::external(pc, Access::Fetch))),
+            Ok(pa) => pa,
             Err(fault) => return Ok(Stop::Fault(fault)),
         };
 
+        let Some(offset) = mmu.board.offset(pa, 4, Access::Fetch) else {
+            return Ok(Stop::Fault(Fault::external(pc, Access::Fetch)));
+        };
         let page = pa / PAGE;
         if self.resident >= LIMIT {
-            let cached = self.pages.get(&page).is_some_and(|code| code.blocks.contains_key(&pc));
+            let cached = self
+                .pages
+                .get(&page)
+                .is_some_and(|code| code.blocks.contains_key(&pc));
             if !cached {
                 self.reclaim(LIMIT * 3 / 4);
             }
@@ -175,7 +194,7 @@ impl Cache {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let start = Instant::now();
-                let block = compile(ram, pc, pa)?;
+                let block = compile(ram, pc, offset, mmu.board.apple)?;
                 self.translation += start.elapsed();
                 self.compiled += 1;
                 self.resident += 1;
@@ -190,20 +209,21 @@ impl Cache {
         };
         self.tables.links[index % LINKS] = slot;
         self.tables.returns[index % RETURNS] = slot;
-        self.enter(frame, ram, fuel, code)
+        self.enter(frame, ram, mmu.board, fuel, code)
     }
 
     fn enter(
         &self,
         frame: &mut Frame,
         ram: &GuestMemory,
+        board: Board,
         fuel: u64,
         code: *const u8,
     ) -> Result<Stop> {
         let (base, size) = ram
             .full_mapping()
             .ok_or_else(|| anyhow::anyhow!("no direct RAM mapping"))?;
-        ensure!(size == super::SIZE, "invalid RAM mapping");
+        ensure!(size == board.allocation(), "invalid RAM mapping");
         // SAFETY: the VP owns this cache, so no slot can be invalidated while
         // generated code runs. Only validated, page-local RAM accesses use
         // base directly. All other transfers exit before architectural effects.
@@ -278,15 +298,21 @@ fn chain(a: &mut CodeAssembler, direct: Option<u64>, ret: bool, miss: CodeLabel)
     Ok(())
 }
 
-fn compile(ram: &GuestMemory, start: u64, pa: u64) -> Result<Mmap> {
-    let limit = ((PAGE - pa % PAGE) / 4).min(48);
+fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap> {
+    let limit = ((PAGE - offset % PAGE) / 4).min(48);
     let mut code = Vec::with_capacity(limit as usize);
     let mut memory_ops = 0;
     let mut assist = None;
 
     for i in 0..limit {
         let pc = start.wrapping_add(i * 4);
-        let raw = ram.read_plain::<u32>(pa - BASE + i * 4)?;
+        let raw = ram.read_plain::<u32>(offset + i * 4)?;
+        // BTI needs both the source and destination mappings of BR/BLR.
+        // Leave RET and the Linux profile's indirect links in generated code.
+        if bti && raw & 0xffdffc1f == 0xd61f0000 {
+            assist = Some(raw);
+            break;
+        }
         match decode(raw, pc) {
             Ok(inst) if !matches!(inst.op, Op::Hypercall | Op::Break) => {
                 code.push((inst, raw));
@@ -381,7 +407,7 @@ fn compile(ram: &GuestMemory, start: u64, pa: u64) -> Result<Mmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::SIZE;
+    use crate::system::{BASE, SIZE};
 
     const BRK: u32 = 0xd4200000;
 
@@ -394,7 +420,7 @@ mod tests {
             pc: BASE,
             ..Default::default()
         };
-        cache.fill(0, BASE, Access::Write);
+        cache.fill(Board::default(), 0, BASE, Access::Write);
         assert_eq!(cache.tables.store[0].tag, 0);
         ram.write_plain(0, &0xd2800020u32).unwrap(); // mov x0,#1
         ram.write_plain(4, &BRK).unwrap();
@@ -404,7 +430,7 @@ mod tests {
         ));
         assert_eq!(f.x[0], 1);
         assert_eq!(cache.tables.store[0].tag, EMPTY.tag);
-        cache.fill(0, BASE, Access::Write);
+        cache.fill(Board::default(), 0, BASE, Access::Write);
         assert_eq!(cache.tables.store[0].tag, EMPTY.tag);
         assert!(cache.written(BASE));
         ram.write_plain(0, &0xd2800040u32).unwrap(); // mov x0,#2
@@ -434,7 +460,7 @@ mod tests {
             }
             assert_eq!(f.pc, BASE);
             assert_eq!(ram.read_plain::<u32>(last - BASE).unwrap(), 0);
-            cache.fill(last, last, Access::Write);
+            cache.fill(Board::default(), last, last, Access::Write);
         }
     }
 

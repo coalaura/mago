@@ -1,6 +1,6 @@
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -4795,2 +4795,30 @@
+@@ -4795,2 +4795,31 @@
  [[package]]
 +name = "mago_arm64"
 +version = "0.0.0"
@@ -19,6 +19,7 @@
 + "pal_async",
 + "serial_core",
 + "serial_pl011",
++ "sparse_mmap",
 + "state_unit",
 + "virt",
 + "virt_support_gic",
@@ -31,7 +32,7 @@
 +
 +[[package]]
  name = "mago_gpu"
-@@ -6380,2 +6408,3 @@
+@@ -6380,2 +6409,3 @@
   "embed-resource",
 + "mago_arm64",
   "ms-tcg-tpm-sys",

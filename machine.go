@@ -615,19 +615,23 @@ func (vm *machine) publish() error {
 	return saveJSON(vm.activePath(), vm.live)
 }
 
+func cacheDir() string {
+	path := os.Getenv("MAGO_CACHE")
+	if path != "" {
+		return path
+	}
+
+	return filepath.Join(".mago", "cache")
+}
+
 func newMachine(opts options) *machine {
 	base := opts.dir
 	dir := filepath.Join(base, ".mago")
 
-	cache := os.Getenv("MAGO_CACHE")
-	if cache == "" {
-		cache = filepath.Join(".mago", "cache")
-	}
-
 	vm := &machine{
 		options:    opts,
 		private:    dir,
-		cache:      cache,
+		cache:      cacheDir(),
 		key:        filepath.Join(dir, "credentials", "id_ed25519"),
 		trust:      filepath.Join(dir, "credentials", "known_hosts"),
 		secret:     filepath.Join(dir, "credentials", "password"),

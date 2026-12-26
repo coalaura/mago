@@ -18,7 +18,7 @@ impl LineSetTarget for SerialIrq {
 
 impl Vp {
     pub fn live(&self) -> bool {
-        self.boot.linux
+        matches!(self.boot.target, super::Target::Linux)
     }
 
     pub fn serial_irq(&self) -> LineInterrupt {

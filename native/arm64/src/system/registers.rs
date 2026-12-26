@@ -1,4 +1,4 @@
-use super::{Access, HZ, Vp};
+use super::{Access, HZ, PAN, Vp};
 use aarch64defs::{SystemReg as Reg, SystemRegEncoding};
 use anyhow::{Result, bail, ensure};
 use guestmem::GuestMemory;
@@ -7,6 +7,23 @@ impl Vp {
     pub(super) fn sys(&mut self, w: u32, ram: &GuestMemory) -> Result<()> {
         let reg = w & 0xffffffe0;
         match reg {
+            0xd50b7420 => {
+                if self.user() && self.mmu.sctlr & (1 << 14) == 0 {
+                    self.exception(false, 0x02000000, self.frame.pc);
+                    return Ok(());
+                }
+                let va = self.read(w & 31);
+                let pa = match self.mmu.walk(ram, va, self.user(), Access::Write) {
+                    Ok(pa) => pa & !63,
+                    Err(fault) => return self.abort(fault),
+                };
+                let Some(offset) = self.mmu.board.ram(pa, 64) else {
+                    return self.abort(super::Fault::external(va, Access::Write));
+                };
+                self.exclusive = None;
+                self.invalidations += u64::from(self.cache.written(pa));
+                ram.write_at(offset, &[0; 64])?;
+            }
             0xd5088000..=0xd5088fff if !self.user() => self.cache.flush(), // TLBI, one VP
             0xd5087800 | 0xd5087820 | 0xd5087840 | 0xd5087860 if !self.user() => {
                 let access = if w & 32 != 0 {
@@ -26,6 +43,7 @@ impl Vp {
             | 0xd5087a40 | 0xd5087e40 | 0xd50b7520 | 0xd50b7a20 | 0xd50b7b20 | 0xd50b7e20 => {}
             _ => bail!("unsupported SYS operation {reg:#x}"),
         }
+        self.next();
         Ok(())
     }
 
@@ -35,8 +53,16 @@ impl Vp {
         let raw = (w >> 5) & 0xffff;
         let reg = Reg(SystemRegEncoding::from(w & 0x1fffe0));
 
+        if w & !0x100 == 0xd500409f {
+            ensure!(!self.user(), "privileged PAN write");
+            self.state((self.pstate & !PAN) | (u64::from(w >> 8 & 1) << 22) | self.nzcv());
+            return Ok(());
+        }
         if w & 0xfff8f01f == 0xd500401f {
-            ensure!(!self.user(), "privileged PSTATE write");
+            ensure!(
+                !self.user() || (self.mmu.sctlr & 512 != 0 && w >> 5 & 7 >= 6),
+                "privileged PSTATE write"
+            );
             let mask = u64::from(w >> 8 & 15) << 6;
             match w >> 5 & 7 {
                 6 => self.pstate |= mask,
@@ -47,9 +73,22 @@ impl Vp {
             return Ok(());
         }
 
+        let user_timer = match raw {
+            0xdf10..=0xdf12 => 1 << 9,
+            0xdf18..=0xdf1a => 1 << 8,
+            _ => 0,
+        };
         let user_accessible = matches!(reg, Reg::FPCR | Reg::FPSR)
-            || matches!(raw, 0xda10 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807);
-        ensure!(!self.user() || user_accessible, "privileged system register in user mode");
+            || raw == 0xda11 && self.mmu.sctlr & 512 != 0
+            || self.regs.get(&0xc708).copied().unwrap_or_default() & user_timer != 0
+            || matches!(
+                raw,
+                0xda10 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
+            );
+        ensure!(
+            !self.user() || user_accessible,
+            "privileged system register in user mode"
+        );
 
         if write {
             match reg {
@@ -79,15 +118,22 @@ impl Vp {
                 Reg::FAR_EL1 => self.far = value,
                 Reg::ICC_PMR_EL1 => self.gic.priority = value & 255,
                 Reg::ICC_IGRPEN1_EL1 => self.gic.enable = value & 1 != 0,
+                Reg::ICC_IGRPEN0_EL1 => self.gic.group0 = value & 1 != 0,
+                Reg::ICC_SRE_EL1 => ensure!(value & 1 != 0, "ICC system registers required"),
+                Reg::ICC_CTLR_EL1 => ensure!(value & 2 == 0, "split EOI mode unsupported"),
                 Reg::ICC_DIR_EL1 => {} // Combined priority drop and deactivation on EOI.
                 Reg::ICC_EOIR1_EL1 | Reg::ICC_EOIR0_EL1 | Reg::ICC_SGI1R_EL1 => {
-                    if reg == Reg::ICC_SGI1R_EL1 || value < 64 {
+                    if reg == Reg::ICC_SGI1R_EL1
+                        || value < if self.mmu.board.apple { 288 } else { 64 }
+                    {
                         self.gic
                             .dist
                             .write_sysreg(&mut self.gic.cpu, reg, value, |_| {});
                     }
                 }
                 _ => match raw {
+                    0xc210 => self.state((self.pstate & !1) | (value & 1) | self.nzcv()),
+                    0xc213 => self.state((self.pstate & !PAN) | (value & PAN) | self.nzcv()),
                     0xda10 => self.state(self.pstate | value & 0xf0000000),
                     0xda11 => self.pstate = (self.pstate & !0x3c0) | (value & 0x3c0),
                     0xdf10..=0xdf12 | 0xdf18..=0xdf1a => {
@@ -130,24 +176,43 @@ impl Vp {
                 Reg::ID_AA64PFR0_EL1 => 0x1000011, // EL0/1 A64, FP, AdvSIMD and GIC
                 Reg::ID_AA64MMFR0_EL1 => 0x0f100005, // 48-bit PA, 4K + 16K
                 Reg::ID_AA64DFR0_EL1 => 0x103006,
+                Reg::ID_AA64PFR1_EL1 if self.mmu.board.apple => 1, // BTI
+                Reg::ID_AA64MMFR1_EL1 if self.mmu.board.apple => 1 << 20, // PAN
+                Reg::ID_AA64ISAR0_EL1 if self.mmu.board.apple => 2 << 20, // LSE
+                Reg::ID_AA64ISAR1_EL1 if self.mmu.board.apple => (1 << 24) | (1 << 4), // GPA, APA
                 Reg::CTR_EL0 => 0x8444c004,
                 Reg::CNTFRQ_EL0 => HZ,
                 Reg::CNTPCT_EL0 | Reg::CNTVCT_EL0 => self.ticks(),
                 Reg::ICC_PMR_EL1 => self.gic.priority,
                 Reg::ICC_IGRPEN1_EL1 => u64::from(self.gic.enable),
+                Reg::ICC_IGRPEN0_EL1 => u64::from(self.gic.group0),
+                Reg::ICC_IAR0_EL1 => self.gic.dist.ack(&mut self.gic.cpu, false) as u64,
                 Reg::ICC_IAR1_EL1 => self.gic.dist.ack(&mut self.gic.cpu, true) as u64,
                 Reg::ICC_SRE_EL1 => 1,
                 Reg::ICC_CTLR_EL1 => 0x400,
                 _ => match raw {
                     0xc000 => 0x410fd030, // MIDR
-                    0xc212 => if self.user() { 0 } else { 4 },
+                    0xc212 => {
+                        if self.user() {
+                            0
+                        } else {
+                            4
+                        }
+                    }
                     0xc210 => self.pstate & 1,
+                    0xc213 => self.pstate & PAN,
                     0xda10 => self.nzcv(),
                     0xda11 => self.pstate & 0x3c0,
                     0xc001 => 0x80000000,
                     0xc004 => 0x10,
                     0xc006 | 0xc008..=0xc03f | 0xc801 | 0xc800 | 0xc807 => 0,
-                    0xd807 => 0x10, // DC ZVA prohibited
+                    0xd807 => {
+                        if self.user() && self.mmu.sctlr & (1 << 14) == 0 {
+                            0x14
+                        } else {
+                            4
+                        }
+                    } // 64-byte DC ZVA
                     0xdf10..=0xdf12 | 0xdf18..=0xdf1a => {
                         let now = self.ticks();
                         let timer = &self.timers[(raw >> 3 & 1) as usize];
@@ -174,6 +239,7 @@ fn stored(raw: u32) -> bool {
         raw,
         0x8000..=0x80ff
             | 0xc081..=0xc082
+            | 0xc108..=0xc10b | 0xc110..=0xc113 | 0xc118..=0xc119
             | 0xc288..=0xc289
             | 0xc3a0
             | 0xc510

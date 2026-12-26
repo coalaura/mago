@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/coalaura/plain v1.6.9
+	github.com/go-compressions/lzfse v0.6.0
 	github.com/go-filesystems/hfsplus v0.26.0
 	github.com/ulikunitz/xz v0.5.18
 	github.com/urfave/cli/v3 v3.16.0

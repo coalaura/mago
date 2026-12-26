@@ -1,10 +1,15 @@
 //! Single-core ARMv8-A board. The guest physical map is independent of
 //! host pointers. OpenVMM owns the RAM, PL011, GIC and device lifecycle.
+mod apple;
+mod atomic;
+mod board;
+mod bti;
 mod cache;
 mod console;
 mod image;
 mod memory;
 mod mmu;
+mod pauth;
 mod registers;
 mod scalar;
 mod simd;
@@ -12,6 +17,7 @@ mod simd;
 use crate::Report;
 use crate::jit::Frame;
 use anyhow::{Context, Result, bail, ensure};
+use board::Board;
 use cache::{Cache, Stop};
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
@@ -24,6 +30,7 @@ use std::time::{Duration, Instant};
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
 
+pub use apple::firmware;
 pub use console::Console;
 
 const BASE: u64 = 0x4000_0000;
@@ -36,15 +43,29 @@ const GICR: u64 = 0x080a_0000;
 const GICR_SIZE: u64 = 0x20000;
 const HZ: u64 = 24_000_000;
 const UART_POLL_TICKS: u64 = HZ / 100;
+const BTYPE: u64 = 3 << 10;
+const PAN: u64 = 1 << 22;
+const FIQ: u64 = 1 << 6;
 const IRQ: u64 = 1 << 7;
 const QUANTUM: u64 = 4096;
 
-fn is_ram(pa: u64, len: usize) -> bool {
-    pa >= BASE && len <= SIZE && pa - BASE <= (SIZE - len) as u64
+enum Target {
+    Check,
+    Linux,
+    Apple(Box<apple::Devices>),
+}
+
+impl Target {
+    fn apple(&mut self) -> Result<&mut apple::Devices> {
+        match self {
+            Self::Apple(dev) => Ok(dev),
+            _ => bail!("VMApple devices unavailable"),
+        }
+    }
 }
 
 struct Boot {
-    linux: bool,
+    target: Target,
     pc: u64,
     arg: u64,
     verbose: bool,
@@ -62,7 +83,7 @@ pub fn linux(kernel: &Path, initrd: Option<&Path>, verbose: bool) -> Result<()> 
     boot(
         ram,
         Boot {
-            linux: true,
+            target: Target::Linux,
             pc,
             arg,
             verbose,
@@ -79,7 +100,7 @@ pub fn check(verbose: bool) -> Result<()> {
         let report = boot(
             ram,
             Boot {
-                linux: false,
+                target: Target::Check,
                 pc: BASE,
                 arg: granule,
                 verbose,
@@ -94,6 +115,8 @@ pub fn check(verbose: bool) -> Result<()> {
             "{granule} KiB | MMU, fault recovery, EL0/SVC, timer IRQ, code invalidation | passed"
         );
     }
+    apple::check(verbose)?;
+    println!("VMApple | configuration, GIC, timer, PAN, PAC, LSE, boot DMA, PL011 | passed");
     println!("ARM64 system verified | PSCI SYSTEM_OFF");
     Ok(())
 }
@@ -105,10 +128,21 @@ struct Timer {
     pending: bool,
 }
 
+#[derive(Default)]
+struct AssistCounts {
+    memory: u64,
+    atomics: u64,
+    simd: u64,
+    auth: u64,
+    system: u64,
+    scalar: u64,
+}
+
 struct Gic {
     dist: Arc<Distributor>,
     cpu: Redistributor,
     enable: bool,
+    group0: bool,
     priority: u64,
 }
 
@@ -133,6 +167,7 @@ pub struct Vp {
     instructions: u64,
     entries: u64,
     assists: u64,
+    breakdown: AssistCounts,
     history: [u64; 16],
     faults: u64,
     irqs: u64,
@@ -142,8 +177,27 @@ pub struct Vp {
 }
 
 impl Vp {
+    #[cfg(test)]
+    fn for_test(pc: u64, arg: u64) -> Self {
+        Self::new(Boot {
+            target: Target::Check,
+            pc,
+            arg,
+            verbose: false,
+        })
+        .unwrap()
+    }
+
     fn new(boot: Boot) -> Result<Self> {
-        let mut dist = Distributor::new(GICD, MemoryRange::new(GICR..GICR + GICR_SIZE), 64)?;
+        let board = match &boot.target {
+            Target::Apple(dev) => dev.board,
+            _ => Board::default(),
+        };
+        let mut dist = Distributor::new(
+            board.gicd,
+            MemoryRange::new(board.gicr..board.gicr + GICR_SIZE),
+            if board.apple { 288 } else { 64 },
+        )?;
         let cpu = dist.add_redistributor(0, true);
         let mut frame = Frame {
             pc: boot.pc,
@@ -156,12 +210,16 @@ impl Vp {
             vectors: [0; 32],
             boot,
             start: Instant::now(),
-            mmu: Mmu::default(),
+            mmu: Mmu {
+                board,
+                ..Default::default()
+            },
             cache: Cache::default(),
             gic: Gic {
                 dist: Arc::new(dist),
                 cpu,
                 enable: false,
+                group0: false,
                 priority: 0,
             },
             timers: Default::default(),
@@ -177,6 +235,7 @@ impl Vp {
             instructions: 0,
             entries: 0,
             assists: 0,
+            breakdown: AssistCounts::default(),
             history: [0; 16],
             faults: 0,
             irqs: 0,
@@ -184,6 +243,10 @@ impl Vp {
             mmio: 0,
             invalidations: 0,
         })
+    }
+
+    pub fn uart(&self) -> u64 {
+        self.mmu.board.uart
     }
 
     pub fn report(&self, bytes: Vec<u8>) -> Result<Report> {
@@ -206,9 +269,27 @@ impl Vp {
                 self.invalidations,
                 self.cache.evicted
             );
+            let counts = &self.breakdown;
+            eprintln!(
+                "Assists | memory {}, atomics {}, SIMD {}, PAC {}, system {}, scalar {}",
+                counts.memory, counts.atomics, counts.simd, counts.auth, counts.system, counts.scalar
+            );
         }
 
-        if !self.boot.linux {
+        let serial = String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        if let Target::Apple(dev) = &self.boot.target {
+            if self.boot.verbose && !dev.test {
+                for line in serial.lines() {
+                    eprintln!("PL011 | {}", line.escape_default());
+                }
+            }
+            ensure!(
+                dev.probed(),
+                "firmware exited before completing the storage probe"
+            );
+        }
+        if matches!(self.boot.target, Target::Check) {
             ensure!(
                 self.mmu.sctlr & 1 != 0
                     && self.faults == 1
@@ -220,7 +301,7 @@ impl Vp {
         }
 
         Ok(Report {
-            serial: String::from_utf8(bytes)?,
+            serial,
             result: 0,
             blocks: self.cache.compiled as usize,
             instructions: self.instructions,
@@ -250,11 +331,12 @@ impl Vp {
             std::mem::swap(&mut self.frame.x[31], &mut self.other_sp);
         }
 
-        if changed & 12 != 0 {
+        if changed & (12 | PAN) != 0 {
             self.cache.flush();
         }
 
-        self.pstate = value & 0x3cf;
+        self.pstate = value & (0x3cf | PAN | BTYPE);
+        self.mmu.pan = self.pstate & PAN != 0;
         self.frame.nzcv = std::array::from_fn(|i| ((value >> (31 - i)) & 1) as u8);
     }
 
@@ -270,7 +352,12 @@ impl Vp {
         self.spsr = self.pstate | flags;
         self.elr = pc;
         self.exclusive = None;
-        self.state(0x3c5 | flags);
+        let pan = if self.mmu.board.apple && self.mmu.sctlr & (1 << 23) == 0 {
+            PAN
+        } else {
+            self.pstate & PAN
+        };
+        self.state(0x3c5 | flags | pan);
 
         if irq {
             self.irqs += 1;
@@ -284,7 +371,11 @@ impl Vp {
         self.faults += 1;
         self.far = fault.va;
 
-        let class = if fault.access == Access::Fetch { 0x20 } else { 0x24 };
+        let class = if fault.access == Access::Fetch {
+            0x20
+        } else {
+            0x24
+        };
         let ec = class + u64::from(!self.user());
         let write = u64::from(fault.access == Access::Write);
         let esr = (ec << 26) | (1 << 25) | (write << 6) | fault.status;
@@ -319,11 +410,42 @@ impl Vp {
             timer.pending = high;
         }
 
-        self.gic.enable && self.gic.priority != 0 && self.gic.dist.irq_pending(&self.gic.cpu, true)
+        self.gic.priority != 0
+            && ((self.gic.enable && self.gic.dist.irq_pending(&self.gic.cpu, true)) || self.fiq())
+    }
+
+    fn fiq(&self) -> bool {
+        self.gic.group0 && self.gic.dist.irq_pending(&self.gic.cpu, false)
+    }
+
+    fn take_interrupt(&mut self) -> bool {
+        let irq = self.pstate & IRQ == 0;
+        let fiq = self.pstate & FIQ == 0;
+        let unmasked = irq || self.gic.group0 && fiq;
+        if !unmasked || !self.pending() {
+            return false;
+        }
+
+        if fiq && self.fiq() {
+            self.exception(true, 0, self.frame.pc);
+            self.frame.pc = self.frame.pc.wrapping_add(128);
+            return true;
+        }
+
+        let irq_enabled = irq && self.gic.enable;
+        if irq_enabled && (!self.gic.group0 || self.gic.dist.irq_pending(&self.gic.cpu, true)) {
+            self.exception(true, 0, self.frame.pc);
+            return true;
+        }
+        false
     }
 
     fn wait(&mut self, poll: &mut impl FnMut()) -> Result<()> {
         while !self.pending() {
+            ensure!(
+                !self.mmu.board.apple || self.start.elapsed() < apple::PROBE_TIMEOUT,
+                "firmware stalled waiting for interrupt"
+            );
             let now = self.ticks();
             let delta = self
                 .timers
@@ -331,7 +453,7 @@ impl Vp {
                 .filter(|timer| timer.ctl & 3 == 1)
                 .map(|timer| timer.compare.saturating_sub(now))
                 .min()
-                .or(self.boot.linux.then_some(UART_POLL_TICKS))
+                .or(self.live().then_some(UART_POLL_TICKS))
                 .context("WFI with no interrupt source")?;
             if delta == 0 {
                 break;
@@ -351,6 +473,9 @@ impl Vp {
         mut poll: impl FnMut(),
     ) -> Result<()> {
         let result = self.execute(ram, io, &mut poll);
+        if let Target::Apple(dev) = &self.boot.target {
+            dev.summary();
+        }
         result.with_context(|| {
             let location = format!(
                 "PC={:#018x} EL{} ESR={:#x} FAR={:#x} after {} instructions",
@@ -382,17 +507,42 @@ impl Vp {
         let mut progress = Instant::now();
 
         loop {
+            if let Target::Apple(dev) = &self.boot.target {
+                if dev.complete() {
+                    if self.boot.verbose {
+                        let granule = match self.mmu.tcr >> 14 & 3 {
+                            0 => "4 KiB",
+                            2 => "16 KiB",
+                            _ => "other",
+                        };
+                        eprintln!(
+                            "VMApple | stopped at PC={:#x} EL{}, MMU={}, TG0={granule}",
+                            self.frame.pc,
+                            self.pstate >> 2 & 3,
+                            self.mmu.sctlr & 1 != 0
+                        );
+                    }
+                    return Ok(());
+                }
+                ensure!(
+                    self.instructions < 500_000_000 && self.start.elapsed() < apple::PROBE_TIMEOUT,
+                    "firmware probe timed out before completing the storage probe"
+                );
+            }
             let index = self.entries as usize % self.history.len();
             self.history[index] = self.frame.pc;
             self.entries += 1;
 
-            // Keep PL011 input moving even when Linux doesn't access the UART.
-            if self.boot.linux && self.entries.is_multiple_of(1024) {
+            // This VP drives the PL011 synchronously, including while Linux
+            // runs code that does not access the UART.
+            if self.live() && self.entries.is_multiple_of(1024) {
                 poll();
             }
-
-            if self.boot.verbose && self.entries.is_multiple_of(4096) && progress.elapsed().as_secs() >= 5 {
-                if self.svc == 0 {
+            if self.boot.verbose
+                && self.entries.is_multiple_of(4096)
+                && progress.elapsed().as_secs() >= 5
+            {
+                if self.svc == 0 || self.mmu.board.apple {
                     eprintln!(
                         "PC={:#x}, {} instructions, {} blocks compiled",
                         self.frame.pc, self.instructions, self.cache.compiled
@@ -402,16 +552,21 @@ impl Vp {
             }
 
             ensure!(
-                self.boot.linux || self.entries < 500_000,
+                !matches!(self.boot.target, Target::Check) || self.entries < 500_000,
                 "guest self-test stalled"
             );
-            if self.pstate & IRQ == 0 && self.pending() {
-                self.exception(true, 0, self.frame.pc);
+            if self.take_interrupt() {
+                continue;
+            }
+
+            if self.mmu.board.apple && self.pstate & BTYPE != 0 && !self.landing(ram)? {
                 continue;
             }
 
             let user = self.user();
-            let stop = self.cache.run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?;
+            let stop = self
+                .cache
+                .run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?;
             if let Stop::Fault(fault) = stop {
                 self.abort(fault)?;
                 continue;
@@ -431,7 +586,11 @@ impl Vp {
     }
 
     fn read(&self, reg: u32) -> u64 {
-        if reg == 31 { 0 } else { self.frame.x[reg as usize] }
+        if reg == 31 {
+            0
+        } else {
+            self.frame.x[reg as usize]
+        }
     }
 
     fn write(&mut self, reg: u32, value: u64) {
@@ -454,13 +613,49 @@ impl Vp {
         let vector = w & 0x8e000000 == 0x0e000000 || w & 0xfe000000 == 0x9e000000;
         let vector_memory = w & 0x0e000000 == 0x0c000000;
         let fp_status = w & 0xffdfffc0 == 0xd51b4400;
-        if (vector || vector_memory || fp_status) && !self.fp_enabled() {
+        let uses_fp = vector || vector_memory || fp_status;
+
+        if self.boot.verbose {
+            let counts = &mut self.breakdown;
+            if uses_fp {
+                counts.simd += 1;
+            } else if pauth::matches(w) {
+                counts.auth += 1;
+            } else if atomic::is_atomic(w) {
+                counts.atomics += 1;
+            } else if w & 0x0a000000 == 0x08000000 {
+                counts.memory += 1;
+            } else if w & 0xfe000000 == 0xd4000000 || w & 0xfe000000 == 0xd6000000 {
+                counts.system += 1;
+            } else {
+                counts.scalar += 1;
+            }
+        }
+
+        if uses_fp && !self.fp_enabled() {
             // Linux uses FPEN to lazily switch vector state between tasks.
             self.exception(false, 0x1e000000, self.frame.pc);
             return Ok(false);
         }
 
         match w {
+            _ if w & 0xffdffc1f == 0xd61f0000 => {
+                self.branch_type(w, ram)?;
+                let target = self.read(w >> 5 & 31);
+                if w & (1 << 21) != 0 {
+                    self.write(30, self.frame.pc.wrapping_add(4));
+                }
+                self.frame.pc = target;
+                return Ok(false);
+            }
+            _ if pauth::matches(w) => {
+                if w & 0xfedff800 == 0xd61f0800 {
+                    self.branch_type(w, ram)?;
+                }
+                if self.pauth(w)? {
+                    return Ok(false);
+                }
+            }
             _ if vector => self.simd(w)?,
             0xd4000002 if !self.user() => match self.frame.x[0] as u32 {
                 0x84000008 => return Ok(true),
@@ -495,7 +690,7 @@ impl Vp {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             }
             _ if w & 0xfffff01f == 0xd503201f => {} // architectural hints
-            _ if w & 0xfff80000 == 0xd5080000 => self.sys(w, ram)?,
+            _ if w & 0xfff80000 == 0xd5080000 => return self.sys(w, ram).map(|()| false),
             _ if w & 0xffc00000 == 0xd5000000 => self.register(w)?,
             _ if w & 0x0a000000 == 0x08000000 => {
                 if !self.memory(w, ram, io, poll)? {
@@ -525,7 +720,7 @@ mod tests {
         let err = boot(
             ram,
             Boot {
-                linux: false,
+                target: Target::Check,
                 pc: BASE,
                 arg: 4,
                 verbose: false,
@@ -542,13 +737,7 @@ mod tests {
 
     #[test]
     fn exception_round_trip_preserves_user_state() {
-        let mut vp = Vp::new(Boot {
-            linux: false,
-            pc: BASE,
-            arg: 4,
-            verbose: false,
-        })
-        .unwrap();
+        let mut vp = Vp::for_test(BASE, 4);
         vp.vbar = BASE + 2048;
         vp.frame.x[31] = 0x1000;
         vp.other_sp = 0x2000;

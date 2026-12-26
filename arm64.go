@@ -35,6 +35,14 @@ func runARM64(ctx context.Context, opts options) error {
 		iterations := strconv.Itoa(opts.iterations)
 		message = "Benchmarking ARM64 on OpenVMM (" + iterations + " iterations)"
 		args = append(args, "bench", iterations)
+	case opts.firmware != "":
+		path, err := prepareFirmware(ctx, opts.firmware)
+		if err != nil {
+			return err
+		}
+
+		message = "Probing VMApple firmware on OpenVMM (1 CPU, 4 GiB, read-only disks)"
+		args = append(args, "firmware", path, firmwareDir())
 	case opts.kernel != "":
 		message = "Booting ARM64 Linux on OpenVMM (1 CPU, 512 MiB)"
 		args = append(args, "linux", opts.kernel)

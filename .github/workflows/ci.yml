@@ -240,7 +240,9 @@ jobs:
           expected=${RELEASE_TAG#v}
           test "$("$exe" --version)" = "mago version ${expected:-dev}"
           "$exe" --help
-          "$exe" arm64
+          checks=$("$exe" arm64)
+          echo "$checks"
+          grep -E '^VMApple .+ passed$' <<< "$checks"
           probe=$("$exe" arm64 --bench 1000000)
           echo "$probe"
           grep -E '^registers +.* 163fbc7d9114a9cc$' <<< "$probe"
@@ -321,8 +323,9 @@ jobs:
         run: python guest/test-arm64-linux.py ./mago-windows-amd64.exe guest
       - name: Run the embedded ARM64 checks and benchmarks
         run: |
-          .\mago-windows-amd64.exe arm64
-          if ($LASTEXITCODE -ne 0) { throw 'ARM64 system check failed' }
+          $checks = .\mago-windows-amd64.exe arm64
+          $checks
+          if ($LASTEXITCODE -ne 0 -or !($checks -cmatch '^VMApple .+ passed$')) { throw 'ARM64 system check failed' }
           $probe = .\mago-windows-amd64.exe arm64 --bench 1000000
           $probe
           if ($LASTEXITCODE -ne 0 -or !($probe -cmatch '^registers +.* 163fbc7d9114a9cc$') -or

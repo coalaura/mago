@@ -23,7 +23,7 @@ type options struct {
 	mounts                                                 []mount
 	temporary, license, clt, stdin, force, json, autoLogin bool
 	cpus, memory, disk, iterations                         int
-	user, resolution, macos, kernel, initrd                string
+	user, resolution, macos, kernel, initrd, firmware      string
 	timeout                                                time.Duration
 }
 
@@ -277,7 +277,10 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Collect the artifacts directory into a new .tar file",
 	})
 
-	add("arm64", "Check the ARM64 engine or boot a Linux kernel (experimental)", &cli.StringFlag{
+	add("arm64", "Test ARM64, probe VMApple firmware or boot Linux (experimental)", &cli.StringFlag{
+		Name:  "firmware",
+		Usage: "Probe the VMApple boot ROM (apple or a local raw image path)",
+	}, &cli.StringFlag{
 		Name:  "kernel",
 		Usage: "Boot an uncompressed ARM64 Linux Image",
 	}, &cli.StringFlag{
@@ -302,14 +305,20 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 
 		opts := options{
 			action:     cmd.Name,
+			firmware:   cmd.String("firmware"),
 			kernel:     cmd.String("kernel"),
 			initrd:     cmd.String("initrd"),
 			iterations: cmd.Int("bench"),
 		}
 
 		bench := cmd.IsSet("bench")
+		firmwareSet := cmd.IsSet("firmware")
 
 		switch {
+		case firmwareSet && strings.TrimSpace(opts.firmware) == "":
+			return options{}, errors.New("--firmware requires apple or a raw firmware path")
+		case firmwareSet && (bench || cmd.IsSet("kernel") || cmd.IsSet("initrd")):
+			return options{}, errors.New("--firmware cannot be combined with --kernel, --initrd or --bench")
 		case cmd.IsSet("kernel") && opts.kernel == "":
 			return options{}, errors.New("--kernel requires a Linux Image path")
 		case cmd.IsSet("initrd") && (opts.kernel == "" || opts.initrd == ""):

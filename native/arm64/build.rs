@@ -14,7 +14,9 @@ const GUESTS: [(&str, &str); 6] = [
 ];
 
 fn run(command: &mut Command) {
-    let status = command.status().unwrap_or_else(|err| panic!("{command:?}: {err}"));
+    let status = command
+        .status()
+        .unwrap_or_else(|err| panic!("{command:?}: {err}"));
     assert!(status.success(), "{command:?}");
 }
 
@@ -27,14 +29,21 @@ fn clang() -> Command {
 fn extract(out: &Path, section: &str, name: &str) {
     run(Command::new("objcopy")
         .current_dir(out)
-        .args(["-I", "elf64-little", "-O", "binary", "-j", section, "guest.elf"])
+        .args([
+            "-I",
+            "elf64-little",
+            "-O",
+            "binary",
+            "-j",
+            section,
+            "guest.elf",
+        ])
         .arg(format!("{name}.bin")));
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=probe.S");
     println!("cargo:rerun-if-changed=bench.c");
-    println!("cargo:rerun-if-changed=check.S");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let root = Command::new(env::var_os("RUSTC").unwrap())
@@ -84,16 +93,23 @@ fn main() {
     // All benchmarks link the same greeting at 0x3000.
     extract(&out, ".rodata", "greeting");
 
-    run(clang().args(["check.S", "-o"]).arg(out.join("check.o")));
-    run(Command::new(&linker).current_dir(&out).args([
-        "-flavor",
-        "gnu",
-        "-m",
-        "aarch64elf",
-        "-Ttext=0x40000000",
-        "check.o",
-        "-o",
-        "guest.elf",
-    ]));
-    extract(&out, ".text", "check");
+    for (name, addr) in [("check", "0x40000000"), ("apple", "0x100000")] {
+        println!("cargo:rerun-if-changed={name}.S");
+        run(clang()
+            .arg(format!("{name}.S"))
+            .arg("-o")
+            .arg(out.join("start.o")));
+        run(Command::new(&linker).current_dir(&out).args([
+            "-flavor",
+            "gnu",
+            "-m",
+            "aarch64elf",
+            "--image-base=0",
+            &format!("-Ttext={addr}"),
+            "start.o",
+            "-o",
+            "guest.elf",
+        ]));
+        extract(&out, ".text", name);
+    }
 }

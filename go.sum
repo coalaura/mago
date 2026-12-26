@@ -1,5 +1,7 @@
 github.com/coalaura/plain v1.6.9 h1:UboSIVNL1R/XV8XvzoA/XsPox6wIC8gro1FZzKuuXYY=
 github.com/coalaura/plain v1.6.9/go.mod h1:8RE9XMZjc0DdRt1/coC8bzwSPEeMWMi0fASj6X1pXx8=
+github.com/go-compressions/lzfse v0.6.0 h1:LXo+b8rphmNHldheGCYUTJ/HPcBCwN+dFY96PzOPouc=
+github.com/go-compressions/lzfse v0.6.0/go.mod h1:M5g2n/8PWC9JCyAPpo18Vcue7q3/yVI5b6txizVaHKo=
 github.com/go-filesystems/hfsplus v0.26.0 h1:28kQLrvY8w7PRmASxYtm0ROeirFMD1KKG6cIQ418dIY=
 github.com/go-filesystems/hfsplus v0.26.0/go.mod h1:i1v+AifpejQr6h7k+noessOivKwMt9j2Tm7NLL9+leA=
 github.com/go-filesystems/interface v0.6.0 h1:+7nA5FHgs/B03rZ9p81bkm0+6ew9fEntTFK8L5Uu6pk=

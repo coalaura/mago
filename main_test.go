@@ -27,9 +27,10 @@ type cliCase struct {
 }
 
 type arm64SystemCase struct {
-	args   []string
-	kernel string
-	initrd string
+	args     []string
+	kernel   string
+	initrd   string
+	firmware string
 }
 
 func TestEmbeddedFirmware(t *testing.T) {
@@ -201,19 +202,23 @@ func TestCLI(t *testing.T) {
 
 func TestARM64BenchCLI(t *testing.T) {
 	tests := map[string]int{
-		"arm64 --bench 1000000":           1_000_000,
-		"arm64 --kernel Image --bench 10": 0,
-		"arm64 --initrd initrd":           0,
-		"arm64 --kernel=":                 0,
-		"arm64 --kernel Image --initrd=":  0,
-		"arm64 --bench 1":                 1,
-		"arm64 --bench 100000000":         100_000_000,
-		"arm64 --bench 0":                 0,
-		"arm64 --bench -1":                0,
-		"arm64 --bench 100000001":         0,
-		"arm64 tahoe":                     0,
-		"arm64 -- ./image":                0,
-		"start tahoe --bench 1":           0,
+		"arm64 --bench 1000000":                     1_000_000,
+		"arm64 --kernel Image --bench 10":           0,
+		"arm64 --initrd initrd":                     0,
+		"arm64 --kernel=":                           0,
+		"arm64 --kernel Image --initrd=":            0,
+		"arm64 --bench 1":                           1,
+		"arm64 --bench 100000000":                   100_000_000,
+		"arm64 --bench 0":                           0,
+		"arm64 --bench -1":                          0,
+		"arm64 --bench 100000001":                   0,
+		"arm64 --firmware=":                         0,
+		"arm64 --firmware apple --bench 1":          0,
+		"arm64 --firmware apple --kernel Image":     0,
+		"arm64 --firmware apple --initrd init.cpio": 0,
+		"arm64 tahoe":                               0,
+		"arm64 -- ./image":                          0,
+		"start tahoe --bench 1":                     0,
 	}
 
 	for command, want := range tests {
@@ -244,6 +249,8 @@ func TestARM64BenchCLI(t *testing.T) {
 func TestARM64SystemCLI(t *testing.T) {
 	tests := []arm64SystemCase{
 		{args: []string{"mago", "arm64"}},
+		{args: []string{"mago", "arm64", "--firmware", "apple"}, firmware: "apple"},
+		{args: []string{"mago", "arm64", "--firmware", "my ROM.bin"}, firmware: "my ROM.bin"},
 		{args: []string{"mago", "arm64", "--kernel", "Image"}, kernel: "Image"},
 		{args: []string{"mago", "arm64", "--kernel", "my Image", "--initrd", "init.cpio"}, kernel: "my Image", initrd: "init.cpio"},
 	}
@@ -262,8 +269,8 @@ func TestARM64SystemCLI(t *testing.T) {
 				t.Fatalf("unexpected command: %+v %v", parsed, err)
 			}
 
-			if parsed.kernel != test.kernel || parsed.initrd != test.initrd {
-				t.Fatalf("unexpected kernel or initrd: %+v", parsed)
+			if parsed.kernel != test.kernel || parsed.initrd != test.initrd || parsed.firmware != test.firmware {
+				t.Fatalf("unexpected boot options: %+v", parsed)
 			}
 		})
 	}

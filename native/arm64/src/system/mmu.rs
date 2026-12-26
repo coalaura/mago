@@ -1,7 +1,7 @@
 //! EL1 stage 1 translation for the advertised 48-bit, non-LPA2 machine.
 //! Compute the start level from the number of index bits per descriptor
 //! table. For example, 4 KiB pages with a 48-bit VA need four levels.
-use super::{BASE, is_ram};
+use super::Board;
 use guestmem::GuestMemory;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -30,6 +30,8 @@ impl Fault {
 
 #[derive(Default)]
 pub struct Mmu {
+    pub board: Board,
+    pub pan: bool,
     pub sctlr: u64,
     pub tcr: u64,
     pub ttbr: [u64; 2],
@@ -43,8 +45,20 @@ impl Mmu {
         user: bool,
         access: Access,
     ) -> Result<u64, Fault> {
+        self.resolve(ram, va, user, access).map(|(pa, _)| pa)
+    }
+
+    // GP is a leaf attribute of the virtual mapping, never of the cached
+    // physical code. Two different aliases may have different BTI policy.
+    pub fn resolve(
+        &self,
+        ram: &GuestMemory,
+        va: u64,
+        user: bool,
+        access: Access,
+    ) -> Result<(u64, bool), Fault> {
         if self.sctlr & 1 == 0 {
-            return Ok(va);
+            return Ok((va, false));
         }
 
         let fault = |status| Fault { va, access, status };
@@ -84,12 +98,10 @@ impl Mmu {
             let bits = stride.min(size - span);
             let mask = (1u64 << bits) - 1;
             let ptr = (table & !((mask << 3) | 7)) | (((va >> span) & mask) << 3);
-            if !is_ram(ptr, 8) {
-                return Err(fault(0x14 + level));
-            }
+            let index = self.board.ram(ptr, 8).ok_or_else(|| fault(0x14 + level))?;
 
             let pte = ram
-                .read_plain::<u64>(ptr - BASE)
+                .read_plain::<u64>(index)
                 .map_err(|_| fault(0x14 + level))?;
             let next = pte & 2 != 0;
             let block_allowed = level == 2 || (level == 1 && shift == 12);
@@ -114,9 +126,10 @@ impl Mmu {
             execute_never |= pte >> (if user { 54 } else { 53 }) & 1 != 0;
             execute_never |= !readonly && (self.sctlr & (1 << 19) != 0 || (!user && !no_user));
 
+            let pan_denied = !user && self.pan && !no_user;
             let denied = match access {
-                Access::Read => false,
-                Access::Write => readonly,
+                Access::Read => pan_denied,
+                Access::Write => readonly || pan_denied,
                 Access::Fetch => execute_never,
             };
             if (user && no_user) || denied {
@@ -124,7 +137,7 @@ impl Mmu {
             }
 
             let offset = (1u64 << span) - 1;
-            return Ok((table & !offset) | (va & offset));
+            return Ok(((table & !offset) | (va & offset), pte & (1 << 50) != 0));
         }
         unreachable!()
     }
@@ -133,14 +146,16 @@ impl Mmu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::BASE;
 
     #[test]
     fn four_level_walk_and_permissions() {
         let ram = GuestMemory::allocate(0x8000);
-        let mmu = Mmu {
+        let mut mmu = Mmu {
             sctlr: 1,
             tcr: 16 | (16 << 16) | (2 << 30),
             ttbr: [BASE | (123 << 48), BASE],
+            ..Default::default()
         };
         for n in 0..3 {
             ram.write_plain(n * 4096, &(BASE + (n + 1) * 4096 + 3))
@@ -171,5 +186,20 @@ mod tests {
         assert!(mmu.walk(&ram, 0x1000, true, Access::Fetch).is_err());
         assert!(mmu.walk(&ram, 0x1000, false, Access::Write).is_err());
         assert!(mmu.walk(&ram, 0x2000, false, Access::Read).is_err());
+        mmu.pan = true;
+        ram.write_plain(0x3008, &(leaf | 0x40)).unwrap();
+        assert_eq!(
+            mmu.walk(&ram, 0x1000, false, Access::Read)
+                .unwrap_err()
+                .status,
+            15
+        );
+        assert!(mmu.walk(&ram, 0x1000, false, Access::Write).is_err());
+        assert!(mmu.walk(&ram, 0x1000, true, Access::Write).is_ok());
+        ram.write_plain(0x3008, &(leaf | (1 << 50))).unwrap();
+        assert_eq!(
+            mmu.resolve(&ram, 0x1000, false, Access::Fetch).unwrap(),
+            (BASE + 0x4000, true)
+        );
     }
 }

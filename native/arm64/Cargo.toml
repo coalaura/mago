@@ -18,6 +18,7 @@ memory_range.workspace = true
 pal_async.workspace = true
 serial_core.workspace = true
 serial_pl011.workspace = true
+sparse_mmap.workspace = true
 state_unit.workspace = true
 virt.workspace = true
 virt_support_gic.workspace = true
