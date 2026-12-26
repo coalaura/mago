@@ -50,6 +50,7 @@ const DIT: u64 = 1 << 24;
 const FIQ: u64 = 1 << 6;
 const IRQ: u64 = 1 << 7;
 const QUANTUM: u64 = 4096;
+const WFI: u32 = 0xd503207f;
 
 enum Target {
     Check,
@@ -169,6 +170,7 @@ pub struct Vp {
     far: u64,
     exclusive: Option<(u64, usize)>,
     instructions: u64,
+    idle_ticks: u64,
     entries: u64,
     assists: u64,
     breakdown: AssistCounts,
@@ -238,6 +240,7 @@ impl Vp {
             far: 0,
             exclusive: None,
             instructions: 0,
+            idle_ticks: 0,
             entries: 0,
             assists: 0,
             breakdown: AssistCounts::default(),
@@ -297,7 +300,7 @@ impl Vp {
         if let Target::Xnu(dev) = &self.boot.target {
             ensure!(
                 dev.config_read && apple::booted(&serial),
-                "restore boot ended before launchd created its system domain"
+                "restore boot ended without the expected restored_external readiness sequence"
             );
             ensure!(
                 dev.user_calls >= 2
@@ -306,6 +309,7 @@ impl Vp {
                     && self.mmu.tcr >> 14 & 3 == 2,
                 "missing EL0 syscall activity or unexpected XNU translation state"
             );
+            dev.finish_restore()?;
             if self.boot.verbose {
                 eprintln!("VMApple | {} Darwin SVCs from EL0", dev.user_calls);
             }
@@ -417,6 +421,13 @@ impl Vp {
     }
 
     fn ticks(&self) -> u64 {
+        // XNU charges guest processes for time spent compiling code on the
+        // host if the generic timer follows wall time. Use 10 instructions
+        // per 24 MHz tick for this isolated single-VP boot. The supervisor
+        // and the boot watchdog still use the host monotonic clock.
+        if matches!(self.boot.target, Target::Xnu(_)) {
+            return self.idle_ticks.saturating_add(self.instructions / 10);
+        }
         (self.start.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64
     }
 
@@ -484,6 +495,14 @@ impl Vp {
                 break;
             }
 
+            if matches!(self.boot.target, Target::Xnu(_)) {
+                self.idle_ticks = self
+                    .idle_ticks
+                    .checked_add(delta)
+                    .context("VMApple timer overflow")?;
+                poll();
+                break;
+            }
             let nanos = delta.min(UART_POLL_TICKS) * 1_000_000_000 / HZ;
             std::thread::sleep(Duration::from_nanos(nanos));
             poll();
@@ -530,6 +549,7 @@ impl Vp {
         poll: &mut impl FnMut(),
     ) -> Result<()> {
         let mut progress = Instant::now();
+        let mut irq_poll = 0;
 
         loop {
             if let Target::Apple(dev) = &self.boot.target {
@@ -554,15 +574,21 @@ impl Vp {
                     "firmware probe timed out before completing the storage probe"
                 );
             }
-            if let Target::Xnu(dev) = &self.boot.target {
-                if dev.system_domain.load(Ordering::Relaxed) {
-                    return Ok(());
+            if let Target::Xnu(dev) = &mut self.boot.target {
+                if self.entries.is_multiple_of(256) && dev.restore_waiting.load(Ordering::Relaxed) {
+                    // Posting the first USB read can complete guest descriptors
+                    // outside an MMIO instruction. Recheck interrupts after DMA.
+                    if dev.service_restore(ram, &mut self.cache, &self.gic.dist)? {
+                        return Ok(());
+                    }
+                    self.exclusive = None;
+                    irq_poll = 0;
                 }
                 if self.entries.is_multiple_of(4096) {
                     ensure!(
                         self.instructions < 25_000_000_000
                             && self.start.elapsed() < apple::RESTORE_TIMEOUT,
-                        "restore boot timed out waiting for launchd"
+                        "restore boot timed out waiting for restored_external QueryType"
                     );
                 }
             }
@@ -592,8 +618,18 @@ impl Vp {
                 !matches!(self.boot.target, Target::Check) || self.entries < 500_000,
                 "guest self-test stalled"
             );
-            if self.take_interrupt() {
-                continue;
+            // Linked blocks already run for up to QUANTUM instructions.
+            // Avoid taking the GIC locks on every assisted instruction in
+            // XNU. Recheck on interrupt-mask changes, WFI and device I/O.
+            if self.instructions >= irq_poll
+                && (self.pstate & IRQ == 0 || self.gic.group0 && self.pstate & FIQ == 0)
+            {
+                if self.take_interrupt() {
+                    continue;
+                }
+                if matches!(self.boot.target, Target::Xnu(_)) {
+                    irq_poll = self.instructions + 256;
+                }
             }
 
             if self.mmu.board.apple && self.pstate & BTYPE != 0 && !self.landing(ram)? {
@@ -612,9 +648,15 @@ impl Vp {
             self.instructions += QUANTUM - self.frame.remaining;
             if let Stop::Assist(word) = stop {
                 self.assists += 1;
+                let old_mask = self.pstate & (IRQ | FIQ);
+                let prev_mmio = self.mmio;
                 let powered_off = self
                     .assist(word, ram, io, poll)
                     .with_context(|| format!("instruction {word:#010x}"))?;
+                let mask_changed = self.pstate & (IRQ | FIQ) != old_mask;
+                if word == WFI || mask_changed || self.mmio != prev_mmio {
+                    irq_poll = 0;
+                }
                 if powered_off {
                     return Ok(());
                 }
@@ -734,7 +776,16 @@ impl Vp {
                 );
                 return Ok(false);
             }
-            0xd503207f => self.wait(poll)?,
+            _ if w & 0xffe0001f == 0xd4200000 && self.user() => {
+                // EL0 BRK is a synchronous exception at the faulting PC.
+                self.exception(
+                    false,
+                    0xf2000000 | u64::from(w >> 5 & 0xffff),
+                    self.frame.pc,
+                );
+                return Ok(false);
+            }
+            WFI => self.wait(poll)?,
             _ if w & 0xfffff0ff == 0xd503305f => self.exclusive = None,
             _ if matches!(w & 0xfffff0ff, 0xd503309f | 0xd50330bf) || w == 0xd5033fdf => {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);

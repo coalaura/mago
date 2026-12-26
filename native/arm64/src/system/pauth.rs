@@ -101,7 +101,7 @@ pub(super) fn matches(w: u32) -> bool {
 
 // Tight kernel loops repeatedly sign and verify the same return addresses.
 // Tag by all inputs, including both halves of the active guest key.
-const INDEX_BITS: u32 = 12;
+const INDEX_BITS: u32 = 15;
 type Entry = ([u64; 4], u64);
 pub(super) struct Memo(Box<[Option<Entry>]>);
 
@@ -129,6 +129,10 @@ impl Memo {
 }
 
 impl Vp {
+    pub(super) fn authenticated_base(&mut self, address: u64, key_b: bool) -> u64 {
+        self.pointer(address, 0, 2 + usize::from(key_b), Action::Authenticate)
+    }
+
     fn pointer(&mut self, p: u64, modifier: u64, key: usize, action: Action) -> u64 {
         let enabled = self.mmu.sctlr & (1 << [31, 30, 27, 13][key]) != 0;
         if !enabled && !matches!(action, Action::Strip) {

@@ -45,8 +45,19 @@ func runARM64(ctx context.Context, opts options) error {
 			return err
 		}
 
-		message = "Starting macOS restore userspace on OpenVMM (direct kernel entry, 1 CPU, 4 GiB, no installation)"
-		args = append(args, "restore", dir)
+		machine, err := openRestoreMachine()
+		if err != nil {
+			return err
+		}
+
+		defer machine.Close()
+
+		if !quiet {
+			log.Subf("Private restore disks in %s (64 GiB sparse system, 32 MiB AUX)\n", machine.dir)
+		}
+
+		message = "Starting macOS restore on OpenVMM (direct kernel entry, 1 CPU, 4 GiB, no installation)"
+		args = append(args, "restore", dir, machine.dir)
 	case opts.firmware != "":
 		path, err := prepareFirmware(ctx, opts.firmware)
 		if err != nil {
@@ -71,8 +82,8 @@ func runARM64(ctx context.Context, opts options) error {
 		limit := 2 * time.Minute
 
 		if opts.restore != "" {
-			// Give the engine time to report its own ten-minute boot timeout.
-			limit = 11 * time.Minute
+			// Give the engine time to report its own twenty-minute boot timeout.
+			limit = 21 * time.Minute
 		}
 
 		var cancel context.CancelFunc

@@ -33,7 +33,7 @@ impl Vp {
         }
 
         Ok(Console::capture(match &self.boot.target {
-            Target::Xnu(dev) => Some(dev.system_domain.clone()),
+            Target::Xnu(dev) => Some(dev.restore_waiting.clone()),
             _ => None,
         }))
     }
@@ -46,7 +46,7 @@ impl Vp {
 
 pub struct Console {
     pub bytes: Vec<u8>,
-    system_domain: Option<Arc<AtomicBool>>,
+    restore_waiting: Option<Arc<AtomicBool>>,
     input: Option<mpsc::Receiver<u8>>,
 }
 
@@ -64,22 +64,22 @@ fn read_stdin(sender: mpsc::SyncSender<u8>) {
 }
 
 impl Console {
-    pub fn capture(system_domain: Option<Arc<AtomicBool>>) -> Self {
-        let capacity = if system_domain.is_some() {
+    pub fn capture(restore_waiting: Option<Arc<AtomicBool>>) -> Self {
+        let capacity = if restore_waiting.is_some() {
             RESTORE_LIMIT
         } else {
             crate::GREETING.len()
         };
         Self {
             bytes: Vec::with_capacity(capacity),
-            system_domain,
+            restore_waiting,
             input: None,
         }
     }
 
     fn capture_output(&mut self, data: &[u8]) -> io::Result<()> {
         let start = self.bytes.len();
-        let Some(done) = &self.system_domain else {
+        let Some(done) = &self.restore_waiting else {
             let remaining = CAPTURE_LIMIT.saturating_sub(start);
             self.bytes
                 .extend_from_slice(&data[..data.len().min(remaining)]);
@@ -101,7 +101,7 @@ impl Console {
                 .rsplit(|&byte| byte == b'\n')
                 .next()
                 .unwrap_or_default();
-            if std::str::from_utf8(line).is_ok_and(apple::system_created) {
+            if std::str::from_utf8(line).is_ok_and(apple::waiting_for_host) {
                 done.store(true, Ordering::Relaxed);
                 break;
             }
@@ -117,7 +117,7 @@ impl Console {
 
         Ok(Self {
             bytes: Vec::new(),
-            system_domain: None,
+            restore_waiting: None,
             input: Some(receiver),
         })
     }
@@ -142,7 +142,7 @@ impl Read for Console {
 
 impl Write for Console {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.system_domain.is_some() || self.input.is_some() {
+        if self.restore_waiting.is_some() || self.input.is_some() {
             let mut out = io::stdout().lock();
             for &byte in data {
                 if matches!(byte, b'\n' | b'\r' | b'\t' | 32..=126) {
@@ -171,15 +171,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restore_waits_for_a_complete_system_domain_line() {
+    fn restore_waits_for_a_complete_host_prompt() {
         let done = Arc::new(AtomicBool::new(false));
         let mut console = Console::capture(Some(done.clone()));
         console.capture_output(b"boot\ncom.apple.xpc.").unwrap();
         console
-            .capture_output(b"launchd|time (system) <Notice>: created\r")
+            .capture_output(b"launchd|time (system) <Notice>: created\ncom.apple.xpc.launchd|time (pid/12 [restored_extern]) <Notice>: created\r")
             .unwrap();
         assert!(!done.load(Ordering::Relaxed));
 
+        console
+            .capture_output(
+                b"\nwaiting for host to trigger start of restore [timeout of 120 seconds]\r",
+            )
+            .unwrap();
+        assert!(!done.load(Ordering::Relaxed));
         console.capture_output(b"\nnext line\n").unwrap();
         assert!(done.load(Ordering::Relaxed));
         console.bytes.resize(RESTORE_LIMIT, 0);

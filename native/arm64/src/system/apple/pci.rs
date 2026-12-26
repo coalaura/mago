@@ -1,0 +1,411 @@
+//! Modern VirtIO PCI transport on the VMApple root complex. Bus 0 only,
+//! one 64-bit BAR per endpoint, wired INTx, no host PCI access.
+use super::{
+    block::Disk,
+    queue::{Dma, MAX_QUEUE, Queue},
+};
+use anyhow::{Context, Result, ensure};
+use std::path::Path;
+use virt_support_gic::Distributor;
+
+pub(super) const ECAM: u64 = 0x4000_0000;
+pub(super) const PCI_SIZE: usize = 0x2fff_0000;
+const WINDOW: u64 = 0x5000_0000;
+const BAR_MASK: u64 = !0x3fff;
+const VERSION_1: u64 = 1 << 32;
+const DRIVER_OK: u8 = 4;
+const FEATURES_OK: u8 = 8;
+const FAILED: u8 = 128;
+const USB_SLOT: usize = 3;
+
+pub(super) struct Bus {
+    functions: [Function; 3],
+}
+
+impl Bus {
+    pub fn open(dir: &Path, verbose: bool) -> Result<Self> {
+        Ok(Self {
+            functions: [
+                Function::new(Some(Disk::open(dir, 1, verbose)?), verbose),
+                Function::new(Some(Disk::open(dir, 0, verbose)?), verbose),
+                Function::new(None, verbose),
+            ],
+        })
+    }
+
+    pub fn access(
+        &mut self,
+        dma: &mut Dma<'_>,
+        dist: &Distributor,
+        pa: u64,
+        bytes: &mut [u8],
+        load: bool,
+    ) -> Result<()> {
+        ensure!(
+            pa >= ECAM && super::platform::handles(pa, bytes.len()),
+            "invalid VMApple PCI access at {pa:#x}"
+        );
+        if load {
+            bytes.fill(0xff);
+        }
+        let slot = if pa < WINDOW {
+            let devfn = (pa - ECAM) >> 12;
+            if devfn == 0 && load {
+                let mut bridge = [0u8; 4096];
+                bridge[..4].copy_from_slice(&0x00081b36u32.to_le_bytes());
+                bridge[11] = 6;
+                bridge[44..48].copy_from_slice(&0x11001af4u32.to_le_bytes());
+                let off = (pa & 4095) as usize;
+                bytes.copy_from_slice(&bridge[off..off + bytes.len()]);
+            }
+            if devfn == 0 || devfn & 7 != 0 {
+                return Ok(());
+            }
+            let slot = (devfn >> 3) as usize;
+            let Some(func) = self.functions.get_mut(slot - 1) else {
+                return Ok(());
+            };
+            func.config((pa & 4095) as usize, bytes, load);
+            slot
+        } else {
+            let Some((index, func)) = self
+                .functions
+                .iter_mut()
+                .enumerate()
+                .find(|(_, f)| f.command & 2 != 0 && f.bar == pa & BAR_MASK)
+            else {
+                return Ok(());
+            };
+            func.mmio(dma, (pa & !BAR_MASK) as usize, bytes, load)
+                .with_context(|| format!("VMApple PCI slot {} at {pa:#x}", index + 1))?;
+            index + 1
+        };
+        self.functions[slot - 1].update_irq(dist, slot);
+        Ok(())
+    }
+
+    pub fn nvram(&mut self, data: &mut [u8]) -> Result<()> {
+        self.functions[0]
+            .disk
+            .as_mut()
+            .context("missing VMApple AUX")?
+            .read_nvram(data)
+    }
+
+    pub fn query(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
+        let controller = &mut self.functions[USB_SLOT - 1];
+        if controller.usb.query() {
+            ensure!(controller.ready(), "USB controller offline");
+            controller.service(dma)?;
+            controller.update_irq(dist, USB_SLOT);
+        }
+        Ok(controller.usb.reply().is_some())
+    }
+
+    pub fn finish(&self, identity: u64) -> Result<()> {
+        let reply = self.functions[USB_SLOT - 1]
+            .usb
+            .reply()
+            .context("restore service did not answer QueryType")?;
+        ensure!(
+            reply.serial == super::serial_number(identity),
+            "restore service returned a different machine identity"
+        );
+        println!(
+            "VMApple | com.apple.mobile.restored, protocol {} (USBMux v2)",
+            reply.version
+        );
+        for dev in &self.functions {
+            if let Some(disk) = &dev.disk {
+                disk.flush()?;
+                if dev.verbose {
+                    eprintln!(
+                        "VMApple | {} reads={} writes={}",
+                        disk.name, disk.reads, disk.writes
+                    );
+                }
+                ensure!(disk.reads > 0, "{} never read by the guest", disk.name);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Function {
+    command: u16,
+    bar: u64,
+    line: u8,
+    pending: bool,
+    device_sel: u32,
+    driver_sel: u32,
+    driver_features: u64,
+    status: u8,
+    selected: u16,
+    queues: Vec<Queue>,
+    disk: Option<Disk>,
+    verbose: bool,
+    usb: super::usb::Usb,
+}
+
+impl Function {
+    fn new(disk: Option<Disk>, verbose: bool) -> Self {
+        let queue_count = if disk.is_some() { 1 } else { 2 };
+        Self {
+            command: 0,
+            bar: 0,
+            line: 0,
+            pending: false,
+            device_sel: 0,
+            driver_sel: 0,
+            driver_features: 0,
+            status: 0,
+            selected: 0,
+            queues: (0..queue_count).map(|_| Queue::new()).collect(),
+            disk,
+            verbose,
+            usb: Default::default(),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        let required = DRIVER_OK | FEATURES_OK;
+        self.command & 4 != 0 && self.status & (required | FAILED) == required
+    }
+
+    fn update_irq(&self, dist: &Distributor, slot: usize) {
+        dist.set_spi_irq(64 + slot as u32, self.pending && self.command & 0x400 == 0);
+    }
+
+    fn config(&mut self, off: usize, data: &mut [u8], read: bool) {
+        if off >= 256 {
+            if read {
+                data.fill(0);
+            }
+            return;
+        }
+        let block = self.disk.is_some();
+        let mut b = [0u8; 256];
+        b[0..4].copy_from_slice(&(if block { 0x1a00106bu32 } else { 0x1a01106b }).to_le_bytes());
+        b[4..6].copy_from_slice(&self.command.to_le_bytes());
+        b[6] = 0x10 | u8::from(self.pending) << 3;
+        b[8..12].copy_from_slice(&(if block { 0x01000001u32 } else { 0x0c03fe01 }).to_le_bytes());
+        b[32..40].copy_from_slice(&(self.bar | 4).to_le_bytes());
+        b[44..48].copy_from_slice(&(if block { 0x00021af4u32 } else { 0x1a01106b }).to_le_bytes());
+        b[52] = 0x40;
+        b[60] = self.line;
+        b[61] = 1;
+        for (start, kind, next, len) in [
+            (0x40, 1, 0x50, 56u32),
+            (0x50, 3, 0x60, 1),
+            (0x60, 4, 0x70, 96),
+            (0x70, 2, if block { 0x88 } else { 0 }, 8),
+        ] {
+            b[start..start + 5].copy_from_slice(&[
+                9,
+                next,
+                if kind == 2 { 20 } else { 16 },
+                kind,
+                4,
+            ]);
+            let offset = ((start - 0x40) as u32) << 8;
+            b[start + 8..start + 12].copy_from_slice(&offset.to_le_bytes());
+            b[start + 12..start + 16].copy_from_slice(&len.to_le_bytes());
+        }
+        b[0x80] = 4;
+        if block {
+            // Vendor data bit 0 describes a plain (non-inline-encrypted) image.
+            b[0x88..0x8f].copy_from_slice(&[9, 0, 14, 9, 0x6b, 0x10, 1]);
+        }
+        if read {
+            data.copy_from_slice(&b[off..off + data.len()]);
+        } else {
+            b[off..off + data.len()].copy_from_slice(data);
+            self.command = u16::from_le_bytes([b[4], b[5]]) & 0x407;
+            self.bar = u64::from_le_bytes(b[32..40].try_into().unwrap()) & BAR_MASK;
+            self.line = b[60];
+        }
+    }
+
+    fn features(&self) -> u64 {
+        VERSION_1
+            | if self.disk.is_some() {
+                (1 << 2) | (1 << 6) | (1 << 9)
+            } else {
+                0
+            }
+    }
+
+    fn mmio(&mut self, dma: &mut Dma<'_>, off: usize, data: &mut [u8], read: bool) -> Result<()> {
+        if read {
+            data.fill(0);
+            match off {
+                0..56 => {
+                    let mut b = [0u8; 56];
+                    b[0..4].copy_from_slice(&self.device_sel.to_le_bytes());
+                    b[4..8].copy_from_slice(&feature_word(self.features(), self.device_sel));
+                    b[8..12].copy_from_slice(&self.driver_sel.to_le_bytes());
+                    b[12..16].copy_from_slice(&feature_word(self.driver_features, self.driver_sel));
+                    b[16..18].fill(0xff);
+                    b[18] = self.queues.len() as u8;
+                    b[20] = self.status;
+                    b[22..24].copy_from_slice(&self.selected.to_le_bytes());
+                    b[26..28].fill(0xff);
+                    if let Some(q) = self.queues.get(self.selected as usize) {
+                        b[24..26].copy_from_slice(&q.size.to_le_bytes());
+                        b[28] = u8::from(q.enabled);
+                        b[30..32].copy_from_slice(&self.selected.to_le_bytes());
+                        b[32..40].copy_from_slice(&q.desc.to_le_bytes());
+                        b[40..48].copy_from_slice(&q.avail.to_le_bytes());
+                        b[48..56].copy_from_slice(&q.used.to_le_bytes());
+                    }
+                    data.copy_from_slice(&b[off..off + data.len()]);
+                }
+                0x1000 => data[0] = u8::from(std::mem::take(&mut self.pending)),
+                0x2000..0x2060 => {
+                    if let Some(disk) = &self.disk {
+                        let start = off - 0x2000;
+                        data.copy_from_slice(&disk.config[start..start + data.len()]);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        let mut buf = [0; 8];
+        buf[..data.len()].copy_from_slice(data);
+        let value = u64::from_le_bytes(buf);
+        let driver_was_ready = self.status & DRIVER_OK != 0;
+        match off {
+            0 => self.device_sel = value as u32,
+            8 => self.driver_sel = value as u32,
+            12 if self.driver_sel < 2 => {
+                let shift = self.driver_sel * 32;
+                self.driver_features = (self.driver_features & !(0xffffffffu64 << shift))
+                    | ((value & 0xffffffff) << shift);
+            }
+            20 => {
+                self.status = value as u8;
+                if self.status == 0 {
+                    self.pending = false;
+                    self.device_sel = 0;
+                    self.driver_sel = 0;
+                    self.driver_features = 0;
+                    self.selected = 0;
+                    self.queues.fill_with(Queue::new);
+                    self.usb = Default::default();
+                } else if self.driver_features & !self.features() != 0
+                    || self.driver_features & VERSION_1 == 0
+                {
+                    self.status &= !(DRIVER_OK | FEATURES_OK);
+                }
+                if !driver_was_ready && self.status & DRIVER_OK != 0 {
+                    if self.disk.is_none() {
+                        self.usb.start();
+                    }
+                    if self.verbose {
+                        let name = self.disk.as_ref().map_or("USB", |disk| disk.name);
+                        eprintln!("VMApple | {name} driver ready, BAR={:#x}", self.bar);
+                    }
+                }
+            }
+            22 => self.selected = value as u16,
+            24..56 => {
+                if let Some(q) = self.queues.get_mut(self.selected as usize)
+                    && !q.enabled
+                {
+                    match off {
+                        24 => {
+                            ensure!(
+                                value.is_power_of_two() && value <= u64::from(MAX_QUEUE),
+                                "invalid VirtIO queue depth"
+                            );
+                            q.size = value as u16;
+                        }
+                        28 => q.enabled = value & 1 != 0,
+                        32..56 => {
+                            let field = match off {
+                                32..40 => &mut q.desc,
+                                40..48 => &mut q.avail,
+                                _ => &mut q.used,
+                            };
+                            let mut bytes = field.to_le_bytes();
+                            let start = off % 8;
+                            bytes[start..start + data.len()].copy_from_slice(data);
+                            *field = u64::from_le_bytes(bytes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.ready() && (!driver_was_ready || matches!(off, 0x3000 | 0x3004)) {
+            self.service(dma)?;
+        }
+        Ok(())
+    }
+
+    fn service(&mut self, dma: &mut Dma<'_>) -> Result<()> {
+        if let Some(disk) = &mut self.disk {
+            self.pending |= self.queues[0].drain(dma, |dma, c| disk.request(dma, c).map(Some))?;
+        } else {
+            self.pending |= self.queues[1].drain(dma, |dma, c| {
+                let reply = c.read(dma)?;
+                self.usb.response(&reply, self.verbose)?;
+                Ok(Some(0))
+            })?;
+            self.pending |= self.queues[0].drain(dma, |dma, c| {
+                let Some(req) = self.usb.next() else {
+                    return Ok(None);
+                };
+                Ok(Some(c.write(dma, &req)?))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn feature_word(features: u64, index: u32) -> [u8; 4] {
+    if index < 2 {
+        ((features >> (index * 32)) as u32).to_le_bytes()
+    } else {
+        [0; 4]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Cache, Devices};
+    use super::*;
+
+    #[test]
+    fn bar_sizing_status_negotiation_and_interrupt_ack() {
+        let dev = Devices::new(1 << 20, 7, false);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        let mut dma = Dma {
+            board: dev.board,
+            ram: &ram,
+            cache: &mut Cache::default(),
+        };
+        let mut f = Function::new(None, false);
+        f.config(32, &mut [255; 8], false);
+        let mut bar = [0; 8];
+        f.config(32, &mut bar, true);
+        assert_eq!(u64::from_le_bytes(bar), BAR_MASK | 4);
+        f.mmio(&mut dma, 20, &mut [11], false).unwrap();
+        assert_eq!(f.status, 3);
+        f.mmio(&mut dma, 8, &mut [1], false).unwrap();
+        f.mmio(&mut dma, 12, &mut [1], false).unwrap();
+        f.mmio(&mut dma, 20, &mut [11], false).unwrap();
+        assert_eq!(f.status, 11);
+        f.pending = true;
+        for expected in [1, 0] {
+            let mut isr = [0];
+            f.mmio(&mut dma, 0x1000, &mut isr, true).unwrap();
+            assert_eq!(isr, [expected]);
+        }
+        f.mmio(&mut dma, 20, &mut [0], false).unwrap();
+        assert_eq!(f.driver_features, 0);
+        assert!(f.mmio(&mut dma, 24, &mut [7], false).is_err());
+    }
+}

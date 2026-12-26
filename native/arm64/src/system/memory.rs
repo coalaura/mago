@@ -16,6 +16,10 @@ struct Transfer {
     exclusive: bool,
 }
 
+fn authenticated_load(w: u32) -> bool {
+    w & 0xff200400 == 0xf8200400
+}
+
 fn replicate(w: u32) -> bool {
     w & 0xbffff000 == 0x0d40c000 // LD1R
 }
@@ -87,10 +91,31 @@ fn simd_memory(word: u32) -> Result<Memory> {
 }
 
 impl Vp {
-    fn transfer(&self, w: u32) -> Result<Option<Transfer>> {
+    fn transfer(&mut self, w: u32) -> Result<Option<Transfer>> {
         let rn = (w >> 5 & 31) as usize;
         let base = self.frame.x[rn];
 
+        // LDRAA/LDRAB authenticate the base before adding a signed, scaled
+        // offset. Commit the authenticated address only after a successful load.
+        if authenticated_load(w) {
+            let update = w & 0x800 != 0;
+            ensure!(
+                !update || rn == 31 || rn != (w & 31) as usize,
+                "overlapping LDRA writeback"
+            );
+            let address = self.authenticated_base(base, w & (1 << 23) != 0);
+            let imm = ((w >> 12) & 511) as i64 - i64::from((w >> 22) & 1) * 512;
+            return Ok(Some(Transfer {
+                va: address.wrapping_add_signed(imm * 8),
+                len: 8,
+                load: true,
+                signed: false,
+                wide: true,
+                pair: None,
+                writeback: 0,
+                exclusive: false,
+            }));
+        }
         let structure_transfer = |len, writeback| Transfer {
             va: base,
             len,
@@ -408,7 +433,9 @@ impl Vp {
             self.write(w >> 16 & 31, 0);
         }
 
-        if transfer.writeback != 0 {
+        if authenticated_load(w) && w & 0x800 != 0 {
+            self.frame.x[(w >> 5 & 31) as usize] = transfer.va;
+        } else if transfer.writeback != 0 {
             let base = &mut self.frame.x[(w >> 5 & 31) as usize];
             *base = base.wrapping_add_signed(transfer.writeback as i64);
         }
@@ -487,6 +514,18 @@ impl Vp {
 mod tests {
     use super::*;
     use crate::system::BASE;
+
+    #[test]
+    fn authenticated_load_signed_offsets_and_overlap() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.frame.x[9] = BASE + 4096;
+        let load = vp.transfer(0xf8205d2a).unwrap().unwrap(); // ldraa x10,[x9,#40]!
+        assert!(load.load && load.wide);
+        assert_eq!(load.va, BASE + 4096 + 40);
+        assert_eq!(vp.frame.x[9], BASE + 4096);
+        assert_eq!(vp.transfer(0xf8e0052a).unwrap().unwrap().va, BASE);
+        assert!(vp.transfer(0xf8205d29).is_err());
+    }
 
     #[test]
     fn structure_lanes_and_interleaving() {

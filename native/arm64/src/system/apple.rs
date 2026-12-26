@@ -1,7 +1,12 @@
 //! VMApple v2. The firmware probe stops after scanning AUX and USB.
 //! The separate restore path starts XNU directly with an in-memory root.
+mod block;
 mod engine;
+mod mux;
+mod pci;
 pub(super) mod platform;
+mod queue;
+mod usb;
 mod xnu;
 
 use super::{
@@ -20,10 +25,10 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 pub use xnu::xnu;
-pub(super) use xnu::{booted, system_created};
+pub(super) use xnu::{booted, waiting_for_host};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
-pub(super) const RESTORE_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const RESTORE_TIMEOUT: Duration = Duration::from_secs(1200);
 const RAM: usize = 4 << 30;
 const AUX_SIZE: u64 = 32 << 20;
 const ROOT_SIZE: u64 = 64 << 30;
@@ -31,6 +36,8 @@ const DISKS: [(&str, u64); 2] = [("root.img", ROOT_SIZE), ("aux.img", AUX_SIZE)]
 const SECTOR_SIZE: u64 = 512;
 const MAX_REQUEST: usize = 8 << 20;
 const MAX_PAC_CONTEXTS: usize = 16_384;
+const REGION: &str = "D/A";
+const MODEL_NUMBER: &str = "VM0001";
 
 pub(super) struct Devices {
     pub board: Board,
@@ -39,7 +46,7 @@ pub(super) struct Devices {
     disks: [Option<File>; DISKS.len()],
     buffer: Vec<u8>,
     verbose: bool,
-    pub(super) system_domain: Arc<AtomicBool>,
+    pub(super) restore_waiting: Arc<AtomicBool>,
     pub(super) user_calls: u64,
     pub(super) config_read: bool,
     reads: u64,
@@ -113,7 +120,52 @@ impl Vp {
     }
 }
 
+// Guest DMA may modify pages that already have translations. Invalidate
+// every affected physical page before the next dispatch.
+fn store(ram: &GuestMemory, cache: &mut Cache, dst: u64, offset: u64, bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    for page in dst / PAGE..=(dst + bytes.len() as u64 - 1) / PAGE {
+        cache.written(page * PAGE);
+    }
+    ram.write_at(offset, bytes)?;
+    Ok(())
+}
+
+// A local VM identity. Both the configuration device and the direct
+// kernel handoff must describe the same machine across restore boots.
+fn serial_number(id: u64) -> String {
+    format!("VM{:010X}", id & 0xffffffffff)
+}
+
 impl Devices {
+    pub(super) fn service_restore(
+        &mut self,
+        ram: &GuestMemory,
+        cache: &mut Cache,
+        dist: &virt_support_gic::Distributor,
+    ) -> Result<bool> {
+        let mut dma = queue::Dma {
+            board: self.board,
+            ram,
+            cache,
+        };
+        self.platform
+            .bus
+            .as_mut()
+            .context("missing PCI bus")?
+            .query(&mut dma, dist)
+    }
+
+    pub(super) fn finish_restore(&self) -> Result<()> {
+        self.platform
+            .bus
+            .as_ref()
+            .context("missing VMApple storage")?
+            .finish(self.identity)
+    }
+
     fn keys(&mut self, group: u32, id: u64) -> Result<[u64; 4]> {
         if let Some(keys) = self.contexts.get(&(group, id)) {
             return Ok(*keys);
@@ -146,7 +198,7 @@ impl Devices {
             disks: [None, None],
             buffer: Vec::new(),
             verbose,
-            system_domain: Arc::default(),
+            restore_waiting: Arc::default(),
             user_calls: 0,
             config_read: false,
             reads: 0,
@@ -204,11 +256,11 @@ impl Devices {
         cfg[24..32].copy_from_slice(&self.identity.to_le_bytes());
         cfg[32..40].copy_from_slice(&(self.board.size as u64).to_le_bytes());
         getrandom::fill(&mut cfg[56..60]).map_err(|e| anyhow::anyhow!("VMApple seed: {e}"))?;
-        let serial = format!("VM{:010X}", self.identity & 0xffffffffff);
+        let serial = serial_number(self.identity);
         for (offset, value) in [
             (0x500, serial.as_str()),
-            (0x520, "D/A"),
-            (0x540, "VM0001"),
+            (0x520, REGION),
+            (0x540, MODEL_NUMBER),
             (0x584, "Apple M1 (Virtual)"),
         ] {
             cfg[offset..offset + value.len()].copy_from_slice(value.as_bytes());
@@ -353,12 +405,7 @@ impl Devices {
     }
 }
 
-pub fn firmware(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
-    let mut rom = Vec::new();
-    File::open(path)
-        .with_context(|| path.display().to_string())?
-        .take(ROM_SIZE as u64 + 1)
-        .read_to_end(&mut rom)?;
+fn read_identity(dir: &Path) -> Result<u64> {
     let mut identity = String::with_capacity(18);
     File::open(dir.join("ecid"))?
         .take(18)
@@ -368,7 +415,17 @@ pub fn firmware(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
         identity.len() == 16 && identity.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "invalid VMApple ECID"
     );
-    let mut devices = Devices::new(RAM, u64::from_str_radix(identity, 16)?, verbose);
+    Ok(u64::from_str_radix(identity, 16)?)
+}
+
+pub fn firmware(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
+    let mut rom = Vec::new();
+    File::open(path)
+        .with_context(|| path.display().to_string())?
+        .take(ROM_SIZE as u64 + 1)
+        .read_to_end(&mut rom)?;
+    let identity = read_identity(dir)?;
+    let mut devices = Devices::new(RAM, identity, verbose);
 
     for (index, (name, size)) in DISKS.into_iter().enumerate() {
         let path = dir.join(name);

@@ -173,13 +173,14 @@ impl Cache {
             return Ok(Stop::Fault(Fault::external(pc, Access::Fetch)));
         };
         let page = pa / PAGE;
-        if self.resident >= LIMIT {
+        let limit = if mmu.board.apple { 4 * LIMIT } else { LIMIT };
+        if self.resident >= limit {
             let cached = self
                 .pages
                 .get(&page)
                 .is_some_and(|code| code.blocks.contains_key(&pc));
             if !cached {
-                self.reclaim(LIMIT * 3 / 4);
+                self.reclaim(limit * 3 / 4);
             }
         }
 

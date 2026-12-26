@@ -2,6 +2,7 @@
 //! Keep the guest register file separate from host FP and SIMD state.
 use super::Vp;
 use anyhow::{Result, bail, ensure};
+use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Sub};
 
 const CPACR_EL1: u32 = 0xc082;
@@ -105,6 +106,14 @@ fn fp_immediate(imm: u32) -> f64 {
     f64::from_bits(sign | exponent << 52 | u64::from(imm & 15) << 48)
 }
 
+fn fp_scalar(bits: u128, double: bool) -> f64 {
+    if double {
+        f64::from_bits(bits as u64)
+    } else {
+        f32::from_bits(bits as u32) as f64
+    }
+}
+
 fn fp_arithmetic<T>(op: u32, left: T, right: T) -> T
 where
     T: Mul<Output = T> + Div<Output = T> + Add<Output = T> + Sub<Output = T>,
@@ -135,6 +144,15 @@ fn vector_immediate(word: u32) -> Result<u128> {
             return Ok(repeat(bytes, 64));
         }
         14 => repeat(imm, 8),
+        15 if !invert => {
+            return Ok(repeat(
+                u128::from((fp_immediate(imm as u32) as f32).to_bits()),
+                32,
+            ));
+        }
+        15 if word & (1 << 30) != 0 => {
+            return Ok(repeat(u128::from(fp_immediate(imm as u32).to_bits()), 64));
+        }
         _ => bail!("unsupported SIMD immediate"),
     };
 
@@ -142,6 +160,12 @@ fn vector_immediate(word: u32) -> Result<u128> {
 }
 
 impl Vp {
+    fn check_fp_rounding(&self) -> Result<()> {
+        let fpcr = self.regs.get(&FPCR).copied().unwrap_or(0);
+        ensure!(fpcr & (3 << 22) == 0, "unsupported FP rounding mode");
+        Ok(())
+    }
+
     pub(super) fn fp_enabled(&self) -> bool {
         let fpen = self.regs.get(&CPACR_EL1).copied().unwrap_or(0) >> 20 & 3;
         fpen == 3 || (fpen == 1 && !self.user())
@@ -177,18 +201,18 @@ impl Vp {
             }
             _ if matches!(
                 w & 0xbf20fc00,
-                0x2e203400 | 0x2e203c00 | 0x2e208c00 | 0x0e208c00
+                0x0e203400 | 0x0e203c00 | 0x2e203400 | 0x2e203c00 | 0x2e208c00 | 0x0e208c00
             ) =>
             {
-                // CMHI / CMHS / CMEQ / CMTST
+                // CMGT / CMGE / CMHI / CMHS / CMEQ / CMTST
                 ensure!(q || bits < 64, "invalid compare width");
                 let mut out = 0;
                 for i in 0..lanes / bits {
                     let x = (a >> (i * bits)) & narrow;
                     let y = (b >> (i * bits)) & narrow;
                     let matches = match w >> 10 & 63 {
-                        13 => x > y,
-                        15 => x >= y,
+                        13 => (x ^ sign) > (y ^ sign),
+                        15 => (x ^ sign) >= (y ^ sign),
                         _ if w & (1 << 29) == 0 => x & y != 0,
                         _ => x == y,
                     };
@@ -376,6 +400,20 @@ impl Vp {
             _ if w & 0xffe0ec00 == 0x5e004000 => {
                 sha256_rounds(w & (1 << 12) != 0, self.vectors[rd as usize], a, b)
             }
+            0x1e220000 | 0x9e220000 | 0x1e620000 | 0x9e620000 | 0x5e61d800 => {
+                // SCVTF from W/X or a scalar D register.
+                self.check_fp_rounding()?;
+                let value = match w & 0xfffffc00 {
+                    0x1e220000 | 0x1e620000 => self.read(rn) as i32 as i64,
+                    0x9e220000 | 0x9e620000 => self.read(rn) as i64,
+                    _ => a as i64,
+                };
+                if w & 0x400000 != 0 {
+                    (value as f64).to_bits().into()
+                } else {
+                    (value as f32).to_bits().into()
+                }
+            }
             0x9e630000 | 0x1e630000 | 0x7e61d800 => {
                 // UCVTF
                 let value = match w & 0xfffffc00 {
@@ -383,10 +421,7 @@ impl Vp {
                     0x1e630000 => self.read(rn) as u32 as u64,
                     _ => a as u64,
                 };
-                ensure!(
-                    self.regs.get(&FPCR).copied().unwrap_or(0) & (3 << 22) == 0,
-                    "unsupported FP rounding mode"
-                );
+                self.check_fp_rounding()?;
                 (value as f64).to_bits().into()
             }
             0x1e790000 | 0x9e790000 => {
@@ -539,6 +574,96 @@ impl Vp {
                     }
                 }
                 out
+            }
+            _ if w & 0xffa0fc07 == 0x1e202000 => {
+                // FCMP/FCMPE, including the zero form.
+                let double = w & 0x400000 != 0;
+                let left = fp_scalar(a, double);
+                let right = if w & 8 == 0 {
+                    fp_scalar(b, double)
+                } else {
+                    ensure!(w & 0x1f0000 == 0, "reserved FCMP immediate");
+                    0.0
+                };
+                self.frame.nzcv = match left.partial_cmp(&right) {
+                    Some(Ordering::Less) => [1, 0, 0, 0],
+                    Some(Ordering::Equal) => [0, 1, 1, 0],
+                    Some(Ordering::Greater) => [0, 0, 1, 0],
+                    None => [0, 0, 1, 1],
+                };
+                return Ok(());
+            }
+            _ if w & 0xffa00c00 == 0x1e200c00 => {
+                // FCSEL
+                let v = if super::scalar::condition(self.frame.nzcv, w >> 12 & 15) {
+                    a
+                } else {
+                    b
+                };
+                if w & 0x400000 != 0 {
+                    v as u64 as u128
+                } else {
+                    v as u32 as u128
+                }
+            }
+            _ if w & 0xff200000 == 0x1f000000 => {
+                // FMADD, FMSUB and the negated forms round once.
+                self.check_fp_rounding()?;
+                let acc = self.vectors[(w >> 10 & 31) as usize];
+                let negate = w & 0x800000 != 0;
+                let subtract = (w & 0x8000 != 0) ^ negate;
+                if w & 0x400000 != 0 {
+                    let x = f64::from_bits(a as u64);
+                    let z = f64::from_bits(acc as u64);
+                    (if subtract { -x } else { x })
+                        .mul_add(f64::from_bits(b as u64), if negate { -z } else { z })
+                        .to_bits()
+                        .into()
+                } else {
+                    let x = f32::from_bits(a as u32);
+                    let z = f32::from_bits(acc as u32);
+                    (if subtract { -x } else { x })
+                        .mul_add(f32::from_bits(b as u32), if negate { -z } else { z })
+                        .to_bits()
+                        .into()
+                }
+            }
+            _ if w & 0xffbe7c00 == 0x1e244000 => {
+                // FRINTN, FRINTP, FRINTM, FRINTZ
+                let double = w & 0x400000 != 0;
+                let x = fp_scalar(a, double);
+                let value = match w >> 15 & 3 {
+                    0 => x.round_ties_even(),
+                    1 => x.ceil(),
+                    2 => x.floor(),
+                    _ => x.trunc(),
+                };
+                if double {
+                    value.to_bits().into()
+                } else {
+                    (value as f32).to_bits().into()
+                }
+            }
+            0x1e380000 | 0x9e380000 | 0x1e780000 | 0x9e780000 => {
+                // FCVTZS from scalar S/D to W/X.
+                let value = fp_scalar(a, w & 0x400000 != 0);
+                let result = if w >> 31 == 0 {
+                    value as i32 as u32 as u64
+                } else {
+                    value as i64 as u64
+                };
+                self.write(rd, result);
+                return Ok(());
+            }
+            0x0ea1b800 | 0x4ea1b800 => {
+                pack(words(a).map(|x| f32::from_bits(x) as i32 as u32)) & mask
+            }
+            _ if w & 0xbfc0f400 == 0x0f809000 => {
+                // FMUL by indexed S element.
+                self.check_fp_rounding()?;
+                let index = (w >> 21 & 1) | (w >> 10 & 2);
+                let factor = f32::from_bits((b >> (index * 32)) as u32);
+                pack(words(a).map(|x| (f32::from_bits(x) * factor).to_bits())) & mask
             }
             // INS from a general-purpose register.
             _ if w & 0xffe0fc00 == 0x4e001c00 => {
@@ -804,6 +929,30 @@ mod tests {
     }
 
     #[test]
+    fn restore_fp_compare_convert_and_fused_arithmetic() {
+        let mut vp = Vp::for_test(BASE, 4);
+        vp.frame.x[1] = (-7i32) as u32 as u64;
+        vp.simd(0x1e220020).unwrap(); // scvtf s0,w1
+        assert_eq!(vp.vectors[0], u128::from((-7f32).to_bits()));
+        vp.simd(0x1e620020).unwrap(); // scvtf d0,w1
+        vp.simd(0x1e602008).unwrap(); // fcmp d0,#0.0
+        assert_eq!(vp.frame.nzcv, [1, 0, 0, 0]);
+        vp.vectors[1] = 2f64.to_bits().into();
+        vp.simd(0x1e604c22).unwrap(); // fcsel d2,d1,d0,mi
+        assert_eq!(vp.vectors[2], vp.vectors[1]);
+        vp.simd(0x1f418800).unwrap(); // fmsub d0,d0,d1,d2
+        assert_eq!(vp.vectors[0], 16f64.to_bits() as u128);
+        vp.simd(0x9e780009).unwrap();
+        assert_eq!(vp.frame.x[9], 16);
+        vp.vectors[1] = f64::NAN.to_bits().into();
+        vp.simd(0x1e612000).unwrap();
+        assert_eq!(vp.frame.nzcv, [0, 0, 1, 1]);
+        vp.vectors[1] = pack([2.9, -3.7, 99.9, 1.0].map(f32::to_bits));
+        vp.simd(0x0ea1b820).unwrap();
+        assert_eq!(words(vp.vectors[0]), [2, (-3i32) as u32, 0, 0]);
+    }
+
+    #[test]
     fn scalar_floating_point() {
         let mut vp = Vp::for_test(BASE, 4);
         vp.simd(0x1e6f1000).unwrap(); // fmov d0,#1.5
@@ -895,6 +1044,16 @@ mod tests {
             (0x2ea28020, 0x17fbe57b86793fb75e020e23cd29fc82),
             (0x6ea28020, 0x1b56bf78a2bb36392909f7a42de3310e),
             (0x2ea2a020, 0x17533cfd2726d3a7b10fa0ccb0d689e2),
+            (0x6f07f600, 0xbff0000000000000bff0000000000000),
+            (0x4ee23c20, 0xffffffffffffffffffffffffffffffff),
+            (0x4e223420, 0xffffff00ff00ff00ff00000000000000),
+            (0x4f03f600, 0x3f8000003f8000003f8000003f800000),
+            (0x0f829020, 0x00000000000000008000000000000000),
+            (0x1f420020, 0x00000000000000000788d7783f004332),
+            (0x1f428020, 0x00000000000000000788d7783f004332),
+            (0x1e64c020, 0x00000000000000003ff0000000000000),
+            (0x1e654020, 0x00000000000000000000000000000000),
+            (0x1e65c020, 0x00000000000000000000000000000000),
             (0x4ee2bc20, 0x9789a57099145516151e051cb093ca01),
             (0x4eb0a820, 0x00000000000000000000000021c201b9),
             (0x2ea2a420, 0x00000000000000009b005a5a8ed1c848),

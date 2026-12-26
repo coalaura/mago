@@ -302,3 +302,56 @@ fn extract_and_rotate_preserve_flags() {
         assert!(crate::decode::decode(bad, 0).is_err());
     }
 }
+
+#[test]
+fn register_shifts_and_high_products_preserve_frame_and_flags() {
+    for wide in [false, true] {
+        for amount in [0u64, 1, 7, 31, 32, 63, 64, 127, u64::MAX] {
+            let mut f = Frame::default();
+            let x = 0x9aa5_db83_8412_3456u64;
+            f.x[0] = x;
+            f.x[1] = amount;
+            f.nzcv = [1, 0, 1, 0];
+            let base = if wide { 0x9ac12000 } else { 0x1ac12000 };
+            run(
+                &[
+                    base | 2,
+                    base | 0x403,
+                    base | 0x804,
+                    base | 0xc05,
+                    0x9bc17c06,
+                    0x9b417c07,
+                    base,
+                    HVC,
+                ],
+                &mut f,
+            );
+            let n = amount as u32;
+            let expected = if wide {
+                [
+                    x.wrapping_shl(n),
+                    x.wrapping_shr(n),
+                    (x as i64).wrapping_shr(n) as u64,
+                    x.rotate_right(n),
+                ]
+            } else {
+                let x = x as u32;
+                [
+                    x.wrapping_shl(n),
+                    x.wrapping_shr(n),
+                    (x as i32).wrapping_shr(n) as u32,
+                    x.rotate_right(n),
+                ]
+                .map(u64::from)
+            };
+            assert_eq!(f.x[2..6], expected);
+            assert_eq!(f.x[0], expected[0]);
+            assert_eq!(f.x[6], ((x as u128 * amount as u128) >> 64) as u64);
+            assert_eq!(
+                f.x[7],
+                ((x as i64 as i128 * amount as i64 as i128) >> 64) as u64
+            );
+            assert_eq!(f.nzcv, [1, 0, 1, 0]);
+        }
+    }
+}

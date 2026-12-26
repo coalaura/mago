@@ -198,6 +198,37 @@ impl Allocation {
 
                 return self.write(a, rd, rax);
             }
+            Op::VariableShift { rm, kind } => {
+                // x86 masks CL to the same 5 or 6 bits as AArch64. Save
+                // the frame pointer until both operands have been consumed.
+                self.read(a, rax, rn)?;
+                self.read(a, r10, rm)?;
+                a.xchg(rcx, r10)?;
+                match (kind, wide) {
+                    (0, true) => a.shl(rax, cl)?,
+                    (0, false) => a.shl(eax, cl)?,
+                    (1, true) => a.shr(rax, cl)?,
+                    (1, false) => a.shr(eax, cl)?,
+                    (2, true) => a.sar(rax, cl)?,
+                    (2, false) => a.sar(eax, cl)?,
+                    (3, true) => a.ror(rax, cl)?,
+                    (3, false) => a.ror(eax, cl)?,
+                    _ => unreachable!(),
+                }
+                a.mov(rcx, r10)?;
+            }
+            Op::MultiplyHigh { rm, signed } => {
+                self.read(a, rax, rn)?;
+                self.read(a, r10, rm)?;
+                a.xchg(r10, rdx)?;
+                if signed {
+                    a.imul(rdx)?;
+                } else {
+                    a.mul(rdx)?;
+                }
+                a.mov(rax, rdx)?;
+                a.mov(rdx, r10)?;
+            }
             Op::Extract { rm, amount } => {
                 self.read(a, rax, rm)?;
                 if amount != 0 {

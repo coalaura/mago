@@ -78,6 +78,14 @@ pub enum Op {
         sub: bool,
         flags: bool,
     },
+    VariableShift {
+        rm: usize,
+        kind: u32,
+    },
+    MultiplyHigh {
+        rm: usize,
+        signed: bool,
+    },
     Extract {
         rm: usize,
         amount: u32,
@@ -130,7 +138,11 @@ impl Instruction {
             Op::Binary(_, rhs, _) => [rhs.reg(), ZERO],
             Op::Memory(memory) => [memory.offset.reg(), memory.pair.unwrap_or(ZERO)],
             Op::Multiply { rm, ra, .. } => [rm, ra],
-            Op::Carry { rm, .. } | Op::Select { rm, .. } | Op::Extract { rm, .. } => [rm, ZERO],
+            Op::VariableShift { rm, .. }
+            | Op::MultiplyHigh { rm, .. }
+            | Op::Carry { rm, .. }
+            | Op::Select { rm, .. }
+            | Op::Extract { rm, .. } => [rm, ZERO],
             Op::Branch { link: true, .. } | Op::Indirect { link: true } => [30, ZERO],
             _ => [ZERO, ZERO],
         };
@@ -355,6 +367,22 @@ pub fn decode(raw: u32, pc: u64) -> Result<Instruction> {
                 },
             )
         }
+        _ if raw & 0x7fe0f000 == 0x1ac02000 => make(
+            zero(rd),
+            zero(rn),
+            Op::VariableShift {
+                rm: zero(rm),
+                kind: raw >> 10 & 3,
+            },
+        ),
+        _ if raw & 0xff60fc00 == 0x9b407c00 => make(
+            zero(rd),
+            zero(rn),
+            Op::MultiplyHigh {
+                rm: zero(rm),
+                signed: !bit(23),
+            },
+        ),
         _ if raw & 0x7fe00000 == 0x1b000000 => make(
             zero(rd),
             zero(rn),

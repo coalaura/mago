@@ -2,7 +2,7 @@
 use super::Vp;
 use anyhow::{Result, bail};
 
-fn condition([negative, zero, carry, overflow]: [u8; 4], cond: u32) -> bool {
+pub(super) fn condition([negative, zero, carry, overflow]: [u8; 4], cond: u32) -> bool {
     let test = match cond >> 1 {
         0 => zero != 0,
         1 => carry != 0,
@@ -26,7 +26,6 @@ impl Vp {
         let a = self.read(w >> 5 & 31) & mask;
         let rm = w >> 16 & 31;
         let b = self.read(rm) & mask;
-        let shift = b as u32 & (width - 1);
         let extra = self.read(w >> 10 & 31);
         let op = w & 0x7fe0fc00;
 
@@ -47,18 +46,6 @@ impl Vp {
                     signed(a).wrapping_div(signed(b)) as u64
                 }
             }
-            0x1ac02000 => a << shift,
-            0x1ac02400 => a >> shift,
-            0x1ac02800 => (signed(a) >> shift) as u64,
-            0x1ac02c00 => {
-                if wide {
-                    a.rotate_right(shift)
-                } else {
-                    (a as u32).rotate_right(shift) as u64
-                }
-            }
-            0x1bc07c00 if wide => ((a as u128 * b as u128) >> 64) as u64,
-            0x1b407c00 if wide => ((a as i64 as i128 * b as i64 as i128) >> 64) as u64,
             _ if wide && matches!(w & 0x7fe00000, 0x1ba00000 | 0x1b200000) => {
                 let extend = |x: u64| {
                     if w & 0x800000 != 0 {

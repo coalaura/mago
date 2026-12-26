@@ -1,6 +1,6 @@
 //! AppleS8000AES synchronous command queue. The three virtual device
-//! keys belong to this ephemeral machine. DMA never leaves guest RAM.
-use super::{Board, Cache, PAGE};
+//! keys belong to the private machine. DMA never leaves guest RAM.
+use super::{Board, Cache, store};
 use aes::cipher::{BlockDecrypt, BlockEncrypt, BlockSizeUser, KeyInit, consts::U16};
 use anyhow::{Context, Result, bail, ensure};
 use guestmem::GuestMemory;
@@ -29,6 +29,18 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    pub fn from_keys(bytes: &[u8]) -> Result<Self> {
+        let (slots, remaining) = bytes.as_chunks::<32>();
+        ensure!(
+            slots.len() == 3 && remaining.is_empty(),
+            "invalid VMApple device keys"
+        );
+        Ok(Self {
+            slots: std::array::from_fn(|i| Some(slots[i])),
+            ..Self::default()
+        })
+    }
+
     pub fn irq(&self) -> bool {
         self.status & self.enable != 0
     }
@@ -173,14 +185,6 @@ fn device_key(slot: &mut Option<[u8; 32]>) -> Result<[u8; 32]> {
     getrandom::fill(&mut key).map_err(|err| anyhow::anyhow!("VMApple device key: {err}"))?;
     *slot = Some(key);
     Ok(key)
-}
-
-fn store(ram: &GuestMemory, cache: &mut Cache, dst: u64, offset: u64, bytes: &[u8]) -> Result<()> {
-    for page in dst / PAGE..=(dst + bytes.len() as u64 - 1) / PAGE {
-        cache.written(page * PAGE);
-    }
-    ram.write_at(offset, bytes)?;
-    Ok(())
 }
 
 impl Key {

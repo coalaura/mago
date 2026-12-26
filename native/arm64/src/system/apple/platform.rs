@@ -2,6 +2,8 @@
 //! No host PCI devices, displays or input pins are connected.
 use super::super::{Vp, board::contains};
 use super::engine::Engine;
+use super::pci::{Bus, ECAM, PCI_SIZE};
+use super::queue::Dma;
 use anyhow::{Result, bail, ensure};
 use guestmem::GuestMemory;
 use std::time::SystemTime;
@@ -14,7 +16,6 @@ const IOSFC: u64 = 0x3021_0000;
 const AES: u64 = 0x3022_0000;
 const AES_CONTROL: u64 = 0x3023_0000;
 const AVP_RTC: u64 = 0x3024_0000;
-const ECAM: u64 = 0x4000_0000;
 const AES_IRQ: u32 = 32 + 0x12;
 
 #[derive(Default)]
@@ -25,7 +26,8 @@ pub(super) struct Platform {
     rtc_mask: u32,
     gpio: [u8; 9],
     surface: [u64; 5],
-    aes: Engine,
+    pub aes: Engine,
+    pub bus: Option<Bus>,
 }
 
 pub(in crate::system) fn handles(pa: u64, len: usize) -> bool {
@@ -36,7 +38,7 @@ pub(in crate::system) fn handles(pa: u64, len: usize) -> bool {
     match pa & !0xffff {
         MSI | RTC | GPIO => pa & 0xffff < 0x1000,
         GFX | IOSFC | AES | AES_CONTROL | AVP_RTC => pa & 0xffff < 0x4000,
-        _ => contains(ECAM, 0x1000_0000, pa, len),
+        _ => contains(ECAM, PCI_SIZE, pa, len),
     }
 }
 
@@ -49,6 +51,18 @@ impl Vp {
         load: bool,
     ) -> Result<()> {
         let dev = self.boot.target.apple()?;
+        if pa >= ECAM
+            && let Some(bus) = &mut dev.platform.bus
+        {
+            let mut dma = Dma {
+                board: dev.board,
+                ram,
+                cache: &mut self.cache,
+            };
+            bus.access(&mut dma, &self.gic.dist, pa, bytes, load)?;
+            self.exclusive = None;
+            return Ok(());
+        }
         if pa & !0xffff == AES {
             let engine = &mut dev.platform.aes;
             let was_high = engine.irq();
@@ -87,7 +101,7 @@ impl Platform {
                 .unwrap_or_default()
         };
         let value = match (pa & !0xffff, off, bytes.len(), read) {
-            // GIC MSI frame advertises SPIs 96..159. No PCI bus masters.
+            // GIC MSI frame advertises SPIs 96..159. PCI functions use INTx.
             (MSI, 8, 4, true) => 0x8060_0040,
             // Always-on PL031. A guest clock set only adjusts this boot.
             (RTC, 0, 4, true) => (now().as_secs() as u32)
@@ -165,7 +179,7 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, [0xff; 4]);
         for addr in [
-            ECAM + 0x1000_0000,
+            ECAM + 0x2fff_0000,
             RTC + 1,
             RTC + 0x1000,
             GFX + 0x2000,

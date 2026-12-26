@@ -1,5 +1,5 @@
 //! Direct EL1 entry for the VirtualMac2,1 restore kernel. The boot uses
-//! a restore ramdisk without AUX, personalized firmware or a host disk.
+//! an APFS ramdisk with private VirtIO storage. No personalized firmware.
 use super::{Boot, Devices, RAM, Target};
 use anyhow::{Context, Result, ensure};
 use guestmem::GuestMemory;
@@ -175,21 +175,56 @@ fn range(start: u64, size: u64) -> Vec<u8> {
     [start.to_le_bytes(), size.to_le_bytes()].concat()
 }
 
-// XNU expects a complete volatile NVV3 bank, including the 24-byte v3_store_header.
-fn nvram_bank() -> Vec<u8> {
-    let mut store = vec![0xff; NVRAM_BANK_SIZE as usize];
-    store[..24].fill(0);
-    store[..4].copy_from_slice(b"3VVN");
-    store[4..8].copy_from_slice(&NVRAM_BANK_SIZE.to_le_bytes());
-    store[14] = 1;
-    store[16..20].copy_from_slice(&(NVRAM_BANK_SIZE / 2).to_le_bytes());
-    store[20..24].copy_from_slice(&(NVRAM_BANK_SIZE / 2).to_le_bytes());
-    store
+// XNU expects a complete NVV3 bank, including the 24-byte v3_store_header.
+fn nvram_header() -> [u8; 24] {
+    let mut header = [0; 24];
+    header[..4].copy_from_slice(b"3VVN");
+    header[4..8].copy_from_slice(&NVRAM_BANK_SIZE.to_le_bytes());
+    header[14] = 1;
+    header[16..20].copy_from_slice(&(NVRAM_BANK_SIZE / 2).to_le_bytes());
+    header[20..24].copy_from_slice(&(NVRAM_BANK_SIZE / 2).to_le_bytes());
+    header
 }
 
-fn device_tree(mut data: &[u8], base: u64) -> Result<Vec<u8>> {
+fn restore_bank(mut data: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() == NVRAM_BANK_SIZE as usize,
+        "invalid VMApple NVRAM size"
+    );
+    let header = nvram_header();
+    if data.iter().all(|&byte| byte == 0) {
+        data[..header.len()].copy_from_slice(&header);
+        data[header.len()..].fill(0xff);
+        return Ok(data);
+    }
+
+    // Only the generation at bytes 8..12 and the record area may vary.
+    ensure!(
+        data[..8] == header[..8] && data[12..24] == header[12..],
+        "unexpected VMApple NVRAM header in AUX"
+    );
+    Ok(data)
+}
+
+fn device_tree(mut data: &[u8], base: u64, id: u64, bank: Vec<u8>) -> Result<Vec<u8>> {
     let mut root = Node::parse(&mut data, 0)?;
     ensure!(data.is_empty(), "trailing data after device tree");
+
+    // With direct entry there is no firmware to resolve these 32-byte
+    // SysCfg properties. restored_external needs the platform serial when
+    // constructing its very first response to the host.
+    let serial = super::serial_number(id);
+    let board_serial = format!("M{id:016X}");
+    for (name, value) in [
+        ("serial-number", serial.as_str()),
+        ("mlb-serial-number", board_serial.as_str()),
+        ("region-info", super::REGION),
+        ("model-number", super::MODEL_NUMBER),
+    ] {
+        let mut field = [0; 32];
+        field[..value.len()].copy_from_slice(value.as_bytes());
+        root.set(name, field);
+    }
 
     let cpus = root.child("cpus")?;
     let cpu = std::mem::take(cpus.child("cpu0")?);
@@ -200,6 +235,8 @@ fn device_tree(mut data: &[u8], base: u64) -> Result<Vec<u8>> {
     let chosen = root.child("chosen")?;
     let mut seed = [0; 256];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("boot entropy: {e}"))?;
+    chosen.set("unique-chip-id", id.to_le_bytes());
+    chosen.set("die-id", id.to_le_bytes());
     chosen.set("random-seed", seed);
     chosen.set("dram-base", base.to_le_bytes());
     chosen.set("dram-size", (RAM as u64).to_le_bytes());
@@ -215,7 +252,7 @@ fn device_tree(mut data: &[u8], base: u64) -> Result<Vec<u8>> {
     chosen.set("nvram-bank-count", 1u32.to_le_bytes());
     chosen.set("nvram-current-bank", 0u32.to_le_bytes());
     chosen.set("nvram-raw", 0u32.to_le_bytes());
-    chosen.set("nvram-proxy-data", nvram_bank());
+    chosen.set("nvram-proxy-data", bank);
 
     // XNU maps DeviceTree and TrustCache as contiguous, page-aligned
     // extra data immediately below the first kernel segment.
@@ -256,7 +293,7 @@ fn boot_args(base: u64) -> [u8; 0x480] {
         args[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
     args[104..108].copy_from_slice(&((TRUST - TREE) as u32).to_le_bytes());
-    let cmd = b"-v serial=3 rd=md0";
+    let cmd = b"-v serial=3 rd=md0 -restore";
     args[108..108 + cmd.len()].copy_from_slice(cmd);
     args
 }
@@ -296,14 +333,29 @@ fn message(line: &str, prefix: &str, suffix: &str) -> bool {
     line.starts_with(prefix) && line.trim_end().ends_with(suffix)
 }
 
-pub(in crate::system) fn system_created(line: &str) -> bool {
-    message(line, LAUNCHD, "(system) <Notice>: created")
+// launchd truncates process names in domain labels. The PID depends on
+// scheduling, so correlate the domain with the full service name at spawn.
+fn restore_pid(line: &str) -> Option<u32> {
+    let (_, tail) = line.strip_prefix(LAUNCHD)?.split_once(" (pid/")?;
+    let pid = tail
+        .trim_end()
+        .strip_suffix(" [restored_extern]) <Notice>: created")?;
+    pid.parse().ok().filter(|&n| n > 1)
+}
+
+pub(in crate::system) fn waiting_for_host(line: &str) -> bool {
+    line.starts_with("waiting for host to trigger start of restore [timeout of ")
 }
 
 // These messages are specific to the pinned VMApple build. Require them
 // in order, including the successful load of the external trust cache.
 pub(in crate::system) fn booted(output: &str) -> bool {
+    let Some(pid) = output.lines().find_map(restore_pid) else {
+        return false;
+    };
     let mut lines = output.lines();
+    let running =
+        format!("(system/com.apple.restored_external [{pid}]) <Notice>: service state: running");
     lines.any(|line| {
         line.starts_with("Darwin Kernel Version ") && line.ends_with("/RELEASE_ARM64_VMAPPLE")
     }) && lines.any(|line| line.starts_with("VM bootstrap done:"))
@@ -317,21 +369,54 @@ pub(in crate::system) fn booted(output: &str) -> bool {
         && lines.any(|line| message(line, IGNITION, "hello: hello from launchd.1"))
         && lines.any(|line| message(line, IGNITION, "goodbye: ignition sequence complete"))
         && lines.any(|line| message(line, LAUNCHD, "<Notice>: Restore environment starting."))
-        && lines.any(system_created)
+        && lines.any(|line| message(line, LAUNCHD, "(system) <Notice>: created"))
+        && lines.any(|line| {
+            message(
+                line,
+                LAUNCHD,
+                "(boot) <Notice>: Early boot complete. Continuing system boot.",
+            )
+        })
+        && lines.any(|line| message(line, LAUNCHD, "(system) <Notice>: entering bootstrap mode"))
+        && lines.any(|line| message(line, LAUNCHD, &running))
+        && lines.any(|line| restore_pid(line) == Some(pid))
+        && lines.any(|line| line.trim_end() == "executing /sbin/mount_tmpfs /mnt5")
+        && lines.any(|line| line.trim_end() == "exit status: 0")
+        && lines.any(|line| line.starts_with("AppleVirtIODiskStorageDevice RegistryID "))
+        && lines.any(|line| {
+            line.trim_end()
+                .ends_with("} CHECKPOINT MONITOR: [0x1180] create_ramdisk")
+        })
+        && lines.any(|line| {
+            line.trim_end()
+                .ends_with("} CHECKPOINT MONITOR: [0x0206] monitoring_child")
+        })
+        && lines.any(|line| message(line, "sock ", "listening on [::]:62078"))
+        && lines.any(|line| {
+            line.trim_end()
+                .ends_with("} CHECKPOINT END: MAIN:[0x040E] enable_usb")
+        })
+        && lines.any(waiting_for_host)
 }
 
-pub fn xnu(dir: &Path, verbose: bool) -> Result<()> {
+pub fn xnu(dir: &Path, state: &Path, verbose: bool) -> Result<()> {
     ensure!(
         is_x86_feature_detected!("aes"),
         "the restore kernel requires host AES-NI"
     );
-    let id = getrandom::u64().map_err(|e| anyhow::anyhow!("VMApple identity: {e}"))?;
-    let dev = Devices::new(RAM, id, verbose);
+    let id = super::read_identity(state)?;
+    let mut dev = Devices::new(RAM, id, verbose);
+    let mut bus = super::pci::Bus::open(state, verbose)?;
+    let mut bank = vec![0; NVRAM_BANK_SIZE as usize];
+    bus.nvram(&mut bank)?;
+    let bank = restore_bank(bank)?;
+    dev.platform.bus = Some(bus);
+    dev.platform.aes = super::engine::Engine::from_keys(&component(state, "device.keys", 96)?)?;
     let base = dev.board.base;
 
     let kernel = component(dir, "kernel", ARGS - KERNEL)?;
     let pc = base + entry(&kernel)?;
-    let tree = device_tree(&component(dir, "devicetree", 1 << 20)?, base)?;
+    let tree = device_tree(&component(dir, "devicetree", 1 << 20)?, base, id, bank)?;
     let trust = component(dir, "trustcache", KERNEL - TRUST - 8)?;
     ensure!(
         u32_at(&trust, 0)? == 1 && 24 + u32_at(&trust, 20)? as usize * 22 == trust.len(),
@@ -365,14 +450,22 @@ pub fn xnu(dir: &Path, verbose: bool) -> Result<()> {
             verbose,
         },
     )?;
-    println!("macOS restore userspace verified | APFS ramdisk, EL0, launchd system domain");
-    println!("Stopped before installation. No persistent disk attached.");
+    println!(
+        "macOS restore services verified | APFS ramdisk, launchd, VirtIO storage, restored_external QueryType"
+    );
+    println!("Stopped before installation. Private restore disks retained.");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nvram_bank() -> Vec<u8> {
+        let mut bank = vec![0xff; NVRAM_BANK_SIZE as usize];
+        bank[..24].copy_from_slice(&nvram_header());
+        bank
+    }
 
     #[test]
     fn fileset_entry_must_be_executable_and_mapped() {
@@ -434,11 +527,24 @@ mod tests {
         );
         let mut bytes = Vec::new();
         root.encode(&mut bytes);
-        let rebuilt = device_tree(&bytes, base).unwrap();
+        let rebuilt = device_tree(&bytes, base, 42, nvram_bank()).unwrap();
         let mut data = rebuilt.as_slice();
         let mut tree = Node::parse(&mut data, 0).unwrap();
         assert!(data.is_empty());
         assert_eq!(tree.child("cpus").unwrap().children.len(), 1);
+        for (key, value) in [
+            ("serial-number", "VM000000002A"),
+            ("mlb-serial-number", "M000000000000002A"),
+            ("model-number", "VM0001"),
+            ("region-info", "D/A"),
+        ] {
+            let mut entries = tree.props.iter().filter(|(name, _)| name == key);
+            let (_, field) = entries.next().unwrap();
+            assert!(entries.next().is_none());
+            assert_eq!(field.len(), 32);
+            assert!(field.starts_with(value.as_bytes()));
+            assert!(field[value.len()..].iter().all(|&b| b == 0));
+        }
         let chosen = tree.child("chosen").unwrap();
         let (_, store) = chosen
             .props
@@ -457,9 +563,22 @@ mod tests {
         assert_eq!(u64_at(&args, 96).unwrap(), VIRT + TREE);
         assert_eq!(u64_at(&args, 0x478).unwrap(), RAM as u64);
         bytes.pop();
-        assert!(device_tree(&bytes, base).is_err());
+        assert!(device_tree(&bytes, base, 42, nvram_bank()).is_err());
         let deep = [0, 0, 0, 0, 1, 0, 0, 0u8].repeat(33);
         assert!(Node::parse(&mut deep.as_slice(), 0).is_err());
+    }
+
+    #[test]
+    fn nvram_preserves_the_guest_generation_and_rejects_bad_headers() {
+        let bank = nvram_bank();
+        assert_eq!(restore_bank(vec![0; bank.len()]).unwrap(), bank);
+        let mut data = bank;
+        data[8] = 42;
+        data[33] = 13;
+        assert_eq!(restore_bank(data.clone()).unwrap(), data);
+        data[0] ^= 1;
+        assert!(restore_bank(data).is_err());
+        assert!(restore_bank(vec![0; 16]).is_err());
     }
 
     #[test]
@@ -478,6 +597,18 @@ mod tests {
             "libignition: 1:      goodbye: ignition sequence complete\r",
             "com.apple.xpc.launchd|time <Notice>: Restore environment starting.\r",
             "com.apple.xpc.launchd|time (system) <Notice>: created\r",
+            "com.apple.xpc.launchd|time (boot) <Notice>: Early boot complete. Continuing system boot.\r",
+            "com.apple.xpc.launchd|time (system) <Notice>: entering bootstrap mode\r",
+            "com.apple.xpc.launchd|time (system/com.apple.restored_external [12]) <Notice>: service state: running\r",
+            "com.apple.xpc.launchd|time (pid/12 [restored_extern]) <Notice>: created\r",
+            "executing /sbin/mount_tmpfs /mnt5\r",
+            "exit status: 0\r",
+            "AppleVirtIODiskStorageDevice RegistryID : 0x1000001df Busy State : 0x0",
+            "[time]{1>12} CHECKPOINT MONITOR: [0x1180] create_ramdisk\r",
+            "[time]{1>12} CHECKPOINT MONITOR: [0x0206] monitoring_child\r",
+            "sock   4: listening on [::]:62078\r",
+            "[time]{12>13} CHECKPOINT END: MAIN:[0x040E] enable_usb\r",
+            "waiting for host to trigger start of restore [timeout of 120 seconds]\r",
         ];
         assert!(booted(&stages.join("\r\n")));
         for i in 0..stages.len() {
@@ -485,6 +616,7 @@ mod tests {
             partial[i] = "other message";
             assert!(!booted(&partial.join("\n")));
         }
+        assert!(!booted(&stages.join("\n").replace("pid/12", "pid/13")));
         let mut reversed = stages;
         reversed.reverse();
         assert!(!booted(&reversed.join("\n")));
