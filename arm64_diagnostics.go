@@ -97,14 +97,14 @@ func requestValue(key string, value any) string {
 		return strconv.FormatBool(data)
 	case uint64:
 		switch key {
-		case "DataPort", "IsRecoveryOS", "EANImageList", "FUDImageList", "ImageList", "FirmwareUpdaterVersion":
+		case "DataPort", "IsRecoveryOS", "EANImageList", "FUDImageList", "ImageList", "FirmwareUpdaterVersion", "MessageArgUpdaterLoopCount", "DataChunkSize":
 			return strconv.FormatUint(data, 10)
 		}
 
 		return "<integer>"
 	case string:
 		switch key {
-		case "ImageType", "ImageName", "Variant", "FirmwareUpdaterName", "RequestMethod":
+		case "ImageType", "ImageName", "Variant", "FirmwareUpdaterName", "RequestMethod", "MessageArgUpdaterName", "MessageArgType":
 			if len(data) <= 80 && strings.Trim(data, requestSelectorChars) == "" {
 				return strconv.Quote(data)
 			}

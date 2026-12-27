@@ -5,7 +5,7 @@ mod neon;
 mod pointer;
 
 use super::{Access, Board, Fault, Mmu, PAGE};
-use crate::decode::{Instruction, Op, Test, decode, zero};
+use crate::decode::{Instruction, Memory, Op, Operand, Test, decode, zero};
 use crate::emit::Allocation;
 use crate::jit::{Frame, branch, executable};
 use anyhow::{Result, ensure};
@@ -20,16 +20,22 @@ const LINES: usize = 256;
 const LINKS: usize = 16384;
 const SPILL: usize = 1024;
 const RETURNS: usize = 512;
+const LANDINGS: usize = 512;
 const PACK: usize = 8;
 const LIMIT: usize = 65536;
 const SPARSE_LIMIT: usize = 1024;
 const _: () = assert!(LINKS.is_multiple_of(SPILL) && SPILL.is_power_of_two());
 const _: () = assert!(LINKS.is_multiple_of(RETURNS));
+const _: () = assert!(LANDINGS.is_power_of_two());
 const PC: i32 = offset_of!(Frame, pc) as i32;
 const INSTRUCTION: i32 = offset_of!(Frame, instruction) as i32;
 const LEFT: i32 = offset_of!(Frame, remaining) as i32;
 const FP_ENABLED: i32 = offset_of!(Frame, fp_enabled) as i32;
 const ZVA_ENABLED: i32 = offset_of!(Frame, zva_enabled) as i32;
+const USER: i32 = offset_of!(Frame, user) as i32;
+const TPIDR_EL1: i32 = offset_of!(Frame, tpidr_el1) as i32;
+const TPIDR_EL0: i32 = offset_of!(Frame, tpidr_el0) as i32;
+const TPIDRRO_EL0: i32 = offset_of!(Frame, tpidrro_el0) as i32;
 const SLOW: u32 = 1;
 const MISS: u32 = 2;
 
@@ -59,6 +65,8 @@ struct Tables {
     extensions: [[u64; 2]; 2],
     links: [Slot; LINKS],
     returns: [Slot; RETURNS],
+    // Successful landings by BTYPE. These hold guest PCs only, never host targets.
+    landings: [[u64; LANDINGS]; 2],
 }
 
 // Every block stops at the physical page boundary. Aliases share a
@@ -187,6 +195,7 @@ impl Default for Tables {
             extensions: pointer::extensions(0),
             links: [EMPTY; LINKS],
             returns: [EMPTY; RETURNS],
+            landings: [[u64::MAX; LANDINGS]; 2],
         }
     }
 }
@@ -197,10 +206,12 @@ pub enum Stop {
     Fault(Fault),
 }
 
+#[derive(Clone, Copy)]
 enum Lowered {
     Scalar(Instruction),
     Vector(neon::Vector),
     Pointer(pointer::Op),
+    ThreadId(i32),
     ZeroLine,
     ConditionalCompare,
     Strip,
@@ -216,9 +227,9 @@ impl Cache {
     // invalidating translations drops all shortcuts, but retains compiled
     // code keyed by both the virtual PC (ADR/branches) and physical bytes.
     pub fn flush(&mut self) {
-        self.tables.load.fill([EMPTY; LINES]);
+        self.clear_data();
         self.tables.fetch.fill(EMPTY);
-        self.clear_stores();
+        self.tables.landings.fill([u64::MAX; LANDINGS]);
 
         // Short kernel entries often touch very few slots. Avoid writing
         // every link on privilege changes. Dense tables clear in bulk.
@@ -252,6 +263,17 @@ impl Cache {
         self.tables.returns[index % RETURNS] = slot;
     }
 
+    pub fn remember_landing(&mut self, pc: u64, kind: u64) {
+        if matches!(kind, 1 | 2) && pc & 3 == 0 {
+            self.tables.landings[kind as usize - 1][pc as usize / 4 % LANDINGS] = pc;
+        }
+    }
+
+    pub fn clear_data(&mut self) {
+        self.tables.load.fill([EMPTY; LINES]);
+        self.clear_stores();
+    }
+
     pub fn clear_stores(&mut self) {
         self.tables.store.fill([EMPTY; LINES]);
     }
@@ -261,6 +283,7 @@ impl Cache {
         let Some(code) = self.pages.remove(&page) else {
             return false;
         };
+        self.tables.landings.fill([u64::MAX; LANDINGS]);
         // Every shortcut to an executable mapping is indexed by its VA.
         // Unlink all aliases before the mappings drop. Keep unrelated links
         // and data translations warm across self-modifying code and DMA.
@@ -321,6 +344,7 @@ impl Cache {
         user: bool,
         fuel: u64,
     ) -> Result<Stop> {
+        frame.user = user;
         frame.zva_enabled = !user || mmu.sctlr & (1 << 14) != 0;
         let pc = frame.pc;
         ensure!(pc & 3 == 0, "unaligned PC {pc:#x}");
@@ -436,10 +460,12 @@ fn lookup(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> Res
     } else {
         offset_of!(Tables, store)
     } as i32;
-    a.mov(r10d, eax)?;
-    a.and(r10d, PAGE as u32 - 1)?;
-    a.cmp(r10d, PAGE as u32 - bytes)?;
-    a.ja(slow)?;
+    if bytes > 1 {
+        a.mov(r10d, eax)?;
+        a.and(r10d, PAGE as u32 - 1)?;
+        a.cmp(r10d, PAGE as u32 - bytes)?;
+        a.ja(slow)?;
+    }
     a.mov(r11, rax)?;
     a.and(r11, -(PAGE as i32))?;
     a.mov(r10d, eax)?;
@@ -521,10 +547,28 @@ fn zero_line(a: &mut CodeAssembler, regs: &Allocation, raw: u32, fault: CodeLabe
     Ok(())
 }
 
+// Only BLR and jumps via IP0/IP1 have a source-independent BTYPE. Other
+// jumps still ask branch_type() whether the source page is guarded.
+fn check_landing(a: &mut CodeAssembler, link: bool, slow: CodeLabel) -> Result<()> {
+    let bank = offset_of!(Tables, landings) + usize::from(link) * size_of::<[u64; LANDINGS]>();
+    a.test(eax, 3u32)?;
+    a.jnz(slow)?;
+    a.mov(r10d, eax)?;
+    a.and(r10d, ((LANDINGS - 1) * 4) as u32)?;
+    a.cmp(qword_ptr(r9 + r10 * 2 + bank as i32), rax)?;
+    a.jne(slow)?;
+    Ok(())
+}
+
 fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
-    // BTI needs both the source and destination mappings of BR/BLR.
-    // Leave RET and the Linux profile's indirect links in generated code.
-    if bti && raw & 0xffdffc1f == 0xd61f0000 {
+    match raw & !31 {
+        0xd538d080 => return Some(Lowered::ThreadId(TPIDR_EL1)),
+        0xd53bd040 => return Some(Lowered::ThreadId(TPIDR_EL0)),
+        0xd53bd060 => return Some(Lowered::ThreadId(TPIDRRO_EL0)),
+        _ => {}
+    }
+
+    if bti && raw & 0xfffffc1f == 0xd61f0000 && !matches!(raw >> 5 & 31, 16 | 17) {
         return None;
     }
 
@@ -551,6 +595,118 @@ fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
     }
 }
 
+// Group adjacent fixed-offset transfers of the same kind. A single TLB
+// hit must cover the entire span. On a miss, replay just the first access
+// via its normal assist, preserving partial progress and precise faults.
+struct Transfer {
+    inst: Instruction,
+    mem: Memory,
+    vectors: usize, // zero for scalar accesses
+    offset: i32,
+}
+
+impl Transfer {
+    fn decode((op, word): (Lowered, u32)) -> Option<Self> {
+        let (inst, mem, vectors) = match op {
+            Lowered::Scalar(inst) => {
+                let Op::Memory(mem) = inst.op else {
+                    return None;
+                };
+                if mem.load && (inst.rd == inst.rn || mem.pair == Some(inst.rn)) {
+                    return None;
+                }
+                (inst, mem, 0)
+            }
+            Lowered::Vector(neon::Vector::Memory(mem, count)) => {
+                let inst = Instruction {
+                    op: Op::Memory(mem),
+                    wide: true,
+                    rd: (word & 31) as usize,
+                    rn: (word >> 5 & 31) as usize,
+                };
+                (inst, mem, count)
+            }
+            _ => return None,
+        };
+        let Operand::Immediate(offset) = mem.offset else {
+            return None;
+        };
+        (mem.writeback == 0).then_some(Self {
+            inst,
+            mem,
+            vectors,
+            offset: offset as i32,
+        })
+    }
+
+    fn width(&self) -> i32 {
+        if self.vectors == 0 {
+            self.mem.bytes() as i32
+        } else {
+            self.vectors as i32 * 16
+        }
+    }
+}
+
+fn memory_group(
+    a: &mut CodeAssembler,
+    regs: &Allocation,
+    code: &[(Lowered, u32)],
+    fault: CodeLabel,
+) -> Result<usize> {
+    let Some(first) = Transfer::decode(code[0]) else {
+        return Ok(0);
+    };
+    let mut start = first.offset;
+    let mut end = start + first.width();
+    let mut length = 1;
+
+    for &op in code.iter().take(8).skip(1) {
+        let Some(next) = Transfer::decode(op) else {
+            break;
+        };
+        if next.inst.rn != first.inst.rn
+            || next.mem.load != first.mem.load
+            || (next.vectors == 0) != (first.vectors == 0)
+        {
+            break;
+        }
+        if next.offset == end {
+            end += next.width();
+        } else if next.offset + next.width() == start {
+            start = next.offset;
+        } else {
+            break;
+        }
+        length += 1;
+    }
+    if length < 2 {
+        return Ok(0);
+    }
+
+    regs.read(a, rax, first.inst.rn)?;
+    if start != 0 {
+        a.add(rax, start)?;
+    }
+    lookup(a, (end - start) as u32, first.mem.load, fault)?;
+
+    // The span can grow in either direction. Emit in guest instruction order.
+    let mut cursor = start;
+    for &op in &code[..length] {
+        let item = Transfer::decode(op).unwrap();
+        if item.offset != cursor {
+            a.add(rax, item.offset - cursor)?;
+        }
+        cursor = item.offset;
+        if item.vectors == 0 {
+            regs.transfer(a, item.inst, item.mem)?;
+        } else {
+            neon::transfer(a, item.inst.rd, item.mem, item.vectors)?;
+        }
+    }
+    Ok(length)
+}
+
 fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<u8>> {
     let limit = ((PAGE - offset % PAGE) / 4).min(48);
     let mut code = Vec::with_capacity(limit as usize);
@@ -575,7 +731,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
             },
             Lowered::Pointer(pointer) => {
                 slow_paths += 1;
-                terminated = pointer.returns;
+                terminated = pointer.branch.is_some();
             }
             Lowered::Vector(vector) => {
                 if first_vector.is_none() || vector.is_memory() {
@@ -583,8 +739,8 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
                 }
                 first_vector.get_or_insert(code.len());
             }
-            Lowered::ZeroLine => slow_paths += 1,
-            Lowered::ConditionalCompare | Lowered::Strip => {}
+            Lowered::ZeroLine | Lowered::ThreadId(TPIDR_EL1) => slow_paths += 1,
+            Lowered::ThreadId(_) | Lowered::ConditionalCompare | Lowered::Strip => {}
         }
 
         code.push((op, raw));
@@ -607,7 +763,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
 
     let mut flags = None;
     let next = start.wrapping_add(code.len() as u64 * 4);
-    let mut ops = code.into_iter().enumerate().peekable();
+    let mut ops = code.iter().copied().enumerate().peekable();
     while let Some((i, (op, raw))) = ops.next() {
         let pc = start.wrapping_add(4 * i as u64);
         let mut slow_path = |a: &mut CodeAssembler| {
@@ -624,9 +780,31 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
             Lowered::Pointer(op) => {
                 let fault = slow_path(&mut a);
                 op.emit(&mut a, &regs, fault)?;
-                if op.returns {
-                    chain(&mut a, None, true, miss)?;
+                if let Some(branch) = op.branch {
+                    let ret = matches!(branch, pointer::Branch::Return);
+                    if !ret {
+                        let link = matches!(branch, pointer::Branch::Call);
+                        // A miss must re-execute the original branch with LR intact.
+                        if bti {
+                            check_landing(&mut a, link, fault)?;
+                        }
+                        if link {
+                            a.mov(r10, pc.wrapping_add(4))?;
+                            regs.write(&mut a, 30, r10)?;
+                        }
+                    }
+                    chain(&mut a, None, ret, miss)?;
                 }
+                continue;
+            }
+            Lowered::ThreadId(offset) => {
+                if offset == TPIDR_EL1 {
+                    let fault = slow_path(&mut a);
+                    a.cmp(byte_ptr(rcx + USER), 0)?;
+                    a.jne(fault)?;
+                }
+                a.mov(rax, qword_ptr(rcx + offset))?;
+                regs.write(&mut a, zero((raw & 31) as usize), rax)?;
                 continue;
             }
             Lowered::ConditionalCompare => {
@@ -656,6 +834,12 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
                     a.je(fault)?;
                 }
 
+                if vector.is_memory()
+                    && let length @ 2.. = memory_group(&mut a, &regs, &code[i..], fault)?
+                {
+                    ops.nth(length - 2);
+                    continue;
+                }
                 // Fuse after charging fuel so both instructions keep their PCs and cost.
                 if let Some((_, (Lowered::Vector(next), word))) = ops.peek()
                     && let Some(fused) = vector.fused(raw, next, *word)
@@ -670,6 +854,10 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
         match inst.op {
             Op::Memory(mem) => {
                 let fault = slow_path(&mut a);
+                if let length @ 2.. = memory_group(&mut a, &regs, &code[i..], fault)? {
+                    ops.nth(length - 2);
+                    continue;
+                }
                 regs.address(&mut a, inst, mem)?;
                 lookup(&mut a, mem.bytes(), mem.load, fault)?;
                 regs.transfer(&mut a, inst, mem)?;
@@ -689,6 +877,10 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
             }
             Op::Indirect { link } => {
                 regs.read(&mut a, rax, inst.rn)?;
+                if bti && raw & 0xffdffc1f == 0xd61f0000 {
+                    let fault = slow_path(&mut a);
+                    check_landing(&mut a, link, fault)?;
+                }
                 if link {
                     a.mov(r10, pc.wrapping_add(4))?;
                     regs.write(&mut a, 30, r10)?;
@@ -731,7 +923,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::{BASE, SIZE};
+    use crate::system::{BASE, SIZE, Vp};
 
     const BRK: u32 = 0xd4200000;
 
@@ -936,8 +1128,6 @@ mod tests {
 
     #[test]
     fn conditional_compares_match_scalar_for_all_conditions() {
-        use crate::system::Vp;
-
         let ram = GuestMemory::allocate(SIZE);
         let mut reference = Vp::for_test(BASE, 0);
         let mut frame = Frame::default();
@@ -971,6 +1161,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn apple_indirect_calls_need_an_exact_pointer_and_validated_landing() {
+        const CALL: u32 = 0xd73f0910; // blraa x8, x16
+
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.mmu.board.apple = true;
+        vp.mmu.tcr = 16 | (16 << 16);
+        vp.mmu.sctlr = 1 << 31;
+        let ram = GuestMemory::allocate(vp.mmu.board.allocation());
+        ram.write_plain(0, &CALL).unwrap();
+        ram.write_plain(8, &BRK).unwrap();
+        vp.frame.x[8] = BASE + 8;
+        vp.frame.x[16] = 0x1234;
+        vp.pauth(0xdac10208).unwrap(); // pacia x8, x16
+        let signed = vp.frame.x[8];
+        let run = |vp: &mut Vp| {
+            let Stop::Assist(word) = vp
+                .cache
+                .run(&mut vp.frame, &vp.mmu, &ram, false, 32)
+                .unwrap()
+            else {
+                panic!("unexpected dispatch")
+            };
+            word
+        };
+
+        assert_eq!(run(&mut vp), CALL);
+        vp.branch_type(CALL, &ram).unwrap();
+        assert!(vp.pauth(CALL).unwrap());
+        assert_eq!(vp.frame.pc, BASE + 8);
+        assert!(vp.landing(&ram).unwrap());
+        assert_eq!(run(&mut vp), BRK);
+
+        vp.frame.pc = BASE;
+        vp.frame.x[30] = 99;
+        vp.cache.invalidate_bank(true);
+        assert_eq!(run(&mut vp), BRK);
+        assert_eq!(
+            (vp.frame.x[8], vp.frame.x[30], vp.frame.remaining),
+            (signed, BASE + 4, 30)
+        );
+
+        vp.frame.pc = BASE;
+        vp.frame.x[30] = 99;
+        vp.frame.x[16] ^= 1;
+        assert_eq!(run(&mut vp), CALL);
+        vp.frame.x[16] ^= 1;
+        vp.frame.x[8] ^= 1 << 50;
+        assert_eq!(run(&mut vp), CALL);
+        vp.frame.x[8] = signed;
+        assert!(vp.cache.written(BASE + 8));
+        assert_eq!(run(&mut vp), CALL);
+        assert_eq!((vp.frame.pc, vp.frame.x[30]), (BASE, 99));
+        vp.cache.remember_landing(BASE + 8, 1); // jump, not call
+        assert_eq!(run(&mut vp), CALL);
+        vp.cache.remember_landing(BASE + 8, 2);
+        vp.cache.invalidate_bank(false);
+        assert_eq!(run(&mut vp), CALL);
+    }
+
+    #[test]
+    fn thread_registers_observe_writes_and_el_changes() {
+        const KERNEL: u32 = 0xd538d088; // mrs x8, tpidr_el1
+
+        let mut vp = Vp::for_test(BASE, 77);
+        let ram = GuestMemory::allocate(SIZE);
+        ram.write_plain(0, &0xd53bd041u32).unwrap(); // mrs x1, tpidr_el0
+        ram.write_plain(4, &0xd53bd062u32).unwrap(); // mrs x2, tpidrro_el0
+        ram.write_plain(8, &KERNEL).unwrap();
+        ram.write_plain(12, &BRK).unwrap();
+        vp.register(0xd518d080).unwrap();
+        vp.register(0xd51bd060).unwrap();
+        let run = |vp: &mut Vp, user| {
+            vp.frame.pc = BASE;
+            let Stop::Assist(word) = vp
+                .cache
+                .run(&mut vp.frame, &vp.mmu, &ram, user, 32)
+                .unwrap()
+            else {
+                panic!("unexpected dispatch")
+            };
+            word
+        };
+        assert_eq!(run(&mut vp, false), BRK);
+        assert_eq!(vp.frame.x[8], 77);
+        vp.state(0);
+        vp.frame.x[0] = 56;
+        vp.frame.x[8] = 0;
+        vp.register(0xd51bd040).unwrap();
+        assert!(vp.register(0xd51bd060).is_err());
+        assert_eq!(run(&mut vp, true), KERNEL);
+        assert_eq!((vp.frame.x[1], vp.frame.x[2], vp.frame.x[8]), (56, 77, 0));
+        assert_eq!((vp.frame.pc, vp.frame.remaining), (BASE + 8, 29));
+    }
+
+    #[test]
+    fn grouped_stores_respect_order_and_fall_back_before_crossing_a_page() {
+        const FIRST: u32 = 0xf9000401; // str x1, [x0, #8]
+
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cache = Cache::default();
+        let mmu = Mmu::default();
+        let mut f = Frame {
+            pc: BASE,
+            ..Default::default()
+        };
+        ram.write_plain(0, &FIRST).unwrap();
+        ram.write_plain(4, &0xf9000002u32).unwrap(); // str x2, [x0]
+        ram.write_plain(8, &BRK).unwrap();
+        f.x[0] = BASE + PAGE;
+        f.x[1] = 10;
+        f.x[2] = 20;
+        let run = |cache: &mut Cache, f: &mut Frame| {
+            f.pc = BASE;
+            let Stop::Assist(word) = cache.run(f, &mmu, &ram, false, 4).unwrap() else {
+                panic!("unexpected dispatch")
+            };
+            word
+        };
+        assert_eq!(run(&mut cache, &mut f), FIRST);
+        cache.fill(mmu.board, f.x[0], f.x[0], Access::Write);
+        assert_eq!(run(&mut cache, &mut f), BRK);
+        assert_eq!(ram.read_plain::<u64>(PAGE).unwrap(), 20);
+        assert_eq!(ram.read_plain::<u64>(PAGE + 8).unwrap(), 10);
+        f.x[0] += PAGE - 8;
+        cache.fill(mmu.board, BASE + 2 * PAGE, BASE + 2 * PAGE, Access::Write);
+        assert_eq!(run(&mut cache, &mut f), FIRST);
+        assert_eq!((f.pc, f.remaining), (BASE, 3));
+        assert_eq!(ram.read_plain::<u64>(2 * PAGE).unwrap(), 0);
+        assert_eq!(ram.read_plain::<u64>(2 * PAGE - 8).unwrap(), 0);
     }
 
     #[test]

@@ -37,7 +37,7 @@ type restoreMedia struct {
 
 type restoreSession struct {
 	fileName                     string
-	fileData                     []byte
+	fileData                     *bootStream
 	services                     []*restoreMux
 	asyncRequests, asyncWaits    int
 	assetRequests, assetQueued   int
@@ -304,6 +304,12 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	}
 
 	switch name {
+	case "FirmwareUpdaterData", "FirmwareUpdaterDataV2":
+		if session.fileData != nil {
+			return nil, errors.New("firmware updater during boot object transfer")
+		}
+
+		return session.firmwareUpdater(args)
 	case "NORData":
 		if session.fileData != nil {
 			return nil, errors.New("NORData during boot object transfer")

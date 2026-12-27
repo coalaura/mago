@@ -70,8 +70,10 @@ pub(super) struct Devices {
 impl Vp {
     // VMApple CPU calls from osfmk/arm64/hv_hvc.h. Keys live for this boot.
     pub(super) fn apple_hvc(&mut self, call: u32) -> Result<()> {
-        if matches!(call, 0xc1000000 | 0xc1000002..=0xc1000005) {
-            self.cache.invalidate_pointers();
+        match call {
+            0xc1000000 => self.cache.invalidate_pointers(),
+            0xc1000002..=0xc1000005 => self.cache.invalidate_bank(call == 0xc1000003),
+            _ => {}
         }
 
         let dev = self.boot.target.apple()?;

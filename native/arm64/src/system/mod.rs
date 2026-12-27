@@ -362,8 +362,11 @@ impl Vp {
             std::mem::swap(&mut self.frame.x[31], &mut self.other_sp);
         }
 
-        if changed & (12 | PAN) != 0 {
+        if changed & 12 != 0 {
             self.cache.flush();
+        } else if changed & PAN != 0 {
+            // PAN affects privileged loads and stores, never fetch permissions.
+            self.cache.clear_data();
         }
 
         self.pstate = value & (0x3cf | PAN | UAO | DIT | BTYPE);
@@ -647,12 +650,13 @@ impl Vp {
 
             let entry = self.frame.pc;
             let user = self.user();
+            let start = profile.as_ref().and_then(|profile| profile.begin(self));
             let stop = self
                 .cache
                 .run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?;
-            if let Some(profile) = &mut profile {
-                profile.observe(entry, self, &stop);
-            }
+            let assist_timing = profile
+                .as_mut()
+                .and_then(|profile| profile.observe(entry, self, &stop, start));
             if let Stop::Fault(fault) = stop {
                 self.abort(fault)?;
                 continue;
@@ -666,6 +670,9 @@ impl Vp {
                 let powered_off = self
                     .assist(word, ram, io, poll)
                     .with_context(|| format!("instruction {word:#010x}"))?;
+                if let (Some(timing), Some(profile)) = (assist_timing, &mut profile) {
+                    profile.finish_assist(timing);
+                }
                 let mask_changed = self.pstate & (IRQ | FIQ) != old_mask;
                 if word == WFI || mask_changed || self.mmio != prev_mmio {
                     irq_poll = 0;

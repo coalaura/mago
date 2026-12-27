@@ -14,6 +14,7 @@ use std::mem::offset_of;
 // MOVDQA requires all full register slots to be 16-byte aligned, including on Windows.
 const _: () = assert!(align_of::<Frame>() >= 16 && offset_of!(Frame, vectors).is_multiple_of(16));
 
+#[derive(Clone, Copy)]
 pub(super) enum Vector {
     Memory(Memory, usize),
     Xor,
@@ -110,6 +111,26 @@ fn slot(reg: usize) -> AsmMemoryOperand {
     xmmword_ptr(rcx + (offset_of!(Frame, vectors) + 16 * reg) as i32)
 }
 
+// RAX contains the already validated RAM offset.
+pub(super) fn transfer(a: &mut CodeAssembler, rd: usize, mem: Memory, count: usize) -> Result<()> {
+    for index in 0..count {
+        let register = if index == 0 {
+            rd
+        } else {
+            mem.pair.unwrap_or((rd + index) & 31)
+        };
+        let address = xmmword_ptr(rdx + rax + (index * 16) as i32);
+        if mem.load {
+            a.movdqu(xmm0, address)?;
+            a.movdqa(slot(register), xmm0)?;
+        } else {
+            a.movdqa(xmm0, slot(register))?;
+            a.movdqu(address, xmm0)?;
+        }
+    }
+    Ok(())
+}
+
 impl Vector {
     pub(super) fn is_memory(&self) -> bool {
         matches!(self, Self::Memory(..))
@@ -154,21 +175,7 @@ impl Vector {
                 // Validate the entire access before updating registers or RAM.
                 // Misses take the usual fault/MMIO path.
                 lookup(a, 16 * count as u32, mem.load, fault)?;
-                for index in 0..count {
-                    let register = if index == 0 {
-                        rd
-                    } else {
-                        mem.pair.unwrap_or((rd + index) & 31)
-                    };
-                    let address = xmmword_ptr(rdx + rax + (index * 16) as i32);
-                    if mem.load {
-                        a.movdqu(xmm0, address)?;
-                        a.movdqa(slot(register), xmm0)?;
-                    } else {
-                        a.movdqa(xmm0, slot(register))?;
-                        a.movdqu(address, xmm0)?;
-                    }
-                }
+                transfer(a, rd, mem, count)?;
                 if mem.writeback != 0 {
                     regs.read(a, rax, rn)?;
                     a.add(rax, mem.writeback)?;

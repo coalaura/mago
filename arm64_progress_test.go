@@ -45,6 +45,28 @@ func TestASRRecentRate(t *testing.T) {
 	report(time.Second, "100.00%, 75.00 MiB/s, ETA 0s")
 }
 
+func TestASRHostSample(t *testing.T) {
+	start := time.Now()
+	window := asrWindow{size: 1000 << 20}
+
+	sample := func(elapsed time.Duration, mib uint64, want float64) {
+		t.Helper()
+
+		got := window.sample(start.Add(elapsed), mib<<20)
+		if got != want {
+			t.Fatalf("at %d MiB got %v, want %v", mib, got, want)
+		}
+	}
+
+	// Both ACKs overshoot the thresholds. Report 72 MiB in eight seconds once.
+	sample(0, 0, 0)
+	sample(21*time.Second, 11, 0)
+	sample(26*time.Second, 59, 0)
+	sample(29*time.Second, 83, 9)
+	sample(30*time.Second, 92, 0)
+	sample(130*time.Second, 1000, 0)
+}
+
 func TestRestoreProgressWatchdog(t *testing.T) {
 	wasQuiet := quiet
 	quiet = true

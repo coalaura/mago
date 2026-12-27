@@ -15,6 +15,9 @@ const RANKED_WIDTH: usize = "0xffffffffffffffff x8192, ".len();
 struct Sample {
     entry: u64,
     assist: Option<(u64, u32)>,
+    instructions: u64,
+    dispatch_time: Duration,
+    assist_time: Duration,
 }
 
 pub(super) struct Profile {
@@ -50,20 +53,53 @@ impl Profile {
         }
     }
 
-    pub(super) fn observe(&mut self, entry: u64, vp: &Vp, stop: &Stop) {
-        if vp.entries >= self.next {
-            // Jitter avoids repeatedly hitting the same phase of a loop.
-            self.next = vp.entries + 1 + self.random() % 2048;
-            let assist = match *stop {
-                Stop::Assist(word) => Some((vp.frame.pc, word)),
-                _ => None,
-            };
-            self.record(Sample { entry, assist });
-        }
+    // Time sampled entries only. Omit cold compilations from the warm
+    // dispatch percentiles, but keep them in the instruction counts.
+    pub(super) fn begin(&self, vp: &Vp) -> Option<(Instant, u64)> {
+        (vp.entries >= self.next).then(|| (Instant::now(), vp.cache.compiled))
+    }
 
+    pub(super) fn observe(
+        &mut self,
+        entry: u64,
+        vp: &Vp,
+        stop: &Stop,
+        start: Option<(Instant, u64)>,
+    ) -> Option<(Instant, usize)> {
         if vp.entries.is_multiple_of(4096) && self.since.elapsed().as_secs() >= 15 {
             self.report(vp);
         }
+
+        let (start, compiled) = start?;
+        // Jitter avoids repeatedly hitting the same phase of a loop.
+        self.next = vp.entries + 1 + self.random() % 2048;
+        let assist = match *stop {
+            Stop::Assist(word) => Some((vp.frame.pc, word)),
+            _ => None,
+        };
+        let instructions = if matches!(stop, Stop::Fault(_)) {
+            0
+        } else {
+            super::QUANTUM - vp.frame.remaining
+        };
+        let dispatch_time = if compiled == vp.cache.compiled {
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        let index = self.record(Sample {
+            entry,
+            assist,
+            instructions,
+            dispatch_time,
+            assist_time: Duration::ZERO,
+        })?;
+
+        assist.map(|_| (Instant::now(), index))
+    }
+
+    pub(super) fn finish_assist(&mut self, (start, index): (Instant, usize)) {
+        self.samples[index].assist_time = start.elapsed();
     }
 
     fn random(&mut self) -> u64 {
@@ -73,18 +109,20 @@ impl Profile {
         self.seed
     }
 
-    fn record(&mut self, sample: Sample) {
+    fn record(&mut self, sample: Sample) -> Option<usize> {
         self.seen += 1;
         if self.samples.len() < CAPACITY {
             self.samples.push(sample);
-            return;
+            return Some(self.samples.len() - 1);
         }
 
         // Reservoir sampling keeps long intervals representative.
         let index = (self.random() % self.seen) as usize;
         if index < CAPACITY {
             self.samples[index] = sample;
+            return Some(index);
         }
+        None
     }
 
     fn report(&mut self, vp: &Vp) {
@@ -144,6 +182,29 @@ impl Profile {
             self.samples.len()
         );
 
+        // Long chains are underrepresented in exit counts. Rank their
+        // entry PCs by guest work and report sampled times separately.
+        let mut work = HashMap::with_capacity(self.samples.len());
+        let mut dispatch_times = Vec::with_capacity(self.samples.len());
+        let mut assist_times = Vec::with_capacity(self.samples.len());
+
+        for sample in &self.samples {
+            *work.entry(sample.entry).or_insert(0u64) += sample.instructions;
+            if !sample.dispatch_time.is_zero() {
+                dispatch_times.push(sample.dispatch_time);
+            }
+            if !sample.assist_time.is_zero() {
+                assist_times.push(sample.assist_time);
+            }
+        }
+
+        eprintln!(
+            "ARM64 | sampled ns p50/p95: warm dispatch {}, assist {} | entry PCs by guest instructions [{}]",
+            percentiles(&mut dispatch_times),
+            percentiles(&mut assist_times),
+            ranked(work)
+        );
+
         self.since = Instant::now();
         self.instructions = vp.instructions;
         self.entries = vp.entries;
@@ -191,12 +252,27 @@ fn cpu_time() -> Option<Duration> {
     None
 }
 
+fn percentiles(times: &mut [Duration]) -> String {
+    if times.is_empty() {
+        return "n/a".into();
+    }
+    times.sort_unstable();
+    format!(
+        "{}/{}",
+        times[times.len() / 2].as_nanos(),
+        times[times.len() * 95 / 100].as_nanos()
+    )
+}
+
 fn top(values: impl Iterator<Item = u64>) -> String {
     let mut counts = HashMap::new();
     for value in values {
-        *counts.entry(value).or_insert(0u32) += 1;
+        *counts.entry(value).or_insert(0u64) += 1;
     }
+    ranked(counts)
+}
 
+fn ranked(counts: HashMap<u64, u64>) -> String {
     let mut ranked: Vec<_> = counts.into_iter().collect();
     ranked.sort_unstable_by_key(|&(value, count)| (Reverse(count), value));
 

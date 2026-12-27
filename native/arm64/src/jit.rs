@@ -21,6 +21,10 @@ pub struct Frame {
     pub vectors: [u128; 32],
     pub fp_enabled: bool,
     pub zva_enabled: bool,
+    pub user: bool,
+    pub tpidr_el1: u64,
+    pub tpidr_el0: u64,
+    pub tpidrro_el0: u64,
 }
 
 pub const QUANTUM: u64 = 32_768;

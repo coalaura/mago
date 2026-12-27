@@ -130,13 +130,31 @@ func (session *restoreSession) bootObject(kind string, args dict) (dict, error) 
 		name = "__CryptexManifest__"
 	}
 
+	stream, err := session.openBootObject(kind, name, args["IsRecoveryOS"] == true)
+	if err != nil {
+		return nil, err
+	}
+
+	debug("VMApple | serving %s (%d bytes)", name, stream.remaining)
+
+	session.fileName = name
+	session.fileData = stream
+
+	return session.nextFileData()
+}
+
+func (session *restoreSession) openBootObject(kind, name string, recovery bool) (*bootStream, error) {
+	if part, ok := restoreVolumes[name]; ok && (kind == "SourceBootObjectV4" || kind == "SourceBootObjectV5") {
+		return session.openVolume(name, part)
+	}
+
 	var (
 		data []byte
 		err  error
 	)
 
 	if kind == "PersonalizedBootObjectV3" && restoreObjects[name].sha256 == "" {
-		data, err = session.signedObject(name, args["IsRecoveryOS"] == true)
+		data, err = session.signedObject(name, recovery)
 	} else {
 		data, err = session.object(name)
 	}
@@ -145,26 +163,7 @@ func (session *restoreSession) bootObject(kind string, args dict) (dict, error) 
 		return nil, err
 	}
 
-	debug("VMApple | serving %s (%d bytes)", name, len(data))
-
-	session.fileName = name
-	session.fileData = data
-
-	return session.nextFileData(), nil
-}
-
-func (session *restoreSession) nextFileData() dict {
-	if len(session.fileData) == 0 {
-		session.fileData = nil
-
-		return dict{"FileDataDone": true}
-	}
-
-	size := min(len(session.fileData), 8192)
-	chunk := session.fileData[:size]
-	session.fileData = session.fileData[size:]
-
-	return dict{"FileData": chunk}
+	return bootBytes(data), nil
 }
 
 func (session *restoreSession) policyRequest(args dict) (dict, []byte, error) {

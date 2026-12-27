@@ -29,7 +29,9 @@ struct Entry {
 
 #[repr(C)]
 pub(super) struct Results {
-    stamp: u64,
+    // VMApple switches A and B keys independently. A change to either
+    // bank cannot affect the other bank's results.
+    stamp: [u64; 2],
     // A sized Box has one pointer, loaded by the generated code.
     entries: Box<[Entry; SLOTS]>,
 }
@@ -37,7 +39,7 @@ pub(super) struct Results {
 impl Default for Results {
     fn default() -> Self {
         Self {
-            stamp: GENERATION,
+            stamp: [GENERATION; 2],
             entries: vec![Entry::default(); SLOTS]
                 .try_into()
                 .expect("one pointer entry per slot"),
@@ -46,27 +48,39 @@ impl Default for Results {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Branch {
+    Call,
+    Jump,
+    Return,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Op {
     kind: u32,
     rd: usize,
     rn: usize,
-    pub(super) returns: bool,
+    pub(super) branch: Option<Branch>,
 }
 
-// Kinds 0..7 encode the key and sign/authenticate operation. Returns
-// authenticate LR with SP but only update PC. Leave BR/BLR to BTI handling.
+// Branches authenticate into the PC. Read both inputs before updating LR.
 pub(super) fn decode(w: u32) -> Option<Op> {
-    let (kind, rd, rn, returns) = match w {
+    let (kind, rd, rn, branch) = match w {
         0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {
-            ((w >> 6 & 1) | (w >> 5 & 4), 30, 31, false)
+            ((w >> 6 & 1) | (w >> 5 & 4), 30, 31, None)
         }
-        0xd65f0bff | 0xd65f0fff => (4 | (w >> 10 & 1), 30, 31, true),
-        _ if w & 0xffffe000 == 0xdac10000 && w & 31 != 31 => (
-            w >> 10 & 7,
-            (w & 31) as usize,
-            (w >> 5 & 31) as usize,
-            false,
-        ),
+        0xd65f0bff | 0xd65f0fff => (4 | (w >> 10 & 1), 30, 31, Some(Branch::Return)),
+        _ if w & 0xffdff800 == 0xd71f0800 => {
+            let target = (w >> 5 & 31) as usize;
+            let link = w & (1 << 21) != 0;
+            if target == 31 || (!link && !matches!(target, 16 | 17)) {
+                return None;
+            }
+            let branch = if link { Branch::Call } else { Branch::Jump };
+            (4 | (w >> 10 & 1), target, (w & 31) as usize, Some(branch))
+        }
+        _ if w & 0xffffe000 == 0xdac10000 && w & 31 != 31 => {
+            (w >> 10 & 7, (w & 31) as usize, (w >> 5 & 31) as usize, None)
+        }
         _ => return None,
     };
 
@@ -74,7 +88,7 @@ pub(super) fn decode(w: u32) -> Option<Op> {
         kind,
         rd,
         rn,
-        returns,
+        branch,
     })
 }
 
@@ -116,17 +130,24 @@ impl Cache {
     // Key, diversifier, TCR and SCTLR writes end the block. On wrap,
     // clear all entries before reusing a generation, preserving USER.
     pub fn invalidate_pointers(&mut self) {
+        self.invalidate_bank(false);
+        self.invalidate_bank(true);
+    }
+
+    pub fn invalidate_bank(&mut self, key_b: bool) {
         let table = &mut self.tables.pointers;
-        table.stamp = table.stamp.wrapping_add(GENERATION);
-        if table.stamp < GENERATION {
+        let stamp = &mut table.stamp[usize::from(key_b)];
+        *stamp = stamp.wrapping_add(GENERATION);
+        if *stamp < GENERATION {
             table.entries.fill(Entry::default());
-            table.stamp += GENERATION;
+            *stamp += GENERATION;
         }
     }
 
     pub fn set_pointer_mode(&mut self, user: bool) {
-        let stamp = &mut self.tables.pointers.stamp;
-        *stamp = (*stamp & !USER) | if user { USER } else { 0 };
+        for stamp in &mut self.tables.pointers.stamp {
+            *stamp = (*stamp & !USER) | if user { USER } else { 0 };
+        }
     }
 
     pub fn remember_pointer(&mut self, word: u32, frame: &Frame, result: u64) {
@@ -140,13 +161,18 @@ impl Cache {
         table.entries[hash as usize % SLOTS] = Entry {
             input,
             modifier,
-            stamp: table.stamp + u64::from(op.kind),
+            stamp: table.stamp[op.bank()] + u64::from(op.kind),
             result,
         };
     }
 }
 
 impl Op {
+    // The low bit selects key A or B for both signing and authentication.
+    fn bank(self) -> usize {
+        self.kind as usize & 1
+    }
+
     fn salt(self) -> u32 {
         self.kind * 0x9e37
     }
@@ -173,13 +199,15 @@ impl Op {
         a.jne(slow)?;
         a.cmp(qword_ptr(r10 + offset_of!(Entry, modifier) as i32), r11)?;
         a.jne(slow)?;
-        a.mov(rax, qword_ptr(r9 + STAMP))?;
+
+        let stamp = STAMP + (self.bank() * size_of::<u64>()) as i32;
+        a.mov(rax, qword_ptr(r9 + stamp))?;
         a.add(rax, self.kind as i32)?;
         a.cmp(qword_ptr(r10 + offset_of!(Entry, stamp) as i32), rax)?;
         a.jne(slow)?;
 
         a.mov(rax, qword_ptr(r10 + offset_of!(Entry, result) as i32))?;
-        if !self.returns {
+        if self.branch.is_none() {
             regs.write(a, self.rd, rax)?;
         }
         Ok(())

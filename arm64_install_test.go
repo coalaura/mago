@@ -642,7 +642,7 @@ func TestSigningTransport(t *testing.T) {
 	}
 
 	for _, bad := range invalid {
-		_, err := parseTicket([]byte(bad))
+		_, err := parseTicket([]byte(bad), "ApImg4Ticket")
 		if err == nil {
 			t.Fatal("accepted invalid ticket response")
 		}
@@ -738,7 +738,7 @@ func TestRestoreNORRequest(t *testing.T) {
 		started:      true,
 		media:        media,
 		systemTicket: []byte("cached"),
-		fileData:     []byte{1},
+		fileData:     bootBytes([]byte{1}),
 	}
 
 	request := dict{"MsgType": "DataRequestMsg", "DataType": "NORData"}
@@ -972,12 +972,16 @@ func TestASRReset(t *testing.T) {
 
 func TestRestoreFileTransfer(t *testing.T) {
 	data := bytes.Repeat([]byte{1, 2, 3}, 8193)
-	session := restoreSession{started: true, fileData: data}
+	session := restoreSession{started: true, fileData: bootBytes(data)}
 
 	out := make([]byte, 0, len(data))
 
 	for session.fileData != nil {
-		msg := session.nextFileData()
+		msg, err := session.nextFileData()
+		if err != nil {
+			t.Fatal(err)
+		}
+
 		if msg["FileDataDone"] == true {
 			if !bytes.Equal(out, data) {
 				t.Fatal("early end of file")
@@ -1003,11 +1007,16 @@ func TestRestoreFileDataWindow(t *testing.T) {
 
 	for _, size := range sizes {
 		data := bytes.Repeat([]byte{0xab}, size)
-		session := restoreSession{started: true, fileName: "test", fileData: data}
+		session := restoreSession{started: true, fileName: "test", fileData: bootBytes(data)}
 		mux := restoreMux{connected: true}
 
 		// bootObject returns the first chunk in response to DataRequestMsg.
-		err := mux.enqueue(session.nextFileData())
+		msg, err := session.nextFileData()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = mux.enqueue(msg)
 		if err != nil {
 			t.Fatal(err)
 		}

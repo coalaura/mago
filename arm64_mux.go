@@ -124,6 +124,8 @@ func (session *restoreSession) addService(service *restoreMux) {
 }
 
 func (session *restoreSession) closeServices() {
+	session.closeFile()
+
 	// Cancel every pending download before waiting for any worker to exit.
 	for _, service := range session.services {
 		service.image.close()
@@ -567,7 +569,12 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		// The peer may wait for FileDataDone before sending another ACK.
 		// Fill the segment across plist boundaries while the window is open.
 		for mux.controlChannel() && session.fileData != nil && len(mux.outgoing) < room {
-			err := mux.enqueue(session.nextFileData())
+			chunk, err := session.nextFileData()
+			if err != nil {
+				return nil, err
+			}
+
+			err = mux.enqueue(chunk)
 			if err != nil {
 				return nil, err
 			}
@@ -805,6 +812,10 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 
 // Canonical volume metadata can arrive alone or in a firmware group.
 func firmwareReply(message dict) (string, bool) {
+	if response, ok := message["FirmwareResponseData"].(dict); ok {
+		return "FirmwareResponseData", largeFirmware(response)
+	}
+
 	large := message["KernelCacheFile"] != nil || message["SystemImageCanonicalMetadataFile"] != nil
 
 	if message["NorImageData"] != nil {

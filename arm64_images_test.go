@@ -218,7 +218,7 @@ func TestRestoreImageErrors(t *testing.T) {
 		}
 	}
 
-	session.fileData = []byte{1}
+	session.fileData = bootBytes([]byte{1})
 
 	request["DataType"] = "FUDData"
 	request["Arguments"] = dict{"FUDImageList": true}

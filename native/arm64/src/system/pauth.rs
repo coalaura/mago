@@ -228,6 +228,7 @@ impl Vp {
                     (w >> 10 & 1) as usize,
                     Authenticate,
                 );
+                self.cache.remember_pointer(w, &self.frame, target);
                 if w & (1 << 21) != 0 {
                     self.write(30, self.frame.pc.wrapping_add(4));
                 }

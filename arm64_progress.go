@@ -21,8 +21,29 @@ type restoreMonitor struct {
 }
 
 type asrWindow struct {
-	since                 time.Time
-	previous, acked, size uint64
+	since, started, bulkStart time.Time
+	bulkBytes                 uint64
+	previous, acked, size     uint64
+}
+
+// Measure the 1-8% interval at actual ACK boundaries, independently of
+// the periodic rate display. The full transfer rate includes startup.
+func (window *asrWindow) sample(now time.Time, acked uint64) float64 {
+	previous := window.acked
+	window.acked = acked
+
+	start := window.size / 100
+	if previous < start && acked >= start {
+		window.bulkStart = now
+		window.bulkBytes = acked
+	}
+
+	end := window.size * 8 / 100
+	if previous < end && acked >= end && !window.bulkStart.IsZero() && now.After(window.bulkStart) {
+		return float64(acked-window.bulkBytes) / (1 << 20) / now.Sub(window.bulkStart).Seconds()
+	}
+
+	return 0
 }
 
 func (window *asrWindow) report(now time.Time, port uint16) string {
@@ -77,14 +98,18 @@ func (monitor *restoreMonitor) payload(port uint16, size, acked uint64) {
 
 	window := monitor.streams[port]
 	if window == nil {
-		window = &asrWindow{since: now, size: size}
+		window = &asrWindow{since: now, started: now, size: size}
 		monitor.streams[port] = window
 	} else if acked <= window.acked {
 		return
 	}
 
 	monitor.last = now
-	window.acked = acked
+
+	speed := window.sample(now, acked)
+	if speed > 0 {
+		debug("VMApple | ASR 1-8%% host ACK average %.2f MiB/s (port=%d)", speed, port)
+	}
 
 	if acked != size {
 		return
@@ -92,6 +117,13 @@ func (monitor *restoreMonitor) payload(port uint16, size, acked uint64) {
 
 	if !quiet {
 		log.Subln(window.report(now, port))
+	}
+
+	elapsed := now.Sub(window.started)
+	if elapsed > 0 {
+		average := float64(size) / (1 << 20) / elapsed.Seconds()
+
+		debug("VMApple | ASR full payload host ACK average %.2f MiB/s in %s (port=%d)", average, elapsed.Round(time.Millisecond), port)
 	}
 
 	delete(monitor.streams, port)

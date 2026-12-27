@@ -35,10 +35,6 @@ type firmwareNonces struct {
 	ap, sep []byte
 }
 
-type ticketResponse struct {
-	ApImg4Ticket []byte
-}
-
 // Apple Root CA: https://www.apple.com/appleca/AppleIncRootCertificate.cer
 //
 //go:embed assets/apple-root-ca.pem
@@ -335,6 +331,17 @@ func checkSigningTLS(ctx context.Context, client *http.Client) error {
 }
 
 func requestTicket(ctx context.Context, client *http.Client, data dict) ([]byte, error) {
+	reply, err := requestPersonalization(ctx, client, data, "ApImg4Ticket")
+	if err != nil {
+		return nil, err
+	}
+
+	return reply["ApImg4Ticket"].([]byte), nil
+}
+
+// Updaters consume the complete response, including any component data.
+// Ordinary boot objects only need the enclosed ApImg4Ticket.
+func requestPersonalization(ctx context.Context, client *http.Client, data dict, ticket string) (dict, error) {
 	body, err := plist.Marshal(data, plist.XMLFormat)
 	if err != nil {
 		return nil, err
@@ -368,10 +375,10 @@ func requestTicket(ctx context.Context, client *http.Client, data dict) ([]byte,
 		return nil, errors.New("oversized ticket response")
 	}
 
-	return parseTicket(response)
+	return parseTicket(response, ticket)
 }
 
-func parseTicket(data []byte) ([]byte, error) {
+func parseTicket(data []byte, ticket string) (dict, error) {
 	header, content, ok := bytes.Cut(data, []byte("&REQUEST_STRING="))
 	status, detail, _ := strings.Cut(string(header), "&MESSAGE=")
 
@@ -383,18 +390,19 @@ func parseTicket(data []byte) ([]byte, error) {
 		return nil, errors.New("invalid ticket response")
 	}
 
-	var resp ticketResponse
+	var resp dict
 
 	_, err := plist.Unmarshal(content, &resp)
 	if err != nil {
 		return nil, errors.New("invalid response property list")
 	}
 
-	if !isManifest(resp.ApImg4Ticket) {
-		return nil, errors.New("response has no Image4 manifest")
+	manifest, _ := resp[ticket].([]byte)
+	if !isManifest(manifest) {
+		return nil, fmt.Errorf("response has no Image4 manifest for %s", ticket)
 	}
 
-	return resp.ApImg4Ticket, nil
+	return resp, nil
 }
 
 // Check framing only. The Apple guest authenticates the ticket.

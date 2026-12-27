@@ -80,11 +80,12 @@ impl Vp {
             _ => 0,
         };
         let user_accessible = matches!(reg, Reg::FPCR | Reg::FPSR)
+            || raw == 0xde83 && !write
             || raw == 0xda11 && self.mmu.sctlr & 512 != 0
             || self.regs.get(&0xc708).copied().unwrap_or_default() & user_timer != 0
             || matches!(
                 raw,
-                0xda10 | 0xda15 | 0xde82 | 0xde83 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
+                0xda10 | 0xda15 | 0xde82 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
             );
         ensure!(
             !self.user() || user_accessible,
@@ -158,6 +159,9 @@ impl Vp {
                         // Timers are level-triggered, including while IRQs are masked.
                         self.pending();
                     }
+                    0xc684 => self.frame.tpidr_el1 = value,
+                    0xde82 => self.frame.tpidr_el0 = value,
+                    0xde83 => self.frame.tpidrro_el0 = value,
                     _ if stored(raw) => {
                         self.regs.insert(raw, value);
                         if raw == super::simd::CPACR_EL1 {
@@ -237,6 +241,9 @@ impl Vp {
                             _ => timer.compare,
                         }
                     }
+                    0xc684 => self.frame.tpidr_el1,
+                    0xde82 => self.frame.tpidr_el0,
+                    0xde83 => self.frame.tpidrro_el0,
                     _ if stored(raw) => self.regs.get(&raw).copied().unwrap_or_default(),
                     _ => bail!("unsupported MRS {reg:?} ({raw:#x})"),
                 },
@@ -260,10 +267,9 @@ fn stored(raw: u32) -> bool {
             | 0xc510
             | 0xc518
             | 0xc640..=0xc66f
-            | 0xc681..=0xc684
+            | 0xc681..=0xc683
             | 0xc708
             | 0xd000
             | 0xda20..=0xda21
-            | 0xde82..=0xde83
     )
 }

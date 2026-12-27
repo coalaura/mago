@@ -46,18 +46,19 @@ impl Vp {
                 return Ok(false);
             }
         };
+        let kind = (self.pstate & BTYPE) >> 10;
         if guarded {
             let Some(offset) = self.mmu.board.offset(pa, 4, Access::Fetch) else {
                 self.abort(Fault::external(pc, Access::Fetch))?;
                 return Ok(false);
             };
-            let kind = (self.pstate & BTYPE) >> 10;
             let strict = self.mmu.sctlr & (1 << if self.user() { 35 } else { 36 }) != 0;
             if !allowed(ram.read_plain(offset)?, kind, strict) {
                 self.exception(false, 0x36000000 | kind, pc);
                 return Ok(false);
             }
         }
+        self.cache.remember_landing(pc, kind);
         self.pstate &= !BTYPE;
         Ok(true)
     }
