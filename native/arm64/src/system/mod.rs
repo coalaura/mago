@@ -461,7 +461,7 @@ impl Vp {
         (self.start.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64
     }
 
-    fn pending(&mut self) -> bool {
+    fn update_timers(&mut self) {
         let now = self.ticks();
 
         for (timer, intid) in self.timers.iter_mut().zip([30, 27]) {
@@ -471,39 +471,49 @@ impl Vp {
             }
             timer.pending = high;
         }
-
-        self.gic.priority != 0
-            && ((self.gic.enable && self.gic.dist.irq_pending(&self.gic.cpu, true)) || self.fiq())
     }
 
-    fn fiq(&self) -> bool {
-        self.gic.group0 && self.gic.dist.irq_pending(&self.gic.cpu, false)
+    // ISR_EL1 reports the interrupt lines before PSTATE.DAIF masking.
+    // Only ICC_IAR reads acknowledge them. This VP has no SError source.
+    fn interrupt_status(&mut self) -> u64 {
+        self.update_timers();
+        if self.gic.priority == 0 {
+            return 0;
+        }
+
+        let mut status = 0;
+        if self.gic.enable && self.gic.dist.irq_pending(&self.gic.cpu, true) {
+            status |= IRQ;
+        }
+        if self.gic.group0 && self.gic.dist.irq_pending(&self.gic.cpu, false) {
+            status |= FIQ;
+        }
+        status
+    }
+
+    fn interrupts_unmasked(&self) -> bool {
+        self.pstate & IRQ == 0 || self.gic.group0 && self.pstate & FIQ == 0
     }
 
     fn take_interrupt(&mut self) -> bool {
-        let irq = self.pstate & IRQ == 0;
-        let fiq = self.pstate & FIQ == 0;
-        let unmasked = irq || self.gic.group0 && fiq;
-        if !unmasked || !self.pending() {
+        if !self.interrupts_unmasked() {
             return false;
         }
 
-        if fiq && self.fiq() {
-            self.exception(true, 0, self.frame.pc);
-            self.frame.pc = self.frame.pc.wrapping_add(128);
-            return true;
+        let pending = self.interrupt_status() & !self.pstate;
+        if pending == 0 {
+            return false;
         }
 
-        let irq_enabled = irq && self.gic.enable;
-        if irq_enabled && (!self.gic.group0 || self.gic.dist.irq_pending(&self.gic.cpu, true)) {
-            self.exception(true, 0, self.frame.pc);
-            return true;
+        self.exception(true, 0, self.frame.pc);
+        if pending & FIQ != 0 {
+            self.frame.pc = self.frame.pc.wrapping_add(128);
         }
-        false
+        true
     }
 
     fn wait(&mut self, poll: &mut impl FnMut()) -> Result<()> {
-        while !self.pending() {
+        while self.interrupt_status() == 0 {
             ensure!(
                 match self.boot.target {
                     Target::Apple(_) => self.start.elapsed() < apple::PROBE_TIMEOUT,
@@ -650,9 +660,7 @@ impl Vp {
             // Linked blocks already run for up to QUANTUM instructions.
             // Avoid taking the GIC locks on every assisted instruction in
             // XNU. Recheck on interrupt-mask changes, WFI and device I/O.
-            if self.instructions >= irq_poll
-                && (self.pstate & IRQ == 0 || self.gic.group0 && self.pstate & FIQ == 0)
-            {
+            if self.instructions >= irq_poll && self.interrupts_unmasked() {
                 if self.take_interrupt() {
                     continue;
                 }

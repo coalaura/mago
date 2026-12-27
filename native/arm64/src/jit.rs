@@ -29,6 +29,8 @@ pub struct Frame {
     pub exclusive_pa: u64,
     pub exclusive_size: usize,
     pub ram_base: u64,
+    // Maximum remaining budget on a taken internal branch during a probe.
+    pub side_exit_remaining: u64,
 }
 
 pub const QUANTUM: u64 = 32_768;

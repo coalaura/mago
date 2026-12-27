@@ -188,7 +188,7 @@ impl Vp {
                         }
 
                         // Timers are level-triggered, including while IRQs are masked.
-                        self.pending();
+                        self.update_timers();
                     }
                     0xc684 => self.frame.tpidr_el1 = value,
                     0xde82 => self.frame.tpidr_el0 = value,
@@ -272,6 +272,7 @@ impl Vp {
                             _ => timer.compare,
                         }
                     }
+                    0xc608 => self.interrupt_status(), // ISR_EL1
                     0xc684 => self.frame.tpidr_el1,
                     0xde82 => self.frame.tpidr_el0,
                     0xde83 => self.frame.tpidrro_el0,
@@ -303,4 +304,80 @@ fn stored(raw: u32) -> bool {
             | 0xd000
             | 0xda20..=0xda21
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::system::{BASE, FIQ, GICD, GICR, IRQ, Vp};
+
+    const ISR: u32 = 0xd538c109; // MRS X9, ISR_EL1
+
+    fn timer_vp() -> Vp {
+        let mut vp = Vp::for_test(BASE, 0);
+        // Group 1 physical timer, group 0 virtual timer.
+        for (addr, value) in [
+            (GICD, 3u32),
+            (GICR + 0x10080, 1 << 30),
+            (GICR + 0x10100, (1 << 30) | (1 << 27)),
+        ] {
+            assert!(vp.gic.dist.write(addr, &value.to_le_bytes(), |_| {}));
+        }
+        vp.gic.priority = 255;
+        vp.gic.enable = true;
+        vp.gic.group0 = true;
+        vp
+    }
+
+    fn read_isr(vp: &mut Vp) -> u64 {
+        vp.register(ISR).unwrap();
+        vp.frame.x[9]
+    }
+
+    #[test]
+    fn status_tracks_timer_levels_without_acknowledging() {
+        let mut vp = timer_vp();
+        assert_eq!(read_isr(&mut vp), 0);
+
+        vp.timers[0].compare = u64::MAX;
+        vp.timers[0].ctl = 1;
+        assert_eq!(read_isr(&mut vp), 0);
+        vp.timers[0].compare = 0;
+        assert_eq!(read_isr(&mut vp), IRQ);
+
+        vp.timers[1].ctl = 1;
+        assert_eq!(read_isr(&mut vp), IRQ | FIQ);
+        assert!(!vp.take_interrupt()); // Both masked in PSTATE at reset.
+        assert_eq!(read_isr(&mut vp), IRQ | FIQ);
+
+        vp.gic.priority = 0;
+        assert_eq!(read_isr(&mut vp), 0);
+        vp.gic.priority = 255;
+
+        vp.frame.x[0] = 3; // CNTV_CTL_EL0.IMASK
+        vp.register(0xd51be320).unwrap();
+        assert_eq!(read_isr(&mut vp), IRQ);
+
+        vp.register(0xd538cc01).unwrap(); // ICC_IAR1_EL1
+        assert_eq!(vp.frame.x[1], 30);
+        assert_eq!(read_isr(&mut vp), 0);
+    }
+
+    #[test]
+    fn status_is_privileged_and_fiq_has_its_own_mask() {
+        let mut vp = timer_vp();
+        vp.timers[1].ctl = 1;
+        vp.pstate &= !IRQ;
+        assert!(!vp.take_interrupt());
+
+        vp.gic.group0 = false;
+        assert_eq!(vp.interrupt_status(), 0);
+        vp.gic.group0 = true;
+
+        vp.pstate &= !FIQ;
+        assert!(vp.take_interrupt());
+        assert_eq!(vp.frame.pc, vp.vbar + 0x300);
+
+        vp.state(0);
+        assert!(vp.register(ISR).is_err());
+    }
 }

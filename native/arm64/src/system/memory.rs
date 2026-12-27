@@ -20,7 +20,7 @@ fn authenticated_load(w: u32) -> bool {
     w & 0xff200400 == 0xf8200400
 }
 
-fn replicate(w: u32) -> bool {
+pub(super) fn replicate(w: u32) -> bool {
     w & 0xbffff000 == 0x0d40c000 // LD1R
 }
 

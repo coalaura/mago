@@ -28,6 +28,8 @@ struct Sample {
     path: &'static str,
     outcome: &'static str,
     mmio_address: Option<u64>,
+    evicted: bool,
+    revisited: bool,
 }
 
 // Snapshot counters only for sampled assists. A memory opcode alone cannot
@@ -36,6 +38,8 @@ pub(super) struct AssistTiming {
     start: Instant,
     index: usize,
     refills: [u64; 2],
+    evictions: u64,
+    revisits: u64,
     faults: u64,
     mmio: u64,
     invalidations: u64,
@@ -209,6 +213,8 @@ impl Profile {
             },
             outcome: "other",
             mmio_address: None,
+            evicted: false,
+            revisited: false,
         })?;
 
         assist.map(|(_, word)| {
@@ -216,6 +222,8 @@ impl Profile {
             AssistTiming {
                 index,
                 refills: vp.cache.refills,
+                evictions: vp.cache.events.data_evictions,
+                revisits: vp.cache.events.data_revisits,
                 faults: vp.faults,
                 mmio: vp.mmio,
                 invalidations: vp.invalidations,
@@ -228,6 +236,8 @@ impl Profile {
         let elapsed = timing.start.elapsed();
         let sample = &mut self.samples[timing.index];
         sample.assist_time = elapsed;
+        sample.evicted = vp.cache.events.data_evictions != timing.evictions;
+        sample.revisited = vp.cache.events.data_revisits != timing.revisits;
         sample.outcome = if vp.faults != timing.faults {
             "fault"
         } else if vp.mmio != timing.mmio {
@@ -353,6 +363,13 @@ impl Profile {
                 events.tlbi_wide - self.events.tlbi_wide,
                 events.branch_faults - self.events.branch_faults,
             );
+            // Count 4 KiB slots here. A single 16 KiB guest walk can
+            // fill four slices and a store may also populate the load TLB.
+            eprintln!(
+                "ARM64 | data TLB slot evictions {}, refills of last evicted tag {}",
+                events.data_evictions - self.events.data_evictions,
+                events.data_revisits - self.events.data_revisits,
+            );
             let recovery = std::mem::take(&mut self.recovery.totals);
             eprintln!(
                 "ARM64 | translation flush wall us {}, first {RECOVERY_ENTRIES} dispatches after flush: {} entries, {} link misses, {} fetch walks, {} data refills",
@@ -382,6 +399,20 @@ impl Profile {
         eprintln!(
             "ARM64 | {} samples, dispatch PCs [{pcs}], assist PCs [{exits}], opcodes [{words}]",
             self.samples.len()
+        );
+
+        let rank_pcs = |select: fn(&Sample) -> bool| {
+            top(self
+                .samples
+                .iter()
+                .filter(|s| select(s))
+                .filter_map(|s| s.assist.map(|(pc, _)| pc)))
+        };
+        eprintln!(
+            "ARM64 | sampled data TLB refill PCs [{}], eviction PCs [{}], last-evicted refill PCs [{}]",
+            rank_pcs(|s| s.outcome == "TLB refill"),
+            rank_pcs(|s| s.evicted),
+            rank_pcs(|s| s.revisited),
         );
 
         // Long chains are underrepresented in exit counts. Rank their
@@ -624,12 +655,18 @@ mod tests {
             let timing = profile.observe(BASE, &mut vp, &stop, start).unwrap();
             match outcome {
                 "MMIO" => vp.mmio += 1,
-                "TLB refill" => vp.cache.refills[1] += 1,
+                "TLB refill" => {
+                    vp.cache.refills[1] += 1;
+                    vp.cache.events.data_evictions += 4;
+                    vp.cache.events.data_revisits += 1;
+                }
                 _ => vp.faults += 1,
             }
             profile.finish_assist(timing, &vp);
             let sample = profile.samples.last().unwrap();
             assert_eq!((sample.path, sample.outcome), ("guard", outcome));
+            assert_eq!(sample.evicted, outcome == "TLB refill");
+            assert_eq!(sample.revisited, outcome == "TLB refill");
         }
     }
 

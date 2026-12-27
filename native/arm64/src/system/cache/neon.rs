@@ -1,12 +1,12 @@
-//! Integer Advanced SIMD lowering for the system JIT. Only volatile Win64
-//! XMM registers are scratch. Store the result after consuming all sources,
+//! Integer Advanced SIMD lowering for the system JIT. The trampoline saves
+//! the nonvolatile XMM pins. Store the result after consuming all sources,
 //! including the old destination when it is also an input.
 
 use super::{Lowered, lookup};
 use crate::decode::{Instruction, Memory, Op, Operand, zero};
 use crate::emit::Allocation;
 use crate::jit::Frame;
-use crate::system::memory::simd_memory;
+use crate::system::memory::{replicate, simd_memory};
 use anyhow::Result;
 use iced_x86::code_asm::*;
 use std::mem::offset_of;
@@ -18,6 +18,7 @@ const _: () = assert!(align_of::<Frame>() >= 16 && offset_of!(Frame, vectors).is
 pub(super) enum Vector {
     Memory(Memory, usize),
     Literal(u64),
+    Replicate(u32),
     Xor,
     Or,
     And,
@@ -51,6 +52,7 @@ pub(super) enum Vector {
     PairStart,
     PairEnd,
     Widen,
+    WidenShift(u32),
     Compare,
     ZipLow,
     SumBytes,
@@ -134,7 +136,8 @@ pub(super) fn decode(w: u32) -> Option<Vector> {
     }
     let imm = w >> 16 & 127;
     Some(match w & 0xffe0fc00 {
-        0x4e000000 if is_x86_feature_detected!("ssse3") => Table,
+        _ if w & 0xbfe08c00 == 0x0e000000 && is_x86_feature_detected!("ssse3") => Table,
+        _ if w & 0x9f80fc00 == 0x0f00a400 && (8..64).contains(&imm) => WidenShift(imm),
         _ if matches!(w & !31, 0x6f00e400 | 0x4f00e400) => Zero,
         0x6e201c00 => Xor,
         0x4ea01c00 => Or,
@@ -168,6 +171,7 @@ pub(super) fn decode(w: u32) -> Option<Vector> {
             }
             Memory(mem, 1 + usize::from(mem.pair.is_some()))
         }
+        _ if replicate(w) => Replicate(1 << (w >> 10 & 3)),
         _ if matches!(w & 0xffbf0000, 0x4c000000 | 0x4c9f0000) => return contiguous(w),
         _ => return None,
     })
@@ -246,6 +250,90 @@ fn slot(reg: usize) -> AsmMemoryOperand {
     xmmword_ptr(rcx + (offset_of!(Frame, vectors) + 16 * reg) as i32)
 }
 
+// Interleave the selected half with zero or the lane sign mask.
+fn widen(a: &mut CodeAssembler, dst: AsmRegisterXmm, w: u32, size: u32) -> Result<()> {
+    a.pxor(xmm2, xmm2)?;
+    if w & (1 << 29) == 0 {
+        match size {
+            0 => a.pcmpgtb(xmm2, dst)?,
+            1 => a.pcmpgtw(xmm2, dst)?,
+            _ => a.pcmpgtd(xmm2, dst)?,
+        }
+    }
+    match (w >> 30, size) {
+        (0, 0) => a.punpcklbw(dst, xmm2)?,
+        (0, 1) => a.punpcklwd(dst, xmm2)?,
+        (0, _) => a.punpckldq(dst, xmm2)?,
+        (_, 0) => a.punpckhbw(dst, xmm2)?,
+        (_, 1) => a.punpckhwd(dst, xmm2)?,
+        _ => a.punpckhdq(dst, xmm2)?,
+    }
+    Ok(())
+}
+
+fn splat_byte(a: &mut CodeAssembler, dst: AsmRegisterXmm, byte: u32) -> Result<()> {
+    a.mov(eax, byte * 0x01010101)?;
+    a.movd(dst, eax)?;
+    a.pshufd(dst, dst, 0u32)?;
+    Ok(())
+}
+
+fn table_lookup(
+    a: &mut CodeAssembler,
+    rn: usize,
+    indices: AsmMemoryOperand,
+    count: u32,
+) -> Result<()> {
+    // Adding 0x70 with saturation sets PSHUFB's zero bit for indices >= 16
+    // while preserving the low nibble of every valid index.
+    splat_byte(a, xmm1, 0x70)?;
+    a.movdqa(xmm0, slot(rn))?;
+    if count == 1 {
+        a.paddusb(xmm1, indices)?;
+        a.pshufb(xmm0, xmm1)?;
+        return Ok(());
+    }
+
+    a.movdqa(xmm2, indices)?;
+    splat_byte(a, xmm3, 16)?;
+    a.movdqa(xmm4, xmm2)?;
+    a.paddusb(xmm4, xmm1)?;
+    a.pshufb(xmm0, xmm4)?;
+
+    // Wrapping subtraction moves earlier indices above 0x7f. Each
+    // additional register contributes only its own 16-byte window.
+    for i in 1..count {
+        a.psubb(xmm2, xmm3)?;
+        a.movdqa(xmm4, xmm2)?;
+        a.paddusb(xmm4, xmm1)?;
+        a.movdqa(xmm5, slot((rn + i as usize) & 31))?;
+        a.pshufb(xmm5, xmm4)?;
+        a.por(xmm0, xmm5)?;
+    }
+    Ok(())
+}
+
+// DUP and LD1R both broadcast the low element of RAX.
+fn duplicate(a: &mut CodeAssembler, size: u32, short: bool) -> Result<()> {
+    if size == 8 {
+        a.movq(xmm0, rax)?;
+        a.punpcklqdq(xmm0, xmm0)?;
+    } else {
+        a.movd(xmm0, eax)?;
+        if size == 1 {
+            a.punpcklbw(xmm0, xmm0)?;
+        }
+        if size <= 2 {
+            a.punpcklwd(xmm0, xmm0)?;
+        }
+        a.pshufd(xmm0, xmm0, 0u32)?;
+    }
+    if short {
+        a.movq(xmm0, xmm0)?;
+    }
+    Ok(())
+}
+
 // RAX contains the already validated RAM offset.
 pub(super) fn transfer(a: &mut CodeAssembler, rd: usize, mem: Memory, count: usize) -> Result<()> {
     for index in 0..count {
@@ -298,7 +386,7 @@ fn continues_run(next: Option<&(Lowered, u32)>) -> bool {
     }
 }
 
-// XMM0 is available as a sixth pin unless it holds the AES zero key.
+// XMM0 is available as the last pin unless it holds the AES zero key.
 // Scalar ALU operations and TLB checks use only GPRs.
 pub(super) fn accumulate(
     a: &mut CodeAssembler,
@@ -307,7 +395,7 @@ pub(super) fn accumulate(
     mut guard: impl FnMut(CodeLabel, usize, Spills),
 ) -> Result<usize> {
     use Vector::*;
-    let host = [xmm1, xmm2, xmm3, xmm4, xmm5, xmm0];
+    let host = [xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm0];
     let mut dirty = [None; 32];
     let mut count = 0;
     let mut consumed = 0;
@@ -485,8 +573,30 @@ pub(super) fn accumulate(
 }
 
 impl Vector {
+    // Pure XMM operations can bridge two transfers in a single guarded
+    // span. They must preserve RAX and all guest general registers.
+    pub(super) fn preserves_address(self) -> bool {
+        use Vector::*;
+        matches!(
+            self,
+            Xor | And
+                | Or
+                | Add
+                | Sub
+                | Reverse(_)
+                | Schedule0
+                | Schedule1
+                | Rounds(_)
+                | PairStart
+                | PairEnd
+        )
+    }
+
     pub(super) fn is_memory(&self) -> bool {
-        matches!(self, Self::Memory(..) | Self::Literal(_))
+        matches!(
+            self,
+            Self::Memory(..) | Self::Literal(_) | Self::Replicate(_)
+        )
     }
 
     // Fuse AESE/AESD only with the matching in-place MixColumns instruction.
@@ -635,34 +745,28 @@ impl Vector {
                     }
                 }
             }
+            WidenShift(imm) => {
+                let size = imm.ilog2() - 3;
+                let shift = imm - (8 << size);
+                a.movdqa(xmm0, n)?;
+                widen(a, xmm0, w, size)?;
+                if shift != 0 {
+                    match size {
+                        0 => a.psllw(xmm0, shift)?,
+                        1 => a.pslld(xmm0, shift)?,
+                        _ => a.psllq(xmm0, shift)?,
+                    }
+                }
+            }
             Widen => {
                 // ADDL/SUBL widen both inputs. ADDW/SUBW use the entire
                 // first register even when Q selects the upper source half.
                 let size = w >> 22 & 3;
                 a.movdqa(xmm0, n)?;
                 a.movdqa(xmm1, m)?;
-                let mut extend = |dst: AsmRegisterXmm| -> Result<()> {
-                    a.pxor(xmm2, xmm2)?;
-                    if w & (1 << 29) == 0 {
-                        match size {
-                            0 => a.pcmpgtb(xmm2, dst)?,
-                            1 => a.pcmpgtw(xmm2, dst)?,
-                            _ => a.pcmpgtd(xmm2, dst)?,
-                        }
-                    }
-                    match (w >> 30, size) {
-                        (0, 0) => a.punpcklbw(dst, xmm2)?,
-                        (0, 1) => a.punpcklwd(dst, xmm2)?,
-                        (0, _) => a.punpckldq(dst, xmm2)?,
-                        (_, 0) => a.punpckhbw(dst, xmm2)?,
-                        (_, 1) => a.punpckhwd(dst, xmm2)?,
-                        _ => a.punpckhdq(dst, xmm2)?,
-                    }
-                    Ok(())
-                };
-                extend(xmm1)?;
+                widen(a, xmm1, w, size)?;
                 if w & 0x1000 == 0 {
-                    extend(xmm0)?;
+                    widen(a, xmm0, w, size)?;
                 }
                 if w & 0x8000 != 0 {
                     // Byte MULL/MLAL. Products fit exactly in 16 bits.
@@ -733,14 +837,21 @@ impl Vector {
                 }
             }
             Table => {
-                // One-register TBL. Saturating addition keeps the low nibble
-                // for indices 0..15 and sets PSHUFB's zero bit for all others.
-                a.mov(eax, 0x70707070u32)?;
-                a.movd(xmm1, eax)?;
-                a.pshufd(xmm1, xmm1, 0u32)?;
-                a.paddusb(xmm1, m)?;
-                a.movdqa(xmm0, n)?;
-                a.pshufb(xmm0, xmm1)?;
+                let count = 1 + (w >> 13 & 3);
+                table_lookup(a, rn, m, count)?;
+                if w & 0x1000 != 0 {
+                    // TBX keeps the old destination for out-of-range bytes.
+                    splat_byte(a, xmm1, count * 16 - 1)?;
+                    a.movdqa(xmm2, m)?;
+                    a.psubusb(xmm2, xmm1)?;
+                    a.pxor(xmm1, xmm1)?;
+                    a.pcmpeqb(xmm2, xmm1)?;
+                    a.pandn(xmm2, d)?;
+                    a.por(xmm0, xmm2)?;
+                }
+                if short_result(w) {
+                    a.movq(xmm0, xmm0)?;
+                }
             }
             Extract(bytes) => {
                 a.movdqa(xmm0, m)?;
@@ -808,22 +919,19 @@ impl Vector {
             }
             Duplicate(size) => {
                 regs.read(a, rax, zero(rn))?;
-                if size == 8 {
-                    a.movq(xmm0, rax)?;
-                    a.punpcklqdq(xmm0, xmm0)?;
-                } else {
-                    a.movd(xmm0, eax)?;
-                    if size == 1 {
-                        a.punpcklbw(xmm0, xmm0)?;
-                    }
-                    if size <= 2 {
-                        a.punpcklwd(xmm0, xmm0)?;
-                    }
-                    a.pshufd(xmm0, xmm0, 0u32)?;
-                    if w >> 30 == 0 {
-                        a.movq(xmm0, xmm0)?;
-                    }
+                duplicate(a, size, short_result(w))?;
+            }
+            Replicate(size) => {
+                // LD1R reads just one element, including at a page edge.
+                regs.read(a, rax, rn)?;
+                lookup(a, size, true, fault)?;
+                match size {
+                    1 => a.movzx(eax, byte_ptr(rdx + rax))?,
+                    2 => a.movzx(eax, word_ptr(rdx + rax))?,
+                    4 => a.mov(eax, dword_ptr(rdx + rax))?,
+                    _ => a.mov(rax, qword_ptr(rdx + rax))?,
                 }
+                duplicate(a, size, short_result(w))?;
             }
             Fmov => {
                 let wide = w >> 31 != 0;
@@ -1034,8 +1142,18 @@ mod tests {
         for imm in [16, 31, 32, 63, 64, 87, 127] {
             words.extend([0x4f005420 | (imm << 16), 0x6f000420 | (imm << 16)]);
         }
-        if is_x86_feature_detected!("ssse3") {
-            words.push(0x4e020020);
+        for q in [0, 1 << 30] {
+            for imm in [8, 15, 16, 31, 32, 63] {
+                words.extend([0x0f00a420 | q | imm << 16, 0x2f00a420 | q | imm << 16]);
+            }
+            if is_x86_feature_detected!("ssse3") {
+                for len in 0..4 {
+                    for tbx in [0, 1 << 12] {
+                        let bits = q | len << 13 | tbx;
+                        words.extend([0x0e020020 | bits, 0x0e0203e0 | bits]);
+                    }
+                }
+            }
         }
         if is_x86_feature_detected!("aes") {
             words.extend([0x4e284820, 0x4e285820, 0x4e286820, 0x4e287820]);
@@ -1076,9 +1194,41 @@ mod tests {
         for op in [
             0x0ee21020, 0x2ee28c20, 0x6e180c20, 0x0ee28420, 0x4f0f5420, 0x6f000420, 0x4cdf0840,
             0x7d400020, 0x4e001c20, 0x4e101c20, 0x4e043c20, 0x0e083c20, 0x0e042c20, 0x4e082c20,
-            0x0e080c20, 0x4e030c20,
+            0x0e080c20, 0x4e030c20, 0x0f07a420, 0x6f40a420,
         ] {
             assert!(super::decode(op).is_none());
+        }
+    }
+
+    #[test]
+    fn replicate_load_checks_one_element_and_clears_unused_bytes() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.frame.fp_enabled = true;
+        let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        ram.write_at(2 * PAGE - 8, &bytes).unwrap();
+        vp.cache
+            .fill(Board::default(), BASE + PAGE, BASE + PAGE, Access::Read);
+        for i in 0..8u32 {
+            let word = 0x0d40c040 | ((i & 3) << 10) | ((i >> 2) << 30);
+            let len = 1usize << (i & 3);
+            let pc = u64::from(i) * 8;
+            ram.write_plain(pc, &word).unwrap();
+            ram.write_plain(pc + 4, &BRK).unwrap();
+            vp.frame.x[2] = BASE + 2 * PAGE - len as u64;
+            vp.frame.pc = BASE + pc;
+            vp.frame.vectors[0] = u128::MAX;
+            assert_eq!(run(&mut vp, &ram), BRK);
+            let mut expected = [0u8; 16];
+            let width = if i < 4 { 8 } else { 16 };
+            for lane in expected[..width].chunks_exact_mut(len) {
+                lane.copy_from_slice(&bytes[8 - len..]);
+            }
+            assert_eq!(vp.frame.vectors[0].to_le_bytes(), expected);
+            vp.frame.x[2] += 1;
+            vp.frame.pc = BASE + pc;
+            assert_eq!(run(&mut vp, &ram), word);
+            assert_eq!(vp.frame.vectors[0].to_le_bytes(), expected);
         }
     }
 
