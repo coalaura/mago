@@ -296,7 +296,7 @@ impl Vp {
 
             if map.offset(pa, *len, access).is_some() {
                 if !unprivileged && !transfer.exclusive && self.exclusive.is_none() {
-                    self.cache.fill(map, va, pa, access);
+                    self.cache.fill_data(&self.mmu, va, pa, access);
                 }
             } else if count != *len
                 || transfer.exclusive

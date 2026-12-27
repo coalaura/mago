@@ -32,6 +32,10 @@ const (
 	restoreLocal  = 49152
 	plistLimit    = 8 << 20
 
+	// Fit a 128 KiB ASR window in nine frames. Leave room for the mux
+	// header and a short final USB packet within each 16 KiB OUT transfer.
+	muxASRChunk = 15 << 10
+
 	firmwareLogInterval = 512 << 10
 
 	// Reserve one extra transfer for a short ASR tail or an ACK.
@@ -200,7 +204,10 @@ func (mux *restoreMux) packet(flags byte, data []byte) []byte {
 }
 
 func (mux *restoreMux) enqueue(message dict) error {
-	format := plist.XMLFormat
+	return mux.enqueuePlist(message, plist.XMLFormat)
+}
+
+func (mux *restoreMux) enqueuePlist(message dict, format int) error {
 	limit := plistLimit
 
 	// The separate URLAsset port always uses binary plists.
@@ -243,7 +250,16 @@ func (mux *restoreMux) enqueue(message dict) error {
 // A URLAsset can share the control stream with other plists. Track the
 // end of its frame, including the length prefix, in USBMux sequence space.
 func (mux *restoreMux) queueReply(reply dict, session *restoreSession) error {
-	err := mux.enqueue(reply)
+	// Keep the control stream's small objects and FileDataDone in XML.
+	// Binary volume frames avoid base64 expansion and guest XML parsing.
+	format := plist.XMLFormat
+
+	stream := session.fileData
+	if stream != nil && stream.binary && reply["FileData"] != nil {
+		format = plist.BinaryFormat
+	}
+
+	err := mux.enqueuePlist(reply, format)
 	if err != nil {
 		return err
 	}
@@ -544,13 +560,18 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 	}
 
 	before := mux.sent
+	segment := muxChunk
+
 	streaming := mux.image != nil && mux.image.stream != nil
+	if streaming {
+		segment = muxASRChunk
+	}
 
 	// USBMux advertises its receive window in 256-byte units.
 	window := int(order.Uint16(frame[30:])) << 8
 
 	for len(packets) < muxBatchSize {
-		room := min(muxChunk, window-int(mux.sent-ack))
+		room := min(segment, window-int(mux.sent-ack))
 		if room <= 0 {
 			break
 		}
@@ -574,7 +595,7 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 				return nil, err
 			}
 
-			err = mux.enqueue(chunk)
+			err = mux.queueReply(chunk, session)
 			if err != nil {
 				return nil, err
 			}
@@ -753,7 +774,7 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 	}()
 
 	frame := make([]byte, muxLimit)
-	batch := make([]byte, 1, 1+muxBatchSize*(4+muxHeader+muxChunk))
+	batch := make([]byte, 1, 1+muxBatchSize*(4+muxHeader+muxASRChunk))
 
 	for first := true; ; first = false {
 		_, err := io.ReadFull(reader, frame[:4])

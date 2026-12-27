@@ -93,10 +93,11 @@ impl Vp {
         );
 
         if write {
-            if matches!(reg, Reg::SCTLR | Reg::TCR_EL1)
-                || matches!(raw, 0xc108..=0xc10b | 0xc110..=0xc113)
-            {
+            if matches!(reg, Reg::SCTLR | Reg::TCR_EL1) {
                 self.cache.invalidate_pointers();
+            } else if matches!(raw, 0xc108..=0xc10b | 0xc110..=0xc113) {
+                // IA/DA and IB/DB are independent banks.
+                self.cache.invalidate_bank(raw & 2 != 0);
             }
 
             match reg {

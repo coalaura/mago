@@ -135,6 +135,22 @@ func (session *restoreSession) bootObject(kind string, args dict) (dict, error) 
 		return nil, err
 	}
 
+	if stream.sum != nil {
+		// Honor a smaller requested payload even when the receive window is larger.
+		requested, _ := args["DataChunkSize"].(uint64)
+		if requested > 0 && requested < uint64(len(stream.buffer)) {
+			if stream.encrypted && requested < uint64(len(aeaHeader)) {
+				stream.close()
+
+				return nil, errors.New("AEA chunk cannot contain the header")
+			}
+
+			stream.buffer = stream.buffer[:requested]
+		}
+
+		debug("VMApple | volume chunk=%d binary=%t prefetch=%t", len(stream.buffer), stream.binary, stream.prefetch != nil)
+	}
+
 	debug("VMApple | serving %s (%d bytes)", name, stream.remaining)
 
 	session.fileName = name

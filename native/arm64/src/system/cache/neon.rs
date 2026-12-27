@@ -2,7 +2,7 @@
 //! XMM registers are scratch. Store the result after consuming all sources,
 //! including the old destination when it is also an input.
 
-use super::lookup;
+use super::{Lowered, lookup};
 use crate::decode::{Instruction, Memory, Op, Operand, zero};
 use crate::emit::Allocation;
 use crate::jit::Frame;
@@ -129,6 +129,98 @@ pub(super) fn transfer(a: &mut CodeAssembler, rd: usize, mem: Memory, count: usi
         }
     }
     Ok(())
+}
+
+// Cache up to five full-width accumulators in volatile Win64 registers.
+// Only non-faulting, in-place operations enter a run. Commit every dirty Q
+// before any memory check, branch, assist or other instruction. XMM0 is
+// reserved for the zero round key. No state survives a block boundary.
+pub(super) fn accumulate(a: &mut CodeAssembler, code: &[(Lowered, u32)]) -> Result<usize> {
+    use Vector::*;
+    let host = [xmm1, xmm2, xmm3, xmm4, xmm5];
+    let mut dirty = [None; 32];
+    let mut count = 0;
+    let mut consumed = 0;
+    let mut zero_key = false;
+    while let Some(&(Lowered::Vector(mut op), word)) = code.get(consumed) {
+        let rd = (word & 31) as usize;
+        let rn = (word >> 5 & 31) as usize;
+        let rm = (word >> 16 & 31) as usize;
+        let mut length = 1;
+        if let Some(&(Lowered::Vector(next), raw)) = code.get(consumed + 1)
+            && let Some(fused) = op.fused(word, &next, raw)
+        {
+            op = fused;
+            length = 2;
+        }
+        let source = match op {
+            AesRound(_) | Aes(0 | 1) => rn,
+            Xor | And | Or | Add | Sub if rd == rn => rm,
+            Xor | And | Or | Add if rd == rm => rn,
+            _ => break,
+        };
+        let dst = if let Some(reg) = dirty[rd] {
+            reg
+        } else if count < host.len() {
+            let reg = host[count];
+            count += 1;
+            dirty[rd] = Some(reg);
+            a.movdqa(reg, slot(rd))?;
+            reg
+        } else {
+            break;
+        };
+        // Read the latest value even when an accumulator becomes another
+        // lane's source or the key aliases the destination.
+        macro_rules! apply {
+            ($ins:ident) => {
+                if let Some(src) = dirty[source] {
+                    a.$ins(dst, src)?;
+                } else {
+                    a.$ins(dst, slot(source))?;
+                }
+            };
+        }
+        match op {
+            AesRound(_) | Aes(0 | 1) => {
+                apply!(pxor);
+                if !zero_key {
+                    a.pxor(xmm0, xmm0)?;
+                    zero_key = true;
+                }
+                match op {
+                    AesRound(false) => a.aesenc(dst, xmm0)?,
+                    AesRound(true) => a.aesdec(dst, xmm0)?,
+                    Aes(0) => a.aesenclast(dst, xmm0)?,
+                    Aes(1) => a.aesdeclast(dst, xmm0)?,
+                    _ => unreachable!(),
+                }
+            }
+            Xor => apply!(pxor),
+            And => apply!(pand),
+            Or => apply!(por),
+            Add => match word >> 22 & 3 {
+                0 => apply!(paddb),
+                1 => apply!(paddw),
+                2 => apply!(paddd),
+                _ => apply!(paddq),
+            },
+            Sub => match word >> 22 & 3 {
+                0 => apply!(psubb),
+                1 => apply!(psubw),
+                2 => apply!(psubd),
+                _ => apply!(psubq),
+            },
+            _ => unreachable!(),
+        }
+        consumed += length;
+    }
+    for (rd, reg) in dirty.into_iter().enumerate() {
+        if let Some(reg) = reg {
+            a.movdqa(slot(rd), reg)?;
+        }
+    }
+    Ok(consumed)
 }
 
 impl Vector {

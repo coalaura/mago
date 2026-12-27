@@ -842,9 +842,17 @@ func TestASR(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		if image.stream != nil && image.offset == asrChunk && len(packets) != 9 {
+			t.Fatalf("first ASR window used %d frames", len(packets))
+		}
+
 		var out []byte
 
 		for _, pkt := range packets {
+			if len(pkt) > 16<<10 {
+				t.Fatal("oversized USB OUT transfer")
+			}
+
 			if binary.BigEndian.Uint16(pkt[12:]) != tx {
 				t.Fatal("USB sequence gap")
 			}

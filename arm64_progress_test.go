@@ -13,6 +13,11 @@ import (
 	"time"
 )
 
+type ackSample struct {
+	previous, acked, seconds uint64
+	want                     float64
+}
+
 func TestASRRecentRate(t *testing.T) {
 	now := time.Now()
 	window := asrWindow{since: now, size: 300 << 20, acked: 75 << 20}
@@ -162,7 +167,7 @@ func TestASRPrefetch(t *testing.T) {
 
 	source := &appleExtent{ctx: t.Context(), client: client, end: int64(len(payload))}
 
-	reader := prefetchASR(source)
+	reader := prefetchExtent(source)
 	defer reader.close()
 
 	got := make([]byte, len(payload))
@@ -200,7 +205,30 @@ func TestASRPrefetchClose(t *testing.T) {
 		return nil, req.Context().Err()
 	})
 
-	reader := prefetchASR(&appleExtent{ctx: t.Context(), client: client, end: 1})
+	reader := prefetchExtent(&appleExtent{ctx: t.Context(), client: client, end: 1})
 	<-started
 	reader.close()
+}
+
+func TestSustainedACKInterval(t *testing.T) {
+	samples := [...]ackSample{
+		{0, 99, 3, 0},
+		{99, 101, 4, 0},
+		{101, 949, 45, 0},
+		{949, 951, 46, 850.0 / 42},
+		{951, 1000, 49, 0},
+	}
+
+	var span ackInterval
+
+	start := time.Now()
+
+	for _, sample := range samples {
+		now := start.Add(time.Duration(sample.seconds) * time.Second)
+
+		got := span.rate(now, sample.previous<<20, sample.acked<<20, 100<<20, 950<<20)
+		if got != sample.want {
+			t.Fatalf("after %d MiB got %v, want %v", sample.acked, got, sample.want)
+		}
+	}
 }

@@ -202,6 +202,10 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			session.failure = fmt.Sprintf("%.100q (%d) %.240q", name, result, detail)
 		}
 
+		if !complete && (name == "create_production_ucrt" || name == "create_production_dcrt") {
+			debug("VMApple | %s: no PurpleReverseProxy service on this transport. Guest certificate issuance may be unavailable", name)
+		}
+
 		if !complete && !quiet {
 			log.Subf("Restore checkpoint %.100q\n", name)
 		}

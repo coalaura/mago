@@ -1,6 +1,7 @@
 //! Single-VP block cache. Generated code is immutable after publication.
 //! Only private, tagged slots can link blocks. The dispatcher owns every
 //! executable mapping and unlinks it before eviction.
+mod atomic;
 mod neon;
 mod pointer;
 
@@ -17,6 +18,7 @@ use std::mem::offset_of;
 use std::time::{Duration, Instant};
 
 const LINES: usize = 256;
+const DEFAULT_BLOCK: u64 = 96;
 const LINKS: usize = 16384;
 const SPILL: usize = 1024;
 const RETURNS: usize = 512;
@@ -177,6 +179,10 @@ pub struct Cache {
     pages: HashMap<u64, CodePage>,
     resident: usize,
     pub compiled: u64,
+    pub generated_bytes: u64,
+    pub link_misses: u64,
+    pub refills: [u64; 2],
+    block_limit: Option<u64>,
     pub translation: Duration,
     pub evicted: usize,
     tables: Box<Tables>,
@@ -212,12 +218,19 @@ enum Lowered {
     Vector(neon::Vector),
     Pointer(pointer::Op),
     ThreadId(i32),
+    Atomic(atomic::Op),
+    CountZeros,
+    LongMultiply,
     ZeroLine,
     ConditionalCompare,
     Strip,
 }
 
 impl Cache {
+    pub fn block_limit(&self) -> u64 {
+        self.block_limit.unwrap_or(DEFAULT_BLOCK)
+    }
+
     pub fn occupancy(&self) -> (usize, usize) {
         let mappings = self.pages.values().map(|page| page.mappings.len()).sum();
         (self.resident, mappings)
@@ -316,6 +329,27 @@ impl Cache {
         }
     }
 
+    // A successful 16 KiB translation proves the mapping and permissions
+    // of its four 4 KiB slices. Check RAM and code aliases per slice, and
+    // retain the 4 KiB boundary guard in emitted code.
+    pub fn fill_data(&mut self, mmu: &Mmu, va: u64, pa: u64, access: Access) {
+        let upper = va >> 55 & 1;
+        let granule = mmu.tcr >> (14 + upper * 16) & 3;
+        if mmu.sctlr & 1 != 0 && matches!((upper, granule), (0, 2) | (1, 1)) {
+            let mask = !(4 * PAGE - 1);
+            for offset in [0, PAGE, 2 * PAGE, 3 * PAGE] {
+                self.fill(
+                    mmu.board,
+                    (va & mask) + offset,
+                    (pa & mask) + offset,
+                    access,
+                );
+            }
+        } else {
+            self.fill(mmu.board, va, pa, access);
+        }
+    }
+
     pub fn fill(&mut self, board: Board, va: u64, pa: u64, access: Access) {
         let Some(offset) = board.ram(pa, 1) else {
             return;
@@ -325,6 +359,7 @@ impl Cache {
             Access::Write if !self.pages.contains_key(&(pa / PAGE)) => &mut self.tables.store,
             _ => return,
         };
+        self.refills[usize::from(access == Access::Write)] += 1;
         let index = (va / PAGE) as usize % LINES;
         let tag = va & !(PAGE - 1);
         if table[0][index].tag != tag {
@@ -359,6 +394,7 @@ impl Cache {
             return self.enter(frame, ram, mmu.board, fuel, alternate.value as *const u8);
         }
 
+        self.link_misses += 1;
         let pa = match self.tables.fetch(mmu, ram, pc, user) {
             Ok(pa) => pa,
             Err(fault) => return Ok(Stop::Fault(fault)),
@@ -390,7 +426,9 @@ impl Cache {
             code
         } else {
             let start = Instant::now();
-            let bytes = compile(ram, pc, offset, mmu.board.apple)?;
+            let limit = *self.block_limit.get_or_insert_with(configured_block_limit);
+            let bytes = compile(ram, pc, offset, mmu.board.apple, limit)?;
+            self.generated_bytes += bytes.len() as u64;
             let code = code_page.publish(pc, &bytes, &mut self.tables)?;
             self.translation += start.elapsed();
             self.compiled += 1;
@@ -435,6 +473,14 @@ impl Cache {
         } else {
             Stop::Dispatch
         })
+    }
+}
+
+fn configured_block_limit() -> u64 {
+    match std::env::var("MAGO_ARM64_BLOCK").as_deref() {
+        Ok("48") => 48,
+        Ok("128") => 128,
+        _ => DEFAULT_BLOCK,
     }
 }
 
@@ -572,6 +618,15 @@ fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
         return None;
     }
 
+    if raw & 0x7ffffc00 == 0x5ac01000 && is_x86_feature_detected!("lzcnt") {
+        return Some(Lowered::CountZeros);
+    }
+    if raw & 0xff600000 == 0x9b200000 {
+        return Some(Lowered::LongMultiply);
+    }
+    if let Some(op) = atomic::decode(raw) {
+        return Some(Lowered::Atomic(op));
+    }
     if raw & 0x3fe00410 == 0x3a400000 {
         return Some(Lowered::ConditionalCompare);
     }
@@ -671,13 +726,15 @@ fn memory_group(
         {
             break;
         }
-        if next.offset == end {
-            end += next.width();
-        } else if next.offset + next.width() == start {
-            start = next.offset;
-        } else {
+        // The entire span must fit one translation. Gaps and overlapping
+        // stores are safe because each operation still executes in order.
+        let low = start.min(next.offset);
+        let high = end.max(next.offset + next.width());
+        if high - low > 256 {
             break;
         }
+        start = low;
+        end = high;
         length += 1;
     }
     if length < 2 {
@@ -707,8 +764,8 @@ fn memory_group(
     Ok(length)
 }
 
-fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<u8>> {
-    let limit = ((PAGE - offset % PAGE) / 4).min(48);
+fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) -> Result<Vec<u8>> {
+    let limit = ((PAGE - offset % PAGE) / 4).min(limit);
     let mut code = Vec::with_capacity(limit as usize);
     let mut slow_paths = 0;
     let mut first_vector = None;
@@ -739,8 +796,14 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
                 }
                 first_vector.get_or_insert(code.len());
             }
-            Lowered::ZeroLine | Lowered::ThreadId(TPIDR_EL1) => slow_paths += 1,
-            Lowered::ThreadId(_) | Lowered::ConditionalCompare | Lowered::Strip => {}
+            Lowered::Atomic(_) | Lowered::ZeroLine | Lowered::ThreadId(TPIDR_EL1) => {
+                slow_paths += 1
+            }
+            Lowered::CountZeros
+            | Lowered::LongMultiply
+            | Lowered::ThreadId(_)
+            | Lowered::ConditionalCompare
+            | Lowered::Strip => {}
         }
 
         code.push((op, raw));
@@ -763,7 +826,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
 
     let mut flags = None;
     let next = start.wrapping_add(code.len() as u64 * 4);
-    let mut ops = code.iter().copied().enumerate().peekable();
+    let mut ops = code.iter().copied().enumerate();
     while let Some((i, (op, raw))) = ops.next() {
         let pc = start.wrapping_add(4 * i as u64);
         let mut slow_path = |a: &mut CodeAssembler| {
@@ -807,6 +870,45 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
                 regs.write(&mut a, zero((raw & 31) as usize), rax)?;
                 continue;
             }
+            Lowered::Atomic(op) => {
+                let fault = slow_path(&mut a);
+                op.emit(&mut a, &regs, raw, fault)?;
+                continue;
+            }
+            Lowered::CountZeros => {
+                regs.read(&mut a, rax, zero((raw >> 5 & 31) as usize))?;
+                if raw >> 31 == 0 {
+                    a.lzcnt(eax, eax)?;
+                } else {
+                    a.lzcnt(rax, rax)?;
+                }
+                regs.write(&mut a, zero((raw & 31) as usize), rax)?;
+                continue;
+            }
+            Lowered::LongMultiply => {
+                // SMADDL/UMADDL and their subtracting forms, including
+                // the SMULL/UMULL aliases with a zero accumulator.
+                regs.read(&mut a, rax, zero((raw >> 5 & 31) as usize))?;
+                regs.read(&mut a, r10, zero((raw >> 16 & 31) as usize))?;
+                if raw & (1 << 23) == 0 {
+                    a.movsxd(rax, eax)?;
+                    a.movsxd(r10, r10d)?;
+                } else {
+                    a.mov(eax, eax)?;
+                    a.mov(r10d, r10d)?;
+                }
+                a.imul_2(rax, r10)?;
+                if raw & 0x8000 != 0 {
+                    a.neg(rax)?;
+                }
+                let ra = (raw >> 10 & 31) as usize;
+                if ra != 31 {
+                    regs.read(&mut a, r10, ra)?;
+                    a.add(rax, r10)?;
+                }
+                regs.write(&mut a, zero((raw & 31) as usize), rax)?;
+                continue;
+            }
             Lowered::ConditionalCompare => {
                 regs.conditional_compare(&mut a, raw)?;
                 continue;
@@ -820,7 +922,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
                 zero_line(&mut a, &regs, raw, fault)?;
                 continue;
             }
-            Lowered::Vector(mut vector) => {
+            Lowered::Vector(vector) => {
                 // CPACR changes and exception returns terminate blocks. Check
                 // once, at the first vector PC, even on a linked entry.
                 let check_fp = first_vector == Some(i);
@@ -834,18 +936,16 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<
                     a.je(fault)?;
                 }
 
-                if vector.is_memory()
-                    && let length @ 2.. = memory_group(&mut a, &regs, &code[i..], fault)?
-                {
-                    ops.nth(length - 2);
+                let length = if vector.is_memory() {
+                    memory_group(&mut a, &regs, &code[i..], fault)?
+                } else {
+                    neon::accumulate(&mut a, &code[i..])?
+                };
+                if length != 0 {
+                    if length > 1 {
+                        ops.nth(length - 2);
+                    }
                     continue;
-                }
-                // Fuse after charging fuel so both instructions keep their PCs and cost.
-                if let Some((_, (Lowered::Vector(next), word))) = ops.peek()
-                    && let Some(fused) = vector.fused(raw, next, *word)
-                {
-                    vector = fused;
-                    ops.next();
                 }
                 vector.emit(&mut a, &regs, raw, fault)?;
                 continue;
@@ -990,7 +1090,9 @@ mod tests {
             frame.pc = BASE + page * PAGE;
             ram.write_plain(page * PAGE, &BRK).unwrap();
             cache.flush();
-            cache.run(&mut frame, &Mmu::default(), &ram, false, 8).unwrap();
+            cache
+                .run(&mut frame, &Mmu::default(), &ram, false, 8)
+                .unwrap();
         }
 
         cache.reclaim(2);
@@ -1309,5 +1411,213 @@ mod tests {
             Stop::Dispatch
         ));
         assert_eq!((f.pc, f.remaining), (BASE, 0));
+    }
+
+    #[test]
+    fn extended_scalar_operations_match_the_interpreter() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let mut reference = Vp::for_test(BASE, 0);
+        let mut pc = 0;
+        for word in [
+            0x5ac0110fu32,
+            0xdac01108,
+            0x5ac013ff,
+            0x9baf7cf4,
+            0x9b218042,
+            0x9ba10000,
+            0x9b21fc1f,
+        ] {
+            if word & 0x7ffffc00 == 0x5ac01000 && !is_x86_feature_detected!("lzcnt") {
+                assert!(lower(word, BASE, false).is_none());
+                continue;
+            }
+            ram.write_plain(pc, &word).unwrap();
+            ram.write_plain(pc + 4, &BRK).unwrap();
+            for input in [0, 1, 1u64 << 31, 1u64 << 40, u64::MAX] {
+                vp.frame.x = std::array::from_fn(|i| input.wrapping_add(i as u64));
+                vp.frame.x[8] = input;
+                vp.frame.x[0] = input;
+                vp.frame.nzcv = [1, 0, 1, 1];
+                vp.frame.pc = BASE + pc;
+                reference.frame.x = vp.frame.x;
+                reference.scalar(word).unwrap();
+                let stop = vp
+                    .cache
+                    .run(&mut vp.frame, &vp.mmu, &ram, false, 8)
+                    .unwrap();
+                assert!(matches!(stop, Stop::Assist(BRK)), "{word:x}");
+                assert_eq!(vp.frame.x, reference.frame.x, "{word:x}");
+                assert_eq!(vp.frame.nzcv, [1, 0, 1, 1]);
+            }
+            pc += 8;
+        }
+    }
+
+    #[test]
+    fn accumulator_runs_spill_before_fault_and_keep_aliased_inputs() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let mut reference = Vp::for_test(BASE, 0);
+        let mut code = vec![
+            0x6e221c00u32,
+            0x4ea01c21,
+            0x4e218400,
+            0x6e208421,
+            0x4e211c42,
+            0x4ea01c63,
+            0x6e201c84,
+            0x6e201ca5,
+            0x6e201ca5,
+        ];
+        if is_x86_feature_detected!("aes") {
+            code.extend([
+                0x4e284820, 0x4e286800, 0x4e284801, 0x4e286821, 0x4e285800, 0x4e287800,
+            ]);
+        }
+        let load = 0x3dc00043u32;
+        for (i, word) in code.iter().chain([&load, &BRK]).enumerate() {
+            ram.write_plain(i as u64 * 4, word).unwrap();
+        }
+        vp.frame.vectors = std::array::from_fn(|i| u128::MAX / 37 * (i + 1) as u128);
+        reference.frame.vectors = vp.frame.vectors;
+        vp.frame.fp_enabled = true;
+        for &word in &code {
+            reference.simd(word).unwrap();
+        }
+        let stop = vp
+            .cache
+            .run(&mut vp.frame, &vp.mmu, &ram, false, 48)
+            .unwrap();
+        assert!(matches!(stop, Stop::Assist(word) if word == load));
+        assert_eq!(vp.frame.vectors, reference.frame.vectors);
+        assert_eq!(vp.frame.pc, BASE + code.len() as u64 * 4);
+        assert_eq!(vp.frame.remaining, 47 - code.len() as u64);
+    }
+
+    #[test]
+    fn granule_fills_respect_code_and_permissions() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        ram.write_plain(0, &BRK).unwrap();
+        vp.cache
+            .run(&mut vp.frame, &vp.mmu, &ram, false, 4)
+            .unwrap();
+        vp.mmu.sctlr = 1;
+        vp.mmu.tcr = 2 << 14;
+        for access in [Access::Read, Access::Write] {
+            vp.cache
+                .fill_data(&vp.mmu, PAGE + 1, BASE + PAGE + 1, access);
+        }
+        assert_eq!(vp.cache.tables.store[0][0].tag, EMPTY.tag);
+        for i in 0..4 {
+            assert_eq!(vp.cache.tables.load[0][i].tag, i as u64 * PAGE);
+            if i > 0 {
+                assert_eq!(vp.cache.tables.store[0][i].tag, i as u64 * PAGE);
+            }
+        }
+        vp.cache.clear_data();
+        vp.mmu.tcr = 0;
+        vp.cache.fill_data(&vp.mmu, PAGE, BASE + PAGE, Access::Read);
+        assert_eq!(vp.cache.tables.load[0][0].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.load[0][2].tag, EMPTY.tag);
+    }
+
+    #[test]
+    fn long_blocks_honor_fuel_and_page_edges() {
+        let ram = GuestMemory::allocate(SIZE);
+        for i in 0..PAGE / 4 {
+            ram.write_plain(i * 4, &0x91000400u32).unwrap();
+        }
+        for limit in [48, 96, 128] {
+            let mut vp = Vp::for_test(BASE, 0);
+            vp.cache.block_limit = Some(limit);
+            for (pc, expected) in [(BASE, limit), (BASE + PAGE - 12, 3)] {
+                vp.frame.pc = pc;
+                vp.frame.x[0] = 0;
+                for fuel in [expected - 1, expected] {
+                    let stop = vp
+                        .cache
+                        .run(&mut vp.frame, &vp.mmu, &ram, false, fuel)
+                        .unwrap();
+                    assert!(matches!(stop, Stop::Dispatch));
+                    let done = if fuel == expected { expected } else { 0 };
+                    assert_eq!(
+                        (vp.frame.x[0], vp.frame.pc, vp.frame.remaining),
+                        (done, pc + 4 * done, fuel - done)
+                    );
+                }
+            }
+        }
+    }
+
+    // Run explicitly in a release build, under the same load for each
+    // MAGO_ARM64_BLOCK setting. This tests the system JIT, not ASR throughput.
+    #[test]
+    #[ignore = "host timing benchmark"]
+    fn restore_loop_benchmark() {
+        let ram = GuestMemory::allocate(SIZE);
+        let run = |name: &str, pattern: &[u32]| {
+            let mut vp = Vp::for_test(BASE, 0);
+            vp.frame.fp_enabled = true;
+            vp.frame.x[8] = 0x1234;
+
+            let length = 384u64;
+            for i in 0..length {
+                ram.write_plain(i * 4, &pattern[i as usize % pattern.len()])
+                    .unwrap();
+            }
+
+            ram.write_plain(
+                length * 4,
+                &(0x14000000u32 | (0u32.wrapping_sub(length as u32) & 0x03ffffff)),
+            )
+            .unwrap();
+
+            for (target, report) in [(100_000, false), (30_000_000, true)] {
+                let mut count = 0u64;
+                let mut calls = 0;
+                let start = Instant::now();
+                while count < target {
+                    let stop = vp
+                        .cache
+                        .run(&mut vp.frame, &vp.mmu, &ram, false, 4096)
+                        .unwrap();
+                    count += 4096 - vp.frame.remaining;
+                    calls += 1;
+                    match stop {
+                        Stop::Dispatch => {}
+                        Stop::Assist(word) => {
+                            vp.scalar(word).unwrap();
+                            vp.frame.pc += 4;
+                        }
+                        _ => panic!("benchmark fault"),
+                    }
+                }
+
+                if report {
+                    eprintln!(
+                        "{name}: {:.1} MIPS, {calls} dispatches, {} blocks",
+                        count as f64 / start.elapsed().as_secs_f64() / 1e6,
+                        vp.cache.compiled
+                    );
+                }
+            }
+        };
+
+        run(
+            "integer",
+            &[0x91000421, 0xca010042, 0x91000463, 0xca030084, 0x5ac0110f, 0x9baf7cf4],
+        );
+        run("neon", &[0x6e301c00, 0x6e311c21, 0x4ea28442, 0x4e238463]);
+        if is_x86_feature_detected!("aes") {
+            run(
+                "rounds",
+                &[
+                    0x4e284a00, 0x4e286800, 0x4e284a21, 0x4e286821, 0x4e284a42, 0x4e286842,
+                    0x4e284a63, 0x4e286863,
+                ],
+            );
+        }
     }
 }

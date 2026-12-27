@@ -70,6 +70,11 @@ impl Vp {
             self.abort(Fault::external(va, access))?;
             return Ok(false);
         };
+        // The same store table is cleared on LDXR and when RAM becomes
+        // executable. Never populate it while a reservation is live.
+        if self.exclusive.is_none() && !pair {
+            self.cache.fill_data(&self.mmu, va, pa, access);
+        }
         let mut data = [0; 16];
         ram.read_at(offset, &mut data[..bytes])?;
         let old = u128::from_le_bytes(data);

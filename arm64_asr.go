@@ -30,7 +30,7 @@ type asrImage struct {
 	remote                uint16
 	size, offset, acked   uint64
 	monitor               *restoreMonitor
-	prefetch              *asrPrefetch
+	prefetch              *extentPrefetch
 	read                  func(offset, size int64) io.Reader
 	file                  *os.File
 	stream                io.Reader
@@ -38,10 +38,10 @@ type asrImage struct {
 	checksum, initialized bool
 }
 
-// During a remote payload transfer the USB thread drains one validated
+// During remote ASR and volume transfers the USB thread drains one validated
 // range while the worker fills the other buffer. Validation reads and
 // local IPSWs stay synchronous.
-type asrPrefetch struct {
+type extentPrefetch struct {
 	source         *appleExtent
 	cancel         context.CancelFunc
 	ready          chan error
@@ -157,7 +157,7 @@ func (image *asrImage) command(msg dict) ([]byte, error) {
 
 		image.stream = image.read(0, int64(image.size))
 		if source, ok := image.stream.(*appleExtent); ok {
-			image.prefetch = prefetchASR(source)
+			image.prefetch = prefetchExtent(source)
 			image.stream = image.prefetch
 		}
 
@@ -280,11 +280,11 @@ func (image *asrImage) acknowledge(pending uint64) {
 	image.monitor.payload(image.remote, image.size, acked)
 }
 
-func (reader *asrPrefetch) fetch() {
+func (reader *extentPrefetch) fetch() {
 	reader.ready <- reader.source.fill()
 }
 
-func (reader *asrPrefetch) Read(data []byte) (int, error) {
+func (reader *extentPrefetch) Read(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
@@ -313,16 +313,16 @@ func (reader *asrPrefetch) Read(data []byte) (int, error) {
 	return count, nil
 }
 
-func (reader *asrPrefetch) close() {
+func (reader *extentPrefetch) close() {
 	reader.cancel()
 	<-reader.ready
 }
 
-func prefetchASR(source *appleExtent) *asrPrefetch {
+func prefetchExtent(source *appleExtent) *extentPrefetch {
 	ctx, cancel := context.WithCancel(source.ctx)
 	source.ctx = ctx
 
-	reader := &asrPrefetch{
+	reader := &extentPrefetch{
 		source: source,
 		cancel: cancel,
 		ready:  make(chan error, 1),

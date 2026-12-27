@@ -10,7 +10,9 @@ use anyhow::Result;
 use iced_x86::code_asm::*;
 use std::mem::offset_of;
 
-const SLOTS: usize = 16384;
+const SLOTS: usize = 65536;
+const MIX: u32 = 0x9e3779b9;
+const HASH_SHIFT: u32 = u32::BITS - SLOTS.ilog2();
 // The low three bits identify the operation, bit 3 selects EL0 or EL1.
 const GENERATION: u64 = 16;
 const USER: u64 = 8;
@@ -155,7 +157,10 @@ impl Cache {
 
         let input = frame.x[op.rd];
         let modifier = frame.x[op.rn];
-        let hash = (input as u32 >> 2) ^ modifier as u32 ^ op.salt();
+        // Include upper stack-offset bits: identical frames in different
+        // 16 KiB stacks otherwise evict each other on every call.
+        let folded = (input as u32 >> 2) ^ modifier as u32;
+        let hash = (folded.wrapping_mul(MIX) >> HASH_SHIFT) ^ op.salt();
         let table = &mut self.tables.pointers;
 
         table.entries[hash as usize % SLOTS] = Entry {
@@ -174,7 +179,7 @@ impl Op {
     }
 
     fn salt(self) -> u32 {
-        self.kind * 0x9e37
+        (self.kind * 0x9e37) & (SLOTS - 1) as u32
     }
 
     pub(super) fn emit(
@@ -190,8 +195,9 @@ impl Op {
         a.mov(r10d, eax)?;
         a.shr(r10d, 2u32)?;
         a.xor(r10d, r11d)?;
+        a.imul_3(r10d, r10d, MIX as i32)?;
+        a.shr(r10d, HASH_SHIFT)?;
         a.xor(r10d, self.salt())?;
-        a.and(r10d, (SLOTS - 1) as u32)?;
         a.shl(r10d, size_of::<Entry>().ilog2())?;
         a.add(r10, qword_ptr(r9 + ENTRIES))?;
 
