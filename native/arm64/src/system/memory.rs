@@ -365,7 +365,7 @@ impl Vp {
                     ram.write_at(offset, bytes)?;
                 }
             } else if map.ctrr(pa, len) {
-                self.mmio += 1;
+                self.record_mmio(pa);
                 // Direct kernel entry has no firmware-programmed read-only regions.
                 let value: u64 = match (pa - board::CTRR, len, transfer.load) {
                     (0, 4, true) => 0x63747272,
@@ -375,14 +375,14 @@ impl Vp {
                 };
                 bytes.copy_from_slice(&value.to_le_bytes()[..len]);
             } else if map.apple && pa == board::PANIC {
-                self.mmio += 1;
+                self.record_mmio(pa);
                 ensure!(transfer.load, "VMApple guest panic {:#x}", bytes[0]);
                 bytes[0] = 3;
             } else if map.apple && platform::handles(pa, len) {
-                self.mmio += 1;
+                self.record_mmio(pa);
                 self.platform_access(ram, pa, bytes, transfer.load)?;
             } else if map.bdif(pa, len) {
-                self.mmio += 1;
+                self.record_mmio(pa);
                 self.boot
                     .target
                     .apple()?
@@ -465,6 +465,11 @@ impl Vp {
         Ok(())
     }
 
+    fn record_mmio(&mut self, pa: u64) {
+        self.mmio += 1;
+        self.last_mmio = pa;
+    }
+
     fn device_access(
         &mut self,
         io: &impl CpuIo,
@@ -473,7 +478,7 @@ impl Vp {
         bytes: &mut [u8],
         load: bool,
     ) -> Result<()> {
-        self.mmio += 1;
+        self.record_mmio(pa);
 
         if io.is_mmio(pa) {
             if load {

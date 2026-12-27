@@ -191,6 +191,7 @@ pub struct Vp {
     irqs: u64,
     svc: u64,
     mmio: u64,
+    last_mmio: u64,
     invalidations: u64,
 }
 
@@ -259,6 +260,7 @@ impl Vp {
             irqs: 0,
             svc: 0,
             mmio: 0,
+            last_mmio: 0,
             invalidations: 0,
         })
     }

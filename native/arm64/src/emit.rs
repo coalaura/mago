@@ -26,10 +26,10 @@ fn slot(index: usize) -> AsmMemoryOperand {
 
 impl Allocation {
     // Every system block uses the same assignment across direct links.
-    // Keep an odd number of pushes so the private call site stays aligned.
+    // The trampoline aligns its private call after saving all eight pins.
     pub fn system() -> Self {
         let mut slots = [None; 32];
-        for (index, host) in [0, 1, 2, 8, 9, 30, 31].into_iter().zip(HOST) {
+        for (index, host) in [0, 1, 2, 8, 9, 10, 30, 31].into_iter().zip(HOST) {
             slots[index] = Some(host);
         }
         Self { slots }

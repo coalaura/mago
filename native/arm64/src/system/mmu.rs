@@ -29,11 +29,52 @@ impl Fault {
     }
 }
 
-// Conservative upper bounds for block and contiguous translations.
-const REGION_SHIFTS: [u64; 4] = [21, 25, 30, 34];
+// Contiguous pages and blocks for the two supported translation granules.
+const REGION_SHIFTS: [u64; 5] = [16, 21, 25, 30, 34];
 
-fn region_bit(va: u64, shift: u64) -> u64 {
-    1 << ((va >> shift) & 63)
+// Remember two complete tags per bucket. Never evict a remembered
+// translation on collision: a third distinct tag makes this bucket
+// conservative until the next full flush. Clear only the occupancy mask.
+#[derive(Default)]
+pub(super) struct WideRegions {
+    used: Cell<u32>,
+    tags: [Cell<[u64; 2]>; 32],
+}
+
+impl WideRegions {
+    fn slot(&self, va: u64, shift: u64) -> (u32, u64, &Cell<[u64; 2]>) {
+        // Match invalidate_va: ignore the top byte, including TTL/ASID.
+        let tag = (va & 0x00ff_ffff_ffff_ffff) >> shift;
+        let index = ((tag ^ (tag >> 5) ^ (tag >> 10)) & 31) as usize;
+        (1 << index, tag, &self.tags[index])
+    }
+
+    fn record(&self, va: u64, shift: u64) {
+        let (bit, tag, bucket) = self.slot(va, shift);
+        let used = self.used.get();
+        if used & bit == 0 {
+            self.used.set(used | bit);
+            bucket.set([tag, tag]);
+        } else {
+            let [first, second] = bucket.get();
+            if first != tag && second != tag && first != u64::MAX {
+                bucket.set(if first == second {
+                    [first, tag]
+                } else {
+                    [u64::MAX; 2]
+                });
+            }
+        }
+    }
+
+    fn contains(&self, va: u64, shift: u64) -> bool {
+        let (bit, tag, bucket) = self.slot(va, shift);
+        if self.used.get() & bit == 0 {
+            return false;
+        }
+        let [first, second] = bucket.get();
+        first == u64::MAX || first == tag || second == tag
+    }
 }
 
 #[derive(Default)]
@@ -43,33 +84,35 @@ pub struct Mmu {
     pub sctlr: u64,
     pub tcr: u64,
     pub ttbr: [u64; 2],
-    pub(super) wide_regions: Cell<[u64; REGION_SHIFTS.len()]>,
+    pub(super) wide_regions: [WideRegions; REGION_SHIFTS.len()],
 }
 
 impl Mmu {
     // Remember the old mapping even if the guest has already split it.
-    // Avoid treating a 2 MiB block as a reason to flush an entire 16 GiB
-    // region. Hash collisions can only force extra full invalidations.
     fn record_wide(&self, va: u64, span: u64, contiguous: bool) {
         let class = match (span, contiguous) {
-            (12 | 14, true) | (21, false) => 0, // contiguous pages or 2 MiB
-            (21, true) | (25, false) => 1,      // 32 MiB
-            (25, true) | (30, false) => 2,      // 1 GiB
-            _ => 3,                             // up to 16 GiB for contiguous L1 blocks
+            (12, true) => 0,
+            (14, true) | (21, false) => 1,
+            (21, true) | (25, false) => 2,
+            (25, true) | (30, false) => 3,
+            _ => 4,
         };
-        let mut regions = self.wide_regions.get();
-        regions[class] |= region_bit(va, REGION_SHIFTS[class]);
-        self.wide_regions.set(regions);
+        self.wide_regions[class].record(va, REGION_SHIFTS[class]);
+    }
+
+    pub(super) fn clear_wide(&self) {
+        for regions in &self.wide_regions {
+            regions.used.set(0);
+        }
     }
 
     pub fn narrow_tlbi(&self, va: u64) -> bool {
         self.sctlr & 1 != 0
-            && self
+            && !self
                 .wide_regions
-                .get()
-                .into_iter()
+                .iter()
                 .zip(REGION_SHIFTS)
-                .all(|(bits, shift)| bits & region_bit(va, shift) == 0)
+                .any(|(regions, shift)| regions.contains(va, shift))
     }
 
     pub fn walk(
@@ -203,12 +246,36 @@ mod tests {
             (30, false, 30),
             (30, true, 34),
         ] {
-            mmu.wide_regions.set(Default::default());
+            mmu.clear_wide();
             let base = 1u64 << 38;
             mmu.record_wide(base + (1 << size) - 1, span, contiguous);
             assert!(!mmu.narrow_tlbi(base));
-            assert!(mmu.narrow_tlbi(base + (1 << size.max(21))));
+            assert!(mmu.narrow_tlbi(base + (1 << size)));
         }
+    }
+
+    #[test]
+    fn wide_tags_survive_aliases_and_bucket_overflow() {
+        let mmu = Mmu {
+            sctlr: 1,
+            ..Default::default()
+        };
+        let stride = 1u64 << 36; // Same bucket for 2 MiB translations.
+        for i in 0..2 {
+            mmu.record_wide(i * stride, 21, false);
+            assert!(mmu.narrow_tlbi(3 * stride));
+        }
+        assert!(!mmu.narrow_tlbi(0xaf00_0000_0000_4000));
+        assert!(!mmu.narrow_tlbi(stride));
+        mmu.record_wide(2 * stride, 21, false);
+        for i in 0..4 {
+            assert!(!mmu.narrow_tlbi(i * stride));
+        }
+        assert!(mmu.narrow_tlbi(1 << 21));
+        mmu.clear_wide();
+        assert!(mmu.narrow_tlbi(0));
+        mmu.record_wide(stride, 21, false);
+        assert!(mmu.narrow_tlbi(0));
     }
 
     #[test]

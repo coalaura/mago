@@ -5,8 +5,12 @@ use guestmem::GuestMemory;
 
 impl Vp {
     fn flush_translations(&mut self) {
+        let start = self.boot.verbose.then(std::time::Instant::now);
         self.cache.flush();
-        self.mmu.wide_regions.set(Default::default());
+        self.mmu.clear_wide();
+        if let Some(start) = start {
+            self.cache.events.flush_time += start.elapsed();
+        }
     }
 
     pub(super) fn sys(&mut self, w: u32, ram: &GuestMemory) -> Result<()> {

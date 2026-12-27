@@ -70,15 +70,11 @@ impl Bus {
             func.config((pa & 4095) as usize, bytes, load);
             slot
         } else {
-            let Some((index, func)) = self
-                .functions
-                .iter_mut()
-                .enumerate()
-                .find(|(_, f)| f.command & 2 != 0 && f.bar == pa & BAR_MASK)
-            else {
+            let Some(index) = self.bar_index(pa) else {
                 return Ok(());
             };
-            func.mmio(dma, (pa & !BAR_MASK) as usize, bytes, load)
+            self.functions[index]
+                .mmio(dma, (pa & !BAR_MASK) as usize, bytes, load)
                 .with_context(|| format!("VMApple PCI slot {} at {pa:#x}", index + 1))?;
             index + 1
         };
@@ -99,11 +95,38 @@ impl Bus {
             .context("missing boot disk")
     }
 
+    fn bar_index(&self, pa: u64) -> Option<usize> {
+        self.functions
+            .iter()
+            .position(|func| func.command & 2 != 0 && func.bar == pa & BAR_MASK)
+    }
+
+    // A notify write can drain both USB queues. Attribute the trigger
+    // to the addressed doorbell and measure actual queue work separately.
+    pub fn notify_name(&self, pa: u64) -> Option<&'static str> {
+        if pa < WINDOW {
+            return None;
+        }
+        match (self.bar_index(pa)?, pa & !BAR_MASK) {
+            (0, 0x3000) => Some("MMIO AUX q0"),
+            (1, 0x3000) => Some("MMIO root q0"),
+            (2, 0x3000) => Some("MMIO USB q0"),
+            (2, 0x3004) => Some("MMIO USB q1"),
+            _ => None,
+        }
+    }
+
     pub fn profile(&self) -> IoProfile {
         let [aux, root, usb] = &self.functions;
         IoProfile {
-            usb_time: usb.service_time,
-            disk_time: root.service_time + aux.service_time,
+            queue_time: [
+                aux.service_time[0],
+                root.service_time[0],
+                usb.service_time[0],
+                usb.service_time[1],
+            ],
+            usb_time: usb.service_time[0] + usb.service_time[1],
+            disk_time: root.service_time[0] + aux.service_time[0],
             root_bytes: root.disk.as_ref().map_or(0, |disk| disk.written_bytes),
         }
     }
@@ -180,7 +203,7 @@ struct Function {
     disk: Option<Disk>,
     verbose: bool,
     usb: super::usb::Usb,
-    service_time: Duration,
+    service_time: [Duration; 2],
 }
 
 impl Function {
@@ -200,7 +223,7 @@ impl Function {
             disk,
             verbose,
             usb: Default::default(),
-            service_time: Duration::ZERO,
+            service_time: [Duration::ZERO; 2],
         }
     }
 
@@ -383,7 +406,7 @@ impl Function {
     }
 
     fn service(&mut self, dma: &mut Dma<'_>) -> Result<()> {
-        let start = self.verbose.then(Instant::now);
+        let mut start = self.verbose.then(Instant::now);
 
         if let Some(disk) = &mut self.disk {
             self.pending |= self.queues[0].drain(dma, |dma, c| disk.request(dma, c).map(Some))?;
@@ -393,6 +416,11 @@ impl Function {
                 self.usb.response(&reply, self.verbose)?;
                 Ok(Some(0))
             })?;
+            if let Some(start) = start.as_mut() {
+                let now = Instant::now();
+                self.service_time[1] += now - *start;
+                *start = now;
+            }
             self.pending |= self.queues[0].drain(dma, |dma, c| {
                 let Some(req) = self.usb.next() else {
                     return Ok(None);
@@ -402,7 +430,7 @@ impl Function {
         }
 
         if let Some(start) = start {
-            self.service_time += start.elapsed();
+            self.service_time[0] += start.elapsed();
         }
 
         Ok(())

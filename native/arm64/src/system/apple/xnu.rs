@@ -151,10 +151,9 @@ impl Node {
         self.children
             .iter_mut()
             .find(|child| {
-                child
-                    .props
-                    .iter()
-                    .any(|(key, value)| key == "name" && value.strip_suffix(&[0]) == Some(name.as_bytes()))
+                child.props.iter().any(|(key, value)| {
+                    key == "name" && value.strip_suffix(&[0]) == Some(name.as_bytes())
+                })
             })
             .with_context(|| format!("missing device tree node {name}"))
     }
@@ -215,9 +214,20 @@ struct BootIdentity {
     hash: [u8; BOOT_HASH_SIZE],
     security_domain: u32,
     chip_epoch: u32,
+    cpfm: u32,
 }
 
 impl BootIdentity {
+    // AVPBooter reports CPFM 03 for this production restore. VMApple
+    // doesn't implement demotion, so the effective AP flags match the
+    // certificate flags. SEP state has its own identity.
+    const AP_FLAGS: [&'static str; 4] = [
+        "certificate-production-status",
+        "certificate-security-mode",
+        "effective-production-status-ap",
+        "effective-security-mode-ap",
+    ];
+
     fn read(mut input: impl Read) -> Result<Self> {
         let mut hash = [0; BOOT_HASH_SIZE];
         input
@@ -236,25 +246,35 @@ impl BootIdentity {
         let chip_epoch = read_word().context("reading boot chip epoch")?;
         ensure!((1..=255).contains(&chip_epoch), "invalid boot chip epoch");
 
+        let cpfm = read_word().context("reading boot chip fusing mode")?;
+        ensure!(cpfm == 3, "expected production and secure VMApple firmware");
+
         Ok(Self {
             hash,
             security_domain,
             chip_epoch,
+            cpfm,
         })
     }
 
-    // Fill only the reserved slot. Never replace a manifest supplied by firmware.
+    // Fill only reserved slots. Never overwrite an existing identity.
     fn apply(&self, chosen: &mut Node) -> Result<()> {
-        let mut fields = chosen
-            .props
-            .iter_mut()
-            .filter(|(key, _)| key == "boot-manifest-hash");
-        let (_, field) = fields.next().context("missing boot manifest hash")?;
-        ensure!(
-            fields.next().is_none() && field.as_slice() == [0; BOOT_HASH_SIZE],
-            "unexpected boot manifest hash in restore template"
-        );
-        field.copy_from_slice(&self.hash);
+        let mut fill = |name: &str, value: &[u8]| -> Result<()> {
+            let mut fields = chosen.props.iter_mut().filter(|(key, _)| key == name);
+            let (_, field) = fields.next().with_context(|| format!("missing {name}"))?;
+            ensure!(
+                fields.next().is_none()
+                    && field.len() == value.len()
+                    && field.iter().all(|&b| b == 0),
+                "unexpected {name} in restore template"
+            );
+            field.copy_from_slice(value);
+            Ok(())
+        };
+        fill("boot-manifest-hash", &self.hash)?;
+        for name in Self::AP_FLAGS {
+            fill(name, &1u32.to_le_bytes())?;
+        }
 
         for (name, value) in [
             ("security-domain", self.security_domain),
@@ -650,8 +670,8 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
     )?;
     if verbose && let Some(identity) = identity {
         eprintln!(
-            "VMApple | system ticket digest supplied to XNU (SHA-384), /chosen/security-domain={:#x}, /chosen/chip-epoch={:#x}",
-            identity.security_domain, identity.chip_epoch
+            "VMApple | system ticket digest supplied to XNU (SHA-384), /chosen/security-domain={:#x}, /chosen/chip-epoch={:#x}, CPFM={:02X} (production, secure)",
+            identity.security_domain, identity.chip_epoch, identity.cpfm
         );
     }
 
@@ -783,12 +803,16 @@ mod tests {
     }
 
     fn restore_template() -> Node {
+        let mut chosen = node("chosen", vec![node("memory-map", vec![])]);
+        for name in BootIdentity::AP_FLAGS {
+            chosen.set(name, [0; 4]);
+        }
         node(
             "root",
             vec![
                 node("cpus", vec![node("cpu0", vec![]), node("cpu1", vec![])]),
                 node("pram", vec![]),
-                node("chosen", vec![node("memory-map", vec![])]),
+                chosen,
             ],
         )
     }
@@ -796,16 +820,22 @@ mod tests {
     #[test]
     fn install_reads_exactly_one_boot_identity() {
         let hash: [u8; BOOT_HASH_SIZE] = std::array::from_fn(|index| index as u8);
-        let mut pipe = Read::chain(hash.as_slice(), &[4, 3, 2, 1, 2, 0, 0, 0, 0xfe][..]);
+        let mut pipe = Read::chain(
+            hash.as_slice(),
+            &[4, 3, 2, 1, 2, 0, 0, 0, 3, 0, 0, 0, 0xfe][..],
+        );
         let identity = BootIdentity::read(&mut pipe).unwrap();
         assert_eq!(identity.hash, hash);
         assert_eq!(identity.security_domain, 0x0102_0304);
         assert_eq!(identity.chip_epoch, 2);
+        assert_eq!(identity.cpfm, 3);
 
         for bad in [
             &[1, 0, 0, 0][..],
             &[1, 0, 0, 0, 0, 0, 0, 0],
             &[1, 0, 0, 0, 0, 1, 0, 0],
+            &[1, 0, 0, 0, 2, 0, 0, 0],
+            &[1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0],
         ] {
             assert!(BootIdentity::read(Read::chain(hash.as_slice(), bad)).is_err());
         }
@@ -826,6 +856,7 @@ mod tests {
             hash,
             security_domain: 1,
             chip_epoch: 2,
+            cpfm: 3,
         };
         let empty = [0; BOOT_HASH_SIZE];
         let base = super::super::Board::apple(RAM).base;
@@ -848,6 +879,23 @@ mod tests {
         assert!(build(&[&[1; BOOT_HASH_SIZE]], Some(&identity)).is_err());
         assert!(build(&[&empty, &empty], Some(&identity)).is_err());
 
+        for name in BootIdentity::AP_FLAGS {
+            for slots in [
+                vec![],
+                vec![vec![0; 1]],
+                vec![vec![1; 4]],
+                vec![vec![0; 4]; 2],
+            ] {
+                let mut tree = restore_template();
+                let chosen = tree.child("chosen").unwrap();
+                chosen.set("boot-manifest-hash", empty);
+                chosen.props.retain(|(k, _)| k != name);
+                chosen
+                    .props
+                    .extend(slots.into_iter().map(|bytes| (name.into(), bytes)));
+                assert!(identity.apply(chosen).is_err());
+            }
+        }
         for name in ["security-domain", "chip-epoch"] {
             let mut conflict = restore_template();
             let chosen = conflict.child("chosen").unwrap();
@@ -862,6 +910,15 @@ mod tests {
             let mut tree = Node::parse(&mut bytes.as_slice(), 0).unwrap();
             let chosen = tree.child("chosen").unwrap();
             let expected = boot.map_or(&empty, |id| &id.hash);
+            let value = u32::from(boot.is_some()).to_le_bytes();
+            for name in BootIdentity::AP_FLAGS {
+                assert!(
+                    chosen
+                        .props
+                        .iter()
+                        .any(|(k, v)| k == name && v.as_slice() == value)
+                );
+            }
             for (name, value) in [("security-domain", 1u32), ("chip-epoch", 2)] {
                 let prop = chosen.props.iter().find(|(key, _)| key == name);
                 let expected = value.to_le_bytes();

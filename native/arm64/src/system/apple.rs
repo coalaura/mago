@@ -40,6 +40,7 @@ const MODEL_NUMBER: &str = "VM0001";
 
 #[derive(Default)]
 pub(super) struct IoProfile {
+    pub(super) queue_time: [Duration; 4],
     pub(super) usb_time: Duration,
     pub(super) disk_time: Duration,
     pub(super) root_bytes: u64,
@@ -158,6 +159,14 @@ fn serial_number(id: u64) -> String {
 }
 
 impl Devices {
+    pub(super) fn mmio_name(&self, pa: u64) -> &'static str {
+        self.platform
+            .bus
+            .as_ref()
+            .and_then(|bus| bus.notify_name(pa))
+            .unwrap_or("MMIO")
+    }
+
     pub(super) fn io_profile(&self) -> IoProfile {
         self.platform
             .bus

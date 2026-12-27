@@ -191,18 +191,42 @@ impl Cache {
         }
     }
 
+    // Inspect only sampled guard exits, before the assist updates the slot.
+    // Report the first failing check without logging any input values.
+    pub fn pointer_miss(&self, word: u32, frame: &Frame) -> Option<&'static str> {
+        let op = decode(word)?;
+        let input = frame.x[op.rd];
+        let modifier = frame.x[op.rn];
+        let table = &self.tables.pointers;
+        let entry = table.entries[op.index(input, modifier)];
+        let stamp = table.stamp[op.bank()] + u64::from(op.kind);
+        Some(if entry.stamp == 0 {
+            "PAC empty"
+        } else if entry.input != input {
+            "PAC input collision"
+        } else if entry.modifier != modifier {
+            "PAC modifier collision"
+        } else if (entry.stamp ^ stamp) & 7 != 0 {
+            "PAC operation"
+        } else if (entry.stamp ^ stamp) & USER != 0 {
+            "PAC privilege"
+        } else if entry.stamp != stamp {
+            "PAC generation"
+        } else if op.branch.is_some() {
+            "PAC landing"
+        } else {
+            return None;
+        })
+    }
+
     pub fn remember_pointer(&mut self, word: u32, frame: &Frame, result: u64) {
         let Some(op) = decode(word) else { return };
 
         let input = frame.x[op.rd];
         let modifier = frame.x[op.rn];
-        // Include upper stack-offset bits: identical frames in different
-        // 16 KiB stacks otherwise evict each other on every call.
-        let folded = (input as u32 >> 2) ^ modifier as u32;
-        let hash = (folded.wrapping_mul(MIX) >> HASH_SHIFT) ^ op.salt();
         let table = &mut self.tables.pointers;
 
-        table.entries[hash as usize % SLOTS] = Entry {
+        table.entries[op.index(input, modifier)] = Entry {
             input,
             modifier,
             stamp: table.stamp[op.bank()] + u64::from(op.kind),
@@ -212,6 +236,14 @@ impl Cache {
 }
 
 impl Op {
+    fn index(self, input: u64, modifier: u64) -> usize {
+        // Include upper stack-offset bits: identical frames in different
+        // 16 KiB stacks otherwise evict each other on every call.
+        let folded = (input as u32 >> 2) ^ modifier as u32;
+        let hash = (folded.wrapping_mul(MIX) >> HASH_SHIFT) ^ self.salt();
+        hash as usize % SLOTS
+    }
+
     // The low bit selects key A or B for both signing and authentication.
     fn bank(self) -> usize {
         self.kind as usize & 1
@@ -267,6 +299,31 @@ mod tests {
     const BRK: u32 = 0xd4200000;
     const SIGN: u32 = 0xd503237f;
     const RET: u32 = 0xd65f0fff;
+
+    #[test]
+    fn sampled_pointer_misses_follow_the_guard_order() {
+        let mut vp = Vp::for_test(BASE, 0);
+        assert_eq!(vp.cache.pointer_miss(SIGN, &vp.frame), Some("PAC empty"));
+        vp.cache.remember_pointer(SIGN, &vp.frame, 1);
+        assert_eq!(vp.cache.pointer_miss(SIGN, &vp.frame), None);
+        vp.frame.x[30] ^= 1 << 40;
+        assert_eq!(
+            vp.cache.pointer_miss(SIGN, &vp.frame),
+            Some("PAC input collision")
+        );
+        vp.frame.x[30] ^= 1 << 40;
+        vp.frame.x[31] ^= 1 << 40;
+        assert_eq!(
+            vp.cache.pointer_miss(SIGN, &vp.frame),
+            Some("PAC modifier collision")
+        );
+        vp.frame.x[31] ^= 1 << 40;
+        vp.cache.invalidate_bank(true);
+        assert_eq!(
+            vp.cache.pointer_miss(SIGN, &vp.frame),
+            Some("PAC generation")
+        );
+    }
 
     fn run(cpu: &mut Vp, ram: &GuestMemory, offset: u64) -> u32 {
         cpu.frame.pc = BASE + offset;

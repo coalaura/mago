@@ -216,6 +216,7 @@ pub struct Events {
     pub tlbi_va: u64,
     pub tlbi_full: u64,
     pub tlbi_wide: u64,
+    pub flush_time: Duration,
     pub reclaim: u64,
 }
 
@@ -838,7 +839,9 @@ fn trampoline() -> Result<Mmap> {
     let regs = Allocation::system();
     a.mov(rax, qword_ptr(rsp + 40))?;
     regs.enter(&mut a)?;
+    a.sub(rsp, 8)?;
     a.call(rax)?;
+    a.add(rsp, 8)?;
     regs.leave(&mut a)?;
     a.ret()?;
     executable(&a.assemble(0)?)
@@ -1006,6 +1009,11 @@ fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
     }
     if let Some(op) = pointer::decode(raw) {
         return Some(Lowered::Pointer(op));
+    }
+    if raw & 0x3f000000 == 0x1c000000 && raw >> 30 < 3 {
+        let offset = (((raw & !31) << 8) as i32 >> 11) as i64;
+        let address = pc.wrapping_add_signed(offset);
+        return Some(Lowered::Vector(neon::Vector::Literal(address)));
     }
     if let Some(vector) = neon::decode(raw) {
         return Some(Lowered::Vector(vector));
@@ -1220,6 +1228,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     let mut first_vector = None;
     let mut assist = None;
     let mut terminated = false;
+    let mut repeats = false;
 
     for i in 0..limit {
         let pc = start.wrapping_add(i * 4);
@@ -1232,7 +1241,11 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
         match &op {
             Lowered::Scalar(inst) => match inst.op {
                 Op::Memory(_) => slow_paths += 1,
-                Op::Branch { .. } | Op::Indirect { .. } => terminated = true,
+                Op::Branch { target, .. } => {
+                    repeats = target == start;
+                    terminated = true;
+                }
+                Op::Indirect { .. } => terminated = true,
                 _ => {}
             },
             Lowered::Pointer(pointer) => {
@@ -1258,6 +1271,9 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
         }
 
         code.push((op, raw));
+        if matches!(op, Lowered::Vector(neon::Vector::Rounds(true))) {
+            neon::pair_rounds(&mut code);
+        }
         if terminated {
             break;
         }
@@ -1275,9 +1291,9 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     a.sub(r8, cost)?;
     a.js(suspend)?;
 
-    // No outgoing branches inside a specialized region. Both the normal
-    // edge and every fault path restore the common link layout.
-    let regs = if !terminated && code.len() >= MIN_SPECIALIZE {
+    // A branch back to the same entry can retain local pins. Every
+    // external edge, including fuel exhaustion, restores the link layout.
+    let regs = if (!terminated && code.len() >= MIN_SPECIALIZE) || repeats {
         shared.specialize(code.iter().filter_map(|&(op, _)| match op {
             Lowered::Scalar(inst) => Some(inst),
             _ => None,
@@ -1287,6 +1303,10 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     };
     shared.switch(&mut a, &regs)?;
 
+    let mut body = a.create_label();
+    if repeats {
+        a.set_label(&mut body)?;
+    }
     let mut table_end = None;
     let mut flags = None;
     let next = start.wrapping_add(code.len() as u64 * 4);
@@ -1295,7 +1315,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
         let pc = start.wrapping_add(4 * i as u64);
         let mut slow_path = |a: &mut CodeAssembler| {
             let fault = a.create_label();
-            slow.push((fault, pc, raw, cost - i as i32 - 1));
+            slow.push((fault, i, None));
             fault
         };
 
@@ -1430,7 +1450,9 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 let length = if vector.is_memory() {
                     memory_group(&mut a, &regs, &code[i..], fault)?
                 } else {
-                    neon::accumulate(&mut a, &regs, &code[i..])?
+                    neon::accumulate(&mut a, &regs, &code[i..], |label, delta, spills| {
+                        slow.push((label, i + delta, Some(spills)));
+                    })?
                 };
                 if length != 0 {
                     if length > 1 {
@@ -1475,10 +1497,18 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 if !matches!(test, Test::Always) {
                     let mut taken = a.create_label();
                     branch(&mut a, &regs, inst, test, previous, taken)?;
+                    regs.switch(&mut a, &shared)?;
                     chain(&mut a, Some(pc.wrapping_add(4)), false, miss)?;
                     a.set_label(&mut taken)?;
                 }
-                chain(&mut a, Some(target), false, miss)?;
+                if repeats {
+                    a.sub(r8, cost)?;
+                    a.jns(body)?;
+                    regs.switch(&mut a, &shared)?;
+                    a.jmp(suspend)?;
+                } else {
+                    chain(&mut a, Some(target), false, miss)?;
+                }
             }
             Op::Indirect { link } => {
                 regs.read(&mut a, rax, inst.rn)?;
@@ -1501,7 +1531,9 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
         }
     }
 
-    regs.switch(&mut a, &shared)?;
+    if !terminated {
+        regs.switch(&mut a, &shared)?;
+    }
     if let Some(raw) = assist {
         a.mov(dword_ptr(rcx + INSTRUCTION), raw)?;
         a.mov(rax, next)?;
@@ -1512,8 +1544,14 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
 
     if !slow.is_empty() {
         let mut slow_exit = a.create_label();
-        for (mut label, pc, raw, refund) in slow {
+        for (mut label, index, spills) in slow {
+            let pc = start.wrapping_add(index as u64 * 4);
+            let raw = code[index].1;
+            let refund = cost - index as i32 - 1;
             a.set_label(&mut label)?;
+            if let Some(spills) = spills {
+                spills.emit(&mut a)?;
+            }
             a.mov(dword_ptr(rcx + INSTRUCTION), raw)?;
             a.add(r8, refund)?;
             a.mov(rax, pc)?;
@@ -2300,6 +2338,38 @@ mod tests {
         assert_eq!((f.pc, f.remaining), (BASE, 3));
         assert_eq!(ram.read_plain::<u64>(2 * PAGE).unwrap(), 0);
         assert_eq!(ram.read_plain::<u64>(2 * PAGE - 8).unwrap(), 0);
+    }
+
+    #[test]
+    fn loop_pins_restore_on_suspend_and_fallthrough() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        // Keep X12 hot enough to displace a shared pin. Branch back
+        // after decrementing X1, running exactly three iterations.
+        for i in 0..8 {
+            ram.write_plain(i * 4, &0x9100058cu32).unwrap();
+        }
+        ram.write_plain(32, &0xf1000421u32).unwrap();
+        ram.write_plain(36, &0x54fffee1u32).unwrap();
+        ram.write_plain(40, &0xd4200000u32).unwrap();
+        vp.frame.x[0] = 42;
+        vp.frame.x[1] = 3;
+        let stop = vp
+            .cache
+            .run(&mut vp.frame, &vp.mmu, &ram, false, 25)
+            .unwrap();
+        assert!(matches!(stop, Stop::Dispatch));
+        assert_eq!(
+            (vp.frame.pc, vp.frame.remaining, vp.frame.x[12]),
+            (BASE, 5, 16)
+        );
+        let stop = vp
+            .cache
+            .run(&mut vp.frame, &vp.mmu, &ram, false, 16)
+            .unwrap();
+        assert!(matches!(stop, Stop::Dispatch | Stop::Assist(0xd4200000)));
+        assert_eq!(vp.frame.pc, BASE + 40);
+        assert_eq!((vp.frame.x[0], vp.frame.x[1], vp.frame.x[12]), (42, 0, 24));
     }
 
     #[test]

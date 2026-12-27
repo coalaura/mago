@@ -182,7 +182,7 @@ func TestFirmwareUpdaterRejectsInvalidRequests(t *testing.T) {
 func testUpdaterSession(t *testing.T) (*restoreSession, dict) {
 	t.Helper()
 
-	session, _ := testSigningSession(t, firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20)})
+	session, _ := testSigningSession(t, firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20), cpfm: productionCPFM})
 	session.started = true
 	session.lastCheckpoint = "install_splat"
 	session.media.erase["Cryptex1,BoardID"] = uint64(32)

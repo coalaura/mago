@@ -27,6 +27,7 @@ import (
 )
 
 const (
+	productionCPFM      = 0x03 // Only secure production restores are supported.
 	signingHost         = "gs.apple.com"
 	signingURL          = "https://" + signingHost + "/TSS/controller?action=2"
 	ticketResponseLimit = 4 << 20
@@ -38,6 +39,7 @@ const (
 type firmwareNonces struct {
 	ap, sep []byte
 	epoch   uint32
+	cpfm    uint32
 }
 
 // Apple Root CA: https://www.apple.com/appleca/AppleIncRootCertificate.cer
@@ -59,6 +61,10 @@ func (session *restoreSession) securityDomain() (uint32, error) {
 
 func (session *restoreSession) ticketIdentity() (dict, error) {
 	identity := session.media.erase
+
+	if session.nonces.cpfm != productionCPFM {
+		return nil, errors.New("ticket requires secure production firmware")
+	}
 
 	if len(session.nonces.ap) != 32 || len(session.nonces.sep) != 20 || session.ecid == 0 {
 		return nil, errors.New("incomplete personalization identity")
@@ -183,7 +189,7 @@ func (session *restoreSession) ticketRequest(recovery bool) (dict, error) {
 }
 
 // Install boots prefix the USB stream with the system IM4M's SHA-384 digest,
-// followed by the security domain and AVPBooter's chip epoch as little-endian uint32s.
+// followed by the security domain, chip epoch and DFU fusing mode as little-endian uint32s.
 func (session *restoreSession) bootIdentity() ([]byte, error) {
 	if session.media == nil {
 		return nil, nil
@@ -192,6 +198,10 @@ func (session *restoreSession) bootIdentity() ([]byte, error) {
 	domain, err := session.securityDomain()
 	if err != nil {
 		return nil, err
+	}
+
+	if session.nonces.cpfm != productionCPFM {
+		return nil, errors.New("invalid VMApple chip fusing mode")
 	}
 
 	if session.nonces.epoch == 0 || session.nonces.epoch > 255 {
@@ -203,12 +213,13 @@ func (session *restoreSession) bootIdentity() ([]byte, error) {
 		return nil, err
 	}
 
-	header := make([]byte, sha512.Size384, sha512.Size384+8)
+	header := make([]byte, sha512.Size384, sha512.Size384+12)
 	hash := sha512.Sum384(ticket)
 	copy(header, hash[:])
 
 	header = binary.LittleEndian.AppendUint32(header, domain)
 	header = binary.LittleEndian.AppendUint32(header, session.nonces.epoch)
+	header = binary.LittleEndian.AppendUint32(header, session.nonces.cpfm)
 
 	return header, nil
 }
@@ -276,6 +287,15 @@ func parseFirmwareNonces(descriptor string) (firmwareNonces, error) {
 		var dst *[]byte
 
 		switch key {
+		case "CPFM":
+			mode, err := strconv.ParseUint(text, 16, 8)
+			if err != nil || len(text) != 2 || mode != productionCPFM || values.cpfm != 0 {
+				return firmwareNonces{}, errors.New("unsupported or duplicate VMApple DFU fusing mode")
+			}
+
+			values.cpfm = uint32(mode)
+
+			continue
 		case "SCEP":
 			epoch, err := strconv.ParseUint(text, 16, 8)
 			if err != nil || len(text) != 2 || epoch == 0 || values.epoch != 0 {
@@ -299,6 +319,10 @@ func parseFirmwareNonces(descriptor string) (firmwareNonces, error) {
 		}
 
 		*dst = data
+	}
+
+	if values.cpfm == 0 {
+		return firmwareNonces{}, errors.New("missing DFU chip fusing mode")
 	}
 
 	if values.epoch == 0 {

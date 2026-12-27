@@ -243,7 +243,7 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 		return err
 	}
 
-	// Install boots consume the manifest digest, security domain and chip epoch before the first USB transfer.
+	// Install boots consume the boot identity before the first USB transfer.
 	if identity != nil {
 		_, err = input.Write(identity)
 		if err != nil {

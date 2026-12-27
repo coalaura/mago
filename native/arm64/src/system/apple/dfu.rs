@@ -11,7 +11,10 @@ enum Stage {
     Reset,
     Device,
     Serial,
-    Nonces(u8),
+    Nonces {
+        epoch: u8,
+        cpfm: u8,
+    },
     Complete,
 }
 
@@ -117,22 +120,24 @@ impl Dfu {
                         && data[8..10] == [0xac, 5],
                     "expected an Apple DFU device"
                 );
-                // iSerialNumber identifies the string with the chip's security epoch.
+                // iSerialNumber identifies the string with the chip epoch and fusing mode.
                 ensure!(data[16] != 0, "missing DFU serial number");
                 self.request_string(data[16]);
                 Stage::Serial
             }
             Stage::Serial => {
                 let serial = string_descriptor(status, endpoint, data)?;
-                let epoch = chip_epoch(&serial)?;
+                let epoch = serial_byte(&serial, "SCEP")?;
+                ensure!(epoch != 0, "empty DFU chip epoch");
+                let cpfm = serial_byte(&serial, "CPFM")?;
                 self.request_string(1);
-                Stage::Nonces(epoch)
+                Stage::Nonces { epoch, cpfm }
             }
-            Stage::Nonces(epoch) => {
+            Stage::Nonces { epoch, cpfm } => {
                 let text = string_descriptor(status, endpoint, data)?;
                 ensure!(text.contains("NONC:"), "missing firmware AP nonce");
                 self.descriptor
-                    .set(format!("SCEP:{epoch:02X} {text}"))
+                    .set(format!("SCEP:{epoch:02X} CPFM:{cpfm:02X} {text}"))
                     .map_err(|_| anyhow::anyhow!("duplicate nonce descriptor"))?;
                 Stage::Complete
             }
@@ -147,18 +152,19 @@ impl Dfu {
     }
 }
 
-fn chip_epoch(serial: &str) -> Result<u8> {
-    let mut epochs = serial
+fn serial_byte(serial: &str, name: &str) -> Result<u8> {
+    let mut fields = serial
         .split_ascii_whitespace()
-        .filter_map(|field| field.strip_prefix("SCEP:"));
-    let field = epochs.next().context("missing DFU chip epoch")?;
+        .filter_map(|field| field.split_once(':'))
+        .filter_map(|(key, value)| (key == name).then_some(value));
+    let field = fields
+        .next()
+        .with_context(|| format!("missing DFU {name}"))?;
     ensure!(
-        epochs.next().is_none() && field.len() == 2 && field.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid DFU chip epoch"
+        fields.next().is_none() && field.len() == 2 && field.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid DFU {name}"
     );
-    let epoch = u8::from_str_radix(field, 16)?;
-    ensure!(epoch != 0, "empty DFU chip epoch");
-    Ok(epoch)
+    Ok(u8::from_str_radix(field, 16)?)
 }
 
 fn string_descriptor(status: u8, endpoint: u8, data: &[u8]) -> Result<String> {
@@ -254,21 +260,28 @@ mod tests {
         };
         for bad in [
             "SDOM:01",
-            "SCEP:00",
-            "SCEP:+1",
-            "SCEP:FFF",
-            "SCEP:01 SCEP:02",
+            "SCEP:01",
+            "SCEP:01 CPFM:+3",
+            "SCEP:01 CPFM:03 CPFM:03",
+            "SCEP:00 CPFM:03",
+            "SCEP:+1 CPFM:03",
+            "SCEP:FFF CPFM:03",
+            "SCEP:01 SCEP:02 CPFM:03",
         ] {
             assert!(dfu.response(&string(bad)).is_err());
         }
-        dfu.response(&string("SDOM:01 SCEP:0A BDID:20")).unwrap();
+        dfu.response(&string("SDOM:01 CPFM:03 SCEP:0A BDID:20"))
+            .unwrap();
         assert_eq!(&dfu.request[6..], &[128, 6, 1, 3, 9, 4, 255, 0]);
         assert!(dfu.response(&[1, 0, 5, 3, 0, 0, 0]).is_err());
         assert!(dfu.response(&[1, 0, 20, 3]).is_err());
         let text = format!(" NONC:{} SNON:{}", "ab".repeat(32), "cd".repeat(20));
         let bytes = string(&text);
         dfu.response(&bytes).unwrap();
-        assert_eq!(dfu.descriptor.get(), Some(&format!("SCEP:0A {text}")));
+        assert_eq!(
+            dfu.descriptor.get(),
+            Some(&format!("SCEP:0A CPFM:03 {text}"))
+        );
         assert!(dfu.response(&bytes).is_err());
     }
 }
