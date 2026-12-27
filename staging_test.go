@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 const testInstallerSize = 6*gib + 513
@@ -15,8 +17,8 @@ func TestInstallerDisks(t *testing.T) {
 	work := t.TempDir()
 	path := filepath.Join(t.TempDir(), "Install Assistant Ω.pkg")
 
-	packageID := uuid()
-	stageID := uuid()
+	packageID := host.UUID()
+	stageID := host.UUID()
 
 	// No reads or copies of the package are needed to lay out the disk.
 	err := installerDisks(t.Context(), work, path, testInstallerSize, packageID, stageID)
@@ -84,7 +86,7 @@ func TestPackageDiskRejectsUnsafeInput(t *testing.T) {
 	paths := []string{"name\nrow", "name\rrow", "quoted\"path", "bad\xffpath", "bad\xff/../valid.pkg"}
 
 	for _, path := range paths {
-		err := packageDisk(t.Context(), t.TempDir(), path, 1, uuid())
+		err := packageDisk(t.Context(), t.TempDir(), path, 1, host.UUID())
 		if err == nil {
 			t.Fatalf("accepted %q", path)
 		}
@@ -93,7 +95,7 @@ func TestPackageDiskRejectsUnsafeInput(t *testing.T) {
 	sizes := []int64{-1, 0, 32*gib + 1}
 
 	for _, size := range sizes {
-		err := packageDisk(t.Context(), t.TempDir(), "package.pkg", size, uuid())
+		err := packageDisk(t.Context(), t.TempDir(), "package.pkg", size, host.UUID())
 		if err == nil {
 			t.Fatalf("accepted size %d", size)
 		}

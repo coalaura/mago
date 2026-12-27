@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/coalaura/mago/internal/ui"
 )
 
 const (
@@ -73,7 +75,7 @@ func (trace *loginTrace) Write(data []byte) (int, error) {
 
 		trace.seen[code] = true
 
-		debug("Auto-login +%s, %s", time.Since(trace.started).Round(time.Millisecond), stage)
+		ui.Debug("Auto-login +%s, %s", time.Since(trace.started).Round(time.Millisecond), stage)
 	}
 
 	return len(data), nil
@@ -94,7 +96,7 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 		trace := io.Discard
 		args := mode
 
-		if verbose {
+		if ui.Verbose {
 			args += " timing"
 			trace = &loginTrace{started: started}
 		}
@@ -103,7 +105,7 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 		err := remote(ctx, client, command+args, nil, &output, trace)
 		state := strings.TrimSpace(output.String())
 
-		debug("Auto-login +%s, %s probe took %s", time.Since(started).Round(time.Millisecond), mode, time.Since(before).Round(time.Millisecond))
+		ui.Debug("Auto-login +%s, %s probe took %s", time.Since(started).Round(time.Millisecond), mode, time.Since(before).Round(time.Millisecond))
 
 		if manualLogin(work) {
 			return "manual", nil
@@ -119,12 +121,12 @@ func (vm *machine) signIn(ctx context.Context, client *ssh.Client, input io.Writ
 	}
 
 	if err != nil {
-		log.Warnln("Automatic login " + err.Error() + ". Sign in manually if needed")
+		ui.Log.Warnln("Automatic login " + err.Error() + ". Sign in manually if needed")
 
 		return
 	}
 
-	log.Successln("Desktop signed in as " + vm.spec.User)
+	ui.Log.Successln("Desktop signed in as " + vm.spec.User)
 }
 
 // Require the same secure prompt twice. After one submission we only
@@ -139,7 +141,7 @@ func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe cons
 	defer func() {
 		written, err := input.Write([]byte{'R'})
 		if err != nil || written != 1 {
-			debug("Could not release desktop input through the login pipe")
+			ui.Debug("Could not release desktop input through the login pipe")
 		}
 	}()
 
@@ -177,7 +179,7 @@ func (vm *machine) loginOnce(parent context.Context, input io.Writer, probe cons
 				return err
 			}
 
-			debug("Auto-login submitted %s after starting console checks", time.Since(started).Round(time.Millisecond))
+			ui.Debug("Auto-login submitted %s after starting console checks", time.Since(started).Round(time.Millisecond))
 			mode = "confirm"
 			firstPrompt = ""
 		}

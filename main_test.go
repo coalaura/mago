@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 type vendorCase struct {
@@ -24,6 +26,11 @@ type cliCase struct {
 	mode      string
 	temporary bool
 	fail      bool
+}
+
+type installCLICommand struct {
+	args  string
+	valid bool
 }
 
 type arm64SystemCase struct {
@@ -60,7 +67,7 @@ func TestEmbeddedFirmware(t *testing.T) {
 	}
 
 	for path, want := range checksums {
-		got := digest(asset(path))
+		got := host.Digest(asset(path))
 		if got != want {
 			t.Errorf("%s checksum %s, expected %s", path, got, want)
 		}
@@ -196,6 +203,37 @@ func TestCLI(t *testing.T) {
 
 			if err != nil || parsed.mode != test.mode || parsed.temporary != test.temporary || filepath.Base(parsed.dir) != "tahoe" {
 				t.Fatalf("unexpected command: %+v %v", parsed, err)
+			}
+		})
+	}
+}
+
+func TestARMInstallCLI(t *testing.T) {
+	tests := []installCLICommand{
+		{"--restore apple --install --accept-license --watch", true},
+		{"--restore apple --install", false},
+		{"--restore apple --accept-license", false},
+		{"--install --accept-license", false},
+		{"--firmware apple --watch", false},
+		{"--restore apple --install --accept-license --bench 5", false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.args, func(t *testing.T) {
+			var got options
+
+			err := cliRun(strings.Fields("mago arm64 "+test.args), func(_ context.Context, opts options) error {
+				got = opts
+
+				return nil
+			})
+
+			if test.valid != (err == nil) {
+				t.Fatalf("parsed %+v: %v", got, err)
+			}
+
+			if test.valid && (!got.install || !got.license || got.mode != "watch" || got.restore != "apple") {
+				t.Fatalf("wrong install flags: %+v", got)
 			}
 		})
 	}

@@ -12,9 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/coalaura/plain/minimal"
 	"github.com/urfave/cli/v3"
-	"golang.org/x/term"
+
+	"github.com/coalaura/mago/arm64"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type options struct {
@@ -31,9 +32,6 @@ type exitCode int
 
 var (
 	version    = "dev"
-	log        = minimal.New(minimal.ToStdErr())
-	verbose    bool
-	quiet      bool
 	interrupts = make(chan os.Signal, 2)
 )
 
@@ -58,7 +56,7 @@ func main() {
 	}
 
 	if err != nil {
-		log.Errorln(err)
+		ui.Log.Errorln(err)
 
 		if errors.Is(err, context.Canceled) {
 			os.Exit(130)
@@ -115,14 +113,8 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 			ArgsUsage:                 argUsage,
 			Flags:                     flags,
 			Action: func(ctx context.Context, cmd *cli.Command) error {
-				quiet = cmd.Bool("quiet")
-				verbose = cmd.Bool("verbose")
-
-				progress.live = interactive() && os.Getenv("TERM") != "dumb"
-
-				defer progress.clear()
-
-				log = minimal.New(minimal.WithTarget(progressOutput()), minimal.WithErrorTarget(progress))
+				ui.Configure(cmd.Bool("quiet"), cmd.Bool("verbose"))
+				defer ui.Progress.Clear()
 
 				opts, err := parse(cmd, tail)
 				if err != nil {
@@ -279,7 +271,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 
 	add("arm64", "Test ARM64 translation, VMApple firmware, Linux and XNU (experimental)", &cli.StringFlag{
 		Name:  "restore",
-		Usage: "Boot macOS 27.3.1 restore services (apple or local " + ipswBuild + " IPSW). Probe only by default",
+		Usage: "Boot macOS 27.3.1 restore services (apple or local " + arm64.IPSWBuild + " IPSW). Probe only by default",
 	}, &cli.BoolFlag{
 		Name:  "install",
 		Usage: "Start experimental erase restore on a fresh 64 GiB sparse disk. Requires Apple signing online",
@@ -344,7 +336,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		case opts.license && !opts.install:
 			return options{}, errors.New("--accept-license requires --install")
 		case restoreSet && strings.TrimSpace(opts.restore) == "":
-			return options{}, errors.New("--restore requires apple or a " + ipswBuild + " IPSW path")
+			return options{}, errors.New("--restore requires apple or a " + arm64.IPSWBuild + " IPSW path")
 		case restoreSet && (firmwareSet || bench || kernelSet || initrdSet):
 			return options{}, errors.New("--restore cannot be combined with --firmware, --kernel, --initrd or --bench")
 		case firmwareSet && strings.TrimSpace(opts.firmware) == "":
@@ -522,7 +514,16 @@ func execute(ctx context.Context, opts options) error {
 	}
 
 	if opts.action == "arm64" {
-		return runARM64(ctx, opts)
+		return arm64.Run(ctx, arm64.Options{
+			Firmware:   opts.firmware,
+			Restore:    opts.restore,
+			Install:    opts.install,
+			Watch:      opts.mode == "watch",
+			Kernel:     opts.kernel,
+			Initrd:     opts.initrd,
+			Iterations: opts.iterations,
+			Version:    version,
+		})
 	}
 
 	_, err := bootFiles()
@@ -534,15 +535,4 @@ func execute(ctx context.Context, opts options) error {
 	defer signal.Stop(interrupts)
 
 	return newMachine(opts).own(ctx)
-}
-
-func interactive() bool {
-	_, inCI := os.LookupEnv("CI")
-	return !quiet && !inCI && term.IsTerminal(int(os.Stderr.Fd()))
-}
-
-func debug(format string, args ...any) {
-	if verbose {
-		log.Subln(fmt.Sprintf(format, args...))
-	}
 }

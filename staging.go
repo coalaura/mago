@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 // FAT32 files must be smaller than 4 GiB. Split on cluster boundaries so the parts stay contiguous.
@@ -27,7 +29,7 @@ func installerDisks(ctx context.Context, work, path string, size int64, packageI
 
 	defer file.Close()
 
-	err = markSparse(file)
+	err = host.MarkSparse(file)
 	if err != nil {
 		return err
 	}
@@ -112,7 +114,7 @@ RDONLY %d FLAT "%s" 0
 RDONLY %d FLAT "package.img" %d
 `, start, count, path, remaining, end)
 
-	return writeFile(filepath.Join(work, "package.vmdk"), descriptor)
+	return host.WriteFile(filepath.Join(work, "package.vmdk"), descriptor)
 }
 
 func stageSize(size int64) int64 {

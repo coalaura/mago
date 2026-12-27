@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type status struct {
@@ -18,25 +21,23 @@ type status struct {
 	Active  *active `json:"active,omitempty"`
 }
 
-var errBusy = errors.New("machine is already in use")
-
 func (vm *machine) current() (*active, error) {
-	lease, err := lock(vm.lease)
+	lease, err := host.Lock(vm.lease)
 	if err == nil {
 		lease.Close()
 
 		return nil, nil
 	}
 
-	if !errors.Is(err, errBusy) {
+	if !errors.Is(err, host.ErrBusy) {
 		return nil, err
 	}
 
 	var session active
 
-	err = readJSON(vm.activePath(), &session)
+	err = host.ReadJSON(vm.activePath(), &session)
 	if err != nil {
-		return nil, errBusy
+		return nil, host.ErrBusy
 	}
 
 	if len(session.ID) != 24 || filepath.Base(session.ID) != session.ID {
@@ -119,7 +120,7 @@ func (vm *machine) client(ctx context.Context) error {
 
 	if session == nil {
 		if vm.action == "stop" {
-			log.Infoln("Already stopped")
+			ui.Log.Infoln("Already stopped")
 
 			return nil
 		}
@@ -149,14 +150,14 @@ func (vm *machine) client(ctx context.Context) error {
 
 		path := filepath.Join(vm.private, session.ID+suffix)
 
-		err = writeFile(path, nil)
+		err = host.WriteFile(path, nil)
 		if err != nil {
 			return err
 		}
 
-		log.Stepln("Waiting for shutdown")
+		ui.Log.Stepln("Waiting for shutdown")
 
-		defer heartbeat("Waiting for shutdown")()
+		defer ui.Heartbeat("Waiting for shutdown")()
 	}
 
 	ticker := time.NewTicker(400 * time.Millisecond)
@@ -164,7 +165,7 @@ func (vm *machine) client(ctx context.Context) error {
 
 	for {
 		current, err := vm.current()
-		if err != nil && !errors.Is(err, errBusy) {
+		if err != nil && !errors.Is(err, host.ErrBusy) {
 			return err
 		}
 
@@ -176,7 +177,7 @@ func (vm *machine) client(ctx context.Context) error {
 				}
 			}
 
-			log.Successln("Stopped")
+			ui.Log.Successln("Stopped")
 
 			return nil
 		}
@@ -195,14 +196,14 @@ func (vm *machine) wait(ctx context.Context) error {
 	deadline, cancel := context.WithTimeout(ctx, vm.timeout)
 	defer cancel()
 
-	defer heartbeat("Waiting for the VM to be ready")()
+	defer ui.Heartbeat("Waiting for the VM to be ready")()
 
 	ticker := time.NewTicker(400 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		current, err := vm.current()
-		if err != nil && !errors.Is(err, errBusy) {
+		if err != nil && !errors.Is(err, host.ErrBusy) {
 			return err
 		}
 
@@ -222,12 +223,12 @@ func (vm *machine) wait(ctx context.Context) error {
 				if err == nil {
 					client.Close()
 
-					log.Successln("SSH ready")
+					ui.Log.Successln("SSH ready")
 
 					return nil
 				}
 
-				debug("SSH check: %v", err)
+				ui.Debug("SSH check: %v", err)
 			}
 		}
 

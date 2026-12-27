@@ -4,9 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -20,6 +17,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 const (
@@ -161,12 +161,12 @@ func (vm *machine) overrides(spec config) config {
 }
 
 func (vm *machine) load() error {
-	err := readJSON(vm.configPath, &vm.spec)
+	err := host.ReadJSON(vm.configPath, &vm.spec)
 	if err != nil {
 		return fmt.Errorf("open VM %s: %w", vm.dir, err)
 	}
 
-	err = readJSON(vm.statePath, &vm.state)
+	err = host.ReadJSON(vm.statePath, &vm.state)
 	if err != nil {
 		return err
 	}
@@ -272,9 +272,9 @@ func (vm *machine) initialize(selected installer) error {
 		}
 	}
 
-	state := checkpoint{Installer: selected, Phase: "prepare", ID: uuid(), Guard: uuid(), Account: uuid(), Tools: vm.clt, User: spec.User, Disk: spec.Disk}
+	state := checkpoint{Installer: selected, Phase: "prepare", ID: host.UUID(), Guard: host.UUID(), Account: host.UUID(), Tools: vm.clt, User: spec.User, Disk: spec.Disk}
 
-	err = secureDir(filepath.Dir(vm.key))
+	err = host.SecureDir(filepath.Dir(vm.key))
 	if err != nil {
 		return err
 	}
@@ -284,17 +284,17 @@ func (vm *machine) initialize(selected installer) error {
 		return err
 	}
 
-	err = writeFile(filepath.Join(vm.dir, ".gitignore"), []byte(".mago/\ndisk.img\nssh_config\n"))
+	err = host.WriteFile(filepath.Join(vm.dir, ".gitignore"), []byte(".mago/\ndisk.img\nssh_config\n"))
 	if err != nil {
 		return err
 	}
 
-	err = saveJSON(vm.configPath, spec)
+	err = host.SaveJSON(vm.configPath, spec)
 	if err != nil {
 		return err
 	}
 
-	return saveJSON(vm.statePath, state)
+	return host.SaveJSON(vm.statePath, state)
 }
 
 func (vm *machine) createCredentials() error {
@@ -316,17 +316,17 @@ func (vm *machine) createCredentials() error {
 		return err
 	}
 
-	err = writeFile(vm.key, pem.EncodeToMemory(key))
+	err = host.WriteFile(vm.key, pem.EncodeToMemory(key))
 	if err != nil {
 		return err
 	}
 
-	protected, err := protect([]byte(password), true)
+	protected, err := host.Protect([]byte(password), true)
 	if err != nil {
 		return err
 	}
 
-	return writeFile(vm.secret, protected)
+	return host.WriteFile(vm.secret, protected)
 }
 
 func (vm *machine) adminPassword() (string, error) {
@@ -339,7 +339,7 @@ func (vm *machine) adminPassword() (string, error) {
 		return "", err
 	}
 
-	data, err := protect(raw, false)
+	data, err := host.Protect(raw, false)
 	if err != nil {
 		return "", fmt.Errorf("cannot open saved password with this account: %w", err)
 	}
@@ -361,7 +361,7 @@ func (vm *machine) own(ctx context.Context) error {
 			return errors.New("existing legacy machine")
 		}
 
-		if !exists(vm.configPath) && exists(vm.dir) {
+		if !host.Exists(vm.configPath) && host.Exists(vm.dir) {
 			entries, err := os.ReadDir(vm.dir)
 			if err != nil {
 				return err
@@ -372,13 +372,13 @@ func (vm *machine) own(ctx context.Context) error {
 			}
 		}
 
-		err := checkHost()
+		err := host.Check()
 		if err != nil {
 			return err
 		}
 
 		// Resolve before touching an empty directory so a failed lookup is retryable.
-		if !exists(vm.configPath) {
+		if !host.Exists(vm.configPath) {
 			if !vm.license {
 				return errors.New("creation requires --accept-license")
 			}
@@ -399,29 +399,29 @@ func (vm *machine) own(ctx context.Context) error {
 			return err
 		}
 	} else {
-		if !exists(vm.configPath) {
+		if !host.Exists(vm.configPath) {
 			return fmt.Errorf("no VM in %s", vm.dir)
 		}
 
-		err := checkHost()
+		err := host.Check()
 		if err != nil {
 			return err
 		}
 	}
 
-	err := secureDir(vm.private)
+	err := host.SecureDir(vm.private)
 	if err != nil {
 		return err
 	}
 
-	guard, err := lock(vm.lease)
+	guard, err := host.Lock(vm.lease)
 	if err != nil {
 		return fmt.Errorf("cannot acquire exclusive VM lease: %w", err)
 	}
 
 	defer guard.Close()
 
-	if vm.output != "" && exists(vm.output) {
+	if vm.output != "" && host.Exists(vm.output) {
 		return errors.New("artifacts destination already exists")
 	}
 
@@ -457,7 +457,7 @@ func (vm *machine) own(ctx context.Context) error {
 		}
 	}
 
-	if vm.action == "create" && !exists(vm.configPath) {
+	if vm.action == "create" && !host.Exists(vm.configPath) {
 		err = vm.initialize(selected)
 		if err != nil {
 			return err
@@ -501,7 +501,7 @@ func (vm *machine) own(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	session := randomHex(12)
+	session := host.RandomHex(12)
 
 	vm.live = active{
 		ID:         session,
@@ -541,14 +541,14 @@ func (vm *machine) own(ctx context.Context) error {
 			case <-done:
 				return
 			case <-tick.C:
-				if exists(force) {
+				if host.Exists(force) {
 					cancel()
 					close(hard)
 
 					return
 				}
 
-				if exists(stop) {
+				if host.Exists(stop) {
 					cancel()
 				}
 			case <-interrupts:
@@ -560,16 +560,16 @@ func (vm *machine) own(ctx context.Context) error {
 
 				cancel()
 
-				log.Warnln("Stopping safely. Press Ctrl+C again to force power off and risk data loss.")
+				ui.Log.Warnln("Stopping safely. Press Ctrl+C again to force power off and risk data loss.")
 			}
 		}
 	}()
 
-	log.Stepln(actionLabel(vm.action) + " " + filepath.Base(vm.dir))
-	log.Subln(fmt.Sprintf("%d CPUs, %d GiB RAM, %d GiB disk", vm.spec.CPUs, vm.spec.Memory, vm.spec.Disk))
+	ui.Log.Stepln(actionLabel(vm.action) + " " + filepath.Base(vm.dir))
+	ui.Log.Subln(fmt.Sprintf("%d CPUs, %d GiB RAM, %d GiB disk", vm.spec.CPUs, vm.spec.Memory, vm.spec.Disk))
 
 	if vm.temporary {
-		log.Subln("Temporary overlay, VM disk changes will be discarded")
+		ui.Log.Subln("Temporary overlay, VM disk changes will be discarded")
 	}
 
 	if vm.action == "create" {
@@ -578,15 +578,15 @@ func (vm *machine) own(ctx context.Context) error {
 
 	for _, share := range vm.mounts {
 		if share.Writable {
-			log.Warnln(share.String() + ", changes persist on the host")
+			ui.Log.Warnln(share.String() + ", changes persist on the host")
 		} else {
-			log.Subln(share.String())
+			ui.Log.Subln(share.String())
 		}
 	}
 
 	proof, err := vm.boot(ctx, hard, "ready")
 	if retryFramebuffer(ctx, vm.gpu, proof, err) {
-		log.Warnln("Guest GPU unavailable. Restarting once with the framebuffer")
+		ui.Log.Warnln("Guest GPU unavailable. Restarting once with the framebuffer")
 
 		vm.gpu = "off"
 		if vm.autoLogin && manualLogin(vm.work) {
@@ -598,7 +598,7 @@ func (vm *machine) own(ctx context.Context) error {
 	}
 
 	if proof.powerOff && proof.unmounted {
-		receiptErr := writeFile(filepath.Join(vm.private, "last-shutdown"), []byte(session))
+		receiptErr := host.WriteFile(filepath.Join(vm.private, "last-shutdown"), []byte(session))
 		if receiptErr != nil {
 			return fmt.Errorf("record shutdown: %w", receiptErr)
 		}
@@ -612,16 +612,7 @@ func (vm *machine) activePath() string {
 }
 
 func (vm *machine) publish() error {
-	return saveJSON(vm.activePath(), vm.live)
-}
-
-func cacheDir() string {
-	path := os.Getenv("MAGO_CACHE")
-	if path != "" {
-		return path
-	}
-
-	return filepath.Join(".mago", "cache")
+	return host.SaveJSON(vm.activePath(), vm.live)
 }
 
 func newMachine(opts options) *machine {
@@ -631,7 +622,7 @@ func newMachine(opts options) *machine {
 	vm := &machine{
 		options:    opts,
 		private:    dir,
-		cache:      cacheDir(),
+		cache:      host.CacheDir(),
 		key:        filepath.Join(dir, "credentials", "id_ed25519"),
 		trust:      filepath.Join(dir, "credentials", "known_hosts"),
 		secret:     filepath.Join(dir, "credentials", "password"),
@@ -641,7 +632,7 @@ func newMachine(opts options) *machine {
 		diskPath:   filepath.Join(base, "disk.img"),
 	}
 
-	if !exists(vm.configPath) && exists(filepath.Join(base, "machine.json")) && exists(filepath.Join(base, "tahoe.img")) {
+	if !host.Exists(vm.configPath) && host.Exists(filepath.Join(base, "machine.json")) && host.Exists(filepath.Join(base, "tahoe.img")) {
 		vm.legacy = true
 		vm.configPath = filepath.Join(base, "machine.json")
 		vm.statePath = filepath.Join(base, "state.json")
@@ -661,60 +652,7 @@ func actionLabel(name string) string {
 
 func validID(id string) bool {
 	data := guid(id)
-	return len(data) == 16 && uuidText(swapUUID(data)) == id
-}
-
-func exists(name string) bool {
-	_, err := os.Lstat(name)
-	return !errors.Is(err, os.ErrNotExist)
-}
-
-func digest(raw []byte) string {
-	return fmt.Sprintf("%x", sha256.Sum256(raw))
-}
-
-func randomHex(count int) string {
-	raw := make([]byte, count)
-
-	rand.Read(raw)
-
-	return hex.EncodeToString(raw)
-}
-
-func readJSON(name string, dest any) error {
-	data, err := os.ReadFile(name)
-	if err != nil {
-		return err
-	}
-
-	return json.Unmarshal(data, dest)
-}
-
-func saveJSON(name string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return writeFile(name, append(data, '\n'))
-}
-
-func writeFile(path string, raw []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".write-*")
-	if err != nil {
-		return err
-	}
-
-	defer os.Remove(file.Name())
-
-	_, writeErr := file.Write(raw)
-
-	err = errors.Join(writeErr, file.Sync(), file.Close())
-	if err != nil {
-		return err
-	}
-
-	return os.Rename(file.Name(), path)
+	return len(data) == 16 && host.UUIDText(swapUUID(data)) == id
 }
 
 func keySigner(path string) (ssh.Signer, error) {

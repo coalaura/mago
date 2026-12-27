@@ -11,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type evidence struct {
@@ -110,7 +113,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 			return proof, errors.New("SSH and VNC port collision")
 		}
 
-		log.Subln(fmt.Sprintf("VNC on 127.0.0.1:%d", vm.live.VNC))
+		ui.Log.Subln(fmt.Sprintf("VNC on 127.0.0.1:%d", vm.live.VNC))
 	}
 
 	vm.work = filepath.Join(vm.private, "logs", time.Now().Format("20060102-150405")+"-"+phase+"-"+vm.live.ID[:6])
@@ -126,7 +129,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 		return proof, err
 	}
 
-	debug("Logs in %s", work)
+	ui.Debug("Logs in %s", work)
 
 	err = vm.publish()
 	if err != nil {
@@ -153,12 +156,12 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 
 	fw := filepath.Join(work, "MSVM.fd")
 
-	err = writeFile(fw, asset("MSVM.fd"))
+	err = host.WriteFile(fw, asset("MSVM.fd"))
 	if err != nil {
 		return proof, err
 	}
 
-	log.Subln("Checking virtual hardware")
+	ui.Log.Subln("Checking virtual hardware")
 
 	var shares []mount
 
@@ -202,18 +205,18 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 		gpuMode = spec.Resolution
 
 		if !vm.temporary {
-			log.Subln("Reims can install its Metal bundle and helper on the guest disk")
+			ui.Log.Subln("Reims can install its Metal bundle and helper on the guest disk")
 		}
 	}
 
-	debug("Firmware verified %s with %d virtual processors", vendor, spec.CPUs)
+	ui.Debug("Firmware verified %s with %d virtual processors", vendor, spec.CPUs)
 
 	if len(shares) != 0 {
-		log.Subf("Verified VirtioFS PCIe layout on buses %d-%d\n", mountBus, mountBus+maxShares)
+		ui.Log.Subf("Verified VirtioFS PCIe layout on buses %d-%d\n", mountBus, mountBus+maxShares)
 	}
 
 	if audio != "" {
-		log.Subln("VirtIO Sound  " + audioLabel(audio))
+		ui.Log.Subln("VirtIO Sound  " + audioLabel(audio))
 	}
 
 	profile := firmware{vendor: vendor, mode: mode, recovery: isRecovery, pcie: ports != 0, gpu: gpu}
@@ -223,7 +226,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 		return proof, err
 	}
 
-	pin, ident, err := pinImage(vm.diskPath, vm.temporary)
+	pin, ident, err := host.PinImage(vm.diskPath, vm.temporary)
 	if err != nil {
 		return proof, err
 	}
@@ -273,7 +276,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 		args = append(args, "--ovm-login")
 	}
 
-	log.Subln("Booting macOS")
+	ui.Log.Subln("Booting macOS")
 
 	child, err := startEngine(work, args, vm.temporary)
 	if err != nil {
@@ -285,7 +288,7 @@ func (vm *machine) boot(ctx context.Context, hard <-chan struct{}, phase string)
 	if login {
 		// Only this child reserved its stdin for the one-shot credential.
 		child.login = child.input
-		log.Subln("View only during auto-login. Press Esc in the window for manual control")
+		ui.Log.Subln("View only during auto-login. Press Esc in the window for manual control")
 	}
 
 	proof, err = vm.monitor(ctx, hard, child, phase, job, spec)
@@ -309,7 +312,7 @@ func (vm *machine) probe(ctx context.Context, path, fw string, spec config, mode
 		mode = "windowless"
 	}
 
-	defer heartbeat("Checking virtual hardware")()
+	defer ui.Heartbeat("Checking virtual hardware")()
 
 	err = stageEFI(ctx, path, spec, firmware{mode: mode})
 	if err != nil {
@@ -448,7 +451,7 @@ func startEngine(path string, args []string, temporary bool) (*engine, error) {
 		cmd.Env = append(cmd.Env, "MAGO_TEMPORARY=1")
 	}
 
-	prepareChild(cmd)
+	host.PrepareChild(cmd)
 
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -462,7 +465,7 @@ func startEngine(path string, args []string, temporary bool) (*engine, error) {
 		return nil, err
 	}
 
-	cleanup, err := bindChild(cmd)
+	cleanup, err := host.BindChild(cmd)
 	if err != nil {
 		input.Close()
 		cmd.Process.Kill()

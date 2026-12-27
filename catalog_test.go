@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 type catalogRelease struct {
@@ -88,7 +90,7 @@ func TestInstallerChunks(t *testing.T) {
 		sum, err := verifyChunks(t.Context(), path, chunks)
 
 		if bytes.Equal(data, sample) {
-			if err != nil || sum != digest(data) {
+			if err != nil || sum != host.Digest(data) {
 				t.Errorf("got %q, %v", sum, err)
 			}
 		} else if err == nil {
@@ -194,7 +196,7 @@ func TestVersionSelection(t *testing.T) {
 
 	vm := newMachine(options{dir: t.TempDir(), action: "create", license: true, macos: bundledInstaller.Version})
 
-	err := secureDir(vm.private)
+	err := host.SecureDir(vm.private)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +228,7 @@ func TestVersionSelection(t *testing.T) {
 	vm.macos = ""
 	vm.state.Installer.URL = strings.Replace(selected.URL, "apple.com", "example.org", 1)
 
-	err = saveJSON(vm.statePath, vm.state)
+	err = host.SaveJSON(vm.statePath, vm.state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,12 +242,12 @@ func TestVersionSelection(t *testing.T) {
 	vm.spec.Build = ""
 	vm.spec.MacOS = ""
 
-	err = saveJSON(vm.statePath, vm.state)
+	err = host.SaveJSON(vm.statePath, vm.state)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = saveJSON(vm.configPath, vm.spec)
+	err = host.SaveJSON(vm.configPath, vm.spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +257,7 @@ func TestVersionSelection(t *testing.T) {
 		t.Fatalf("old installation: %v", err)
 	}
 
-	err = saveJSON(vm.statePath, vm.state)
+	err = host.SaveJSON(vm.statePath, vm.state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +329,7 @@ func TestChunkResume(t *testing.T) {
 			if err != nil || readErr != nil || !bytes.Equal(got, body) {
 				t.Fatalf("resume: %v, %v, %q", err, readErr, got)
 			}
-		} else if err == nil || exists(target) || exists(target+".part") {
+		} else if err == nil || host.Exists(target) || host.Exists(target+".part") {
 			t.Fatal("accepted or retained corrupt partial file")
 		}
 	}

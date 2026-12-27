@@ -14,6 +14,9 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/coalaura/mago/internal/transfer"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 const (
@@ -116,13 +119,13 @@ func verifyChunks(ctx context.Context, path string, chunks []chunk) (string, err
 	}
 
 	defer file.Close()
-	defer progress.clear()
+	defer ui.Progress.Clear()
 
-	log.Subln("Verifying " + filepath.Base(path))
+	ui.Log.Subln("Verifying " + filepath.Base(path))
 
 	total := sha256.New()
-	meter := &downloadProgress{label: "Verifying", size: stat.Size(), last: time.Now()}
-	stream := io.TeeReader(&cancelReader{ctx, file}, io.MultiWriter(total, meter))
+	meter := &ui.Transfer{Label: "Verifying", Size: stat.Size(), Last: time.Now()}
+	stream := io.TeeReader(transfer.Reader(ctx, file), io.MultiWriter(total, meter))
 	buf := make([]byte, 128<<10)
 	hash := sha256.New()
 

@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type hardwareProbe func(context.Context, string, bool) (string, error)
@@ -171,7 +173,7 @@ func chooseGraphics(ctx context.Context, policy, work string, ports int, check f
 		}
 
 		if err == nil {
-			log.Subln("Shared GPU  " + gpuLabel(gpu.name))
+			ui.Log.Subln("Shared GPU  " + gpuLabel(gpu.name))
 
 			return vendor, gpu, nil
 		}
@@ -180,9 +182,9 @@ func chooseGraphics(ctx context.Context, policy, work string, ports int, check f
 			return "", sharedGraphics{}, fmt.Errorf("shared GPU unavailable: %w (use --gpu off for the framebuffer)", err)
 		}
 
-		log.Warnln(fmt.Sprintf("Shared GPU unavailable (%v), using the framebuffer", err))
+		ui.Log.Warnln(fmt.Sprintf("Shared GPU unavailable (%v), using the framebuffer", err))
 
-		debug("GPU probe logs: %s", path)
+		ui.Debug("GPU probe logs: %s", path)
 	}
 
 	vendor, err := probe(ctx, filepath.Join(work, "probe"), false)

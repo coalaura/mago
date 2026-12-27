@@ -19,6 +19,9 @@ import (
 
 	"github.com/go-filesystems/hfsplus"
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/transfer"
 )
 
 type recoveryJobSpec struct {
@@ -145,7 +148,7 @@ func TestPrivateMedia(t *testing.T) {
 	vm := newMachine(options{dir: t.TempDir(), action: "create", license: true})
 	vm.cache = t.TempDir()
 
-	err := secureDir(vm.private)
+	err := host.SecureDir(vm.private)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +167,7 @@ func TestPrivateMedia(t *testing.T) {
 	input := filepath.Join(vm.cache, "BaseSystem.dmg")
 
 	vm.recoveryPath = input
-	vm.packageSHA = digest(fakeInstaller(t))
+	vm.packageSHA = host.Digest(fakeInstaller(t))
 
 	writeFixture(t, input, recovery)
 	writeFixture(t, filepath.Join(vm.cache, bundledInstaller.filename()), fakeInstaller(t))
@@ -184,8 +187,8 @@ func TestPrivateMedia(t *testing.T) {
 		store := ""
 
 		if phase != "recovery" {
-			store = uuid()
-			vm.state.Volume = uuid()
+			store = host.UUID()
+			vm.state.Volume = host.UUID()
 		}
 
 		if phase == "restage" {
@@ -284,7 +287,7 @@ func TestPrivateMedia(t *testing.T) {
 		}
 	}
 
-	err = verifyFile(t.Context(), input, digest(recovery))
+	err = transfer.VerifyFile(t.Context(), input, host.Digest(recovery))
 	if err != nil {
 		t.Fatal(err)
 	}

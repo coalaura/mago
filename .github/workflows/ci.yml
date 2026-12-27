@@ -122,7 +122,7 @@ jobs:
         name: Check races, formatting and scripts
         run: |
           go test -race -count=1 -timeout=3m ./...
-          test -z "$(gofmt -l *.go)"
+          test -z "$(gofmt -l *.go arm64 internal)"
           sudo apt-get update
           sudo apt-get install -y zsh
           for script in guest/*.sh tools/*.sh; do bash -n "$script"; done

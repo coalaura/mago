@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 type recoveryCatalog struct {
@@ -93,7 +95,7 @@ func recoveryDisk(ctx context.Context, source, path string, script []byte) error
 
 	defer disk.Close()
 
-	err = markSparse(disk)
+	err = host.MarkSparse(disk)
 	if err != nil {
 		return err
 	}
@@ -173,7 +175,7 @@ func recoveryDisk(ctx context.Context, source, path string, script []byte) error
 		return err
 	}
 
-	err = partition(disk, "Mago Recovery", hfsType, uuid(), length/512, length+2*partitionStart)
+	err = partition(disk, "Mago Recovery", hfsType, host.UUID(), length/512, length+2*partitionStart)
 	if err != nil {
 		return err
 	}

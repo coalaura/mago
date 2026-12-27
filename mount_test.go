@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 const (
@@ -275,14 +277,14 @@ if [ "$1" = ./mago-src ]; then rmdir "$1"; fi`,
 			logs, err := cmd.CombinedOutput()
 
 			if test.wantRollback == "" {
-				if err != nil || exists(removed) {
+				if err != nil || host.Exists(removed) {
 					t.Fatalf("expected both mounts to remain active: %v, %s", err, logs)
 				}
 
 				return
 			}
 
-			if err == nil || exists(filepath.Join(dir, "mago-src")) || exists(filepath.Join(dir, "mago-out")) || strings.Contains(string(logs), "rmdir:") {
+			if err == nil || host.Exists(filepath.Join(dir, "mago-src")) || host.Exists(filepath.Join(dir, "mago-out")) || strings.Contains(string(logs), "rmdir:") {
 				t.Fatalf("expected a clean rollback: %v, %s", err, logs)
 			}
 

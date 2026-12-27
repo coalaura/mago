@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 type sshExitStatus struct {
@@ -34,7 +36,7 @@ func writeFixture(t *testing.T, name string, data []byte) {
 		t.Fatal(err)
 	}
 
-	err = writeFile(name, data)
+	err = host.WriteFile(name, data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,20 +46,20 @@ func TestDirectoryLease(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "machine with spaces")
 	vm := newMachine(options{dir: path, action: "create", license: true})
 
-	err := secureDir(vm.private)
+	err := host.SecureDir(vm.private)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	lease, err := lock(vm.lease)
+	lease, err := host.Lock(vm.lease)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	defer lease.Close()
 
-	_, err = lock(vm.lease)
-	if !errors.Is(err, errBusy) {
+	_, err = host.Lock(vm.lease)
+	if !errors.Is(err, host.ErrBusy) {
 		t.Fatalf("concurrent lock: %v", err)
 	}
 
@@ -95,7 +97,7 @@ func TestDirectoryLease(t *testing.T) {
 		t.Fatal("start override persisted")
 	}
 
-	vm.live = active{ID: randomHex(12), Action: "start", Temporary: true, Mounts: []mount{{Name: "src", Path: t.TempDir()}}}
+	vm.live = active{ID: host.RandomHex(12), Action: "start", Temporary: true, Mounts: []mount{{Name: "src", Path: t.TempDir()}}}
 
 	err = vm.publish()
 	if err != nil {
@@ -118,12 +120,12 @@ func TestDirectoryLease(t *testing.T) {
 func TestPasswordCommand(t *testing.T) {
 	vm := newMachine(options{dir: t.TempDir(), action: "create", license: true})
 
-	err := secureDir(vm.private)
+	err := host.SecureDir(vm.private)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	vm.password = randomHex(12)
+	vm.password = host.RandomHex(12)
 
 	err = vm.initialize(legacyInstaller)
 	if err != nil {
@@ -162,11 +164,11 @@ func TestPasswordCommand(t *testing.T) {
 
 	check(vm.password+"\n", true)
 
-	if exists(vm.lease) {
+	if host.Exists(vm.lease) {
 		t.Fatal("password command created a lease")
 	}
 
-	lease, err := lock(vm.lease)
+	lease, err := host.Lock(vm.lease)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +275,7 @@ func TestResumableDownload(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "test.bin")
 	writeFixture(t, target+".part", body[:5])
 
-	source := pin{server.URL, digest(body)}
+	source := pin{server.URL, host.Digest(body)}
 
 	err := fetch(t.Context(), target, source, "", 50)
 	if err != nil {
@@ -324,7 +326,7 @@ func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 
 	writeFixture(t, filepath.Join(vm.source, "main.c"), []byte("int main(){}"))
 
-	err := secureDir(filepath.Dir(vm.key))
+	err := host.SecureDir(filepath.Dir(vm.key))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +358,7 @@ func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 		t.Fatal(err)
 	}
 
-	host, err := ssh.ParsePrivateKey(pem.EncodeToMemory(hostKey))
+	hostSigner, err := ssh.ParsePrivateKey(pem.EncodeToMemory(hostKey))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +370,7 @@ func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 
 	defer listener.Close()
 
-	vm.live = active{ID: randomHex(12), Port: listener.Addr().(*net.TCPAddr).Port, Action: "run", Mode: "headless", Temporary: true}
+	vm.live = active{ID: host.RandomHex(12), Port: listener.Addr().(*net.TCPAddr).Port, Action: "run", Mode: "headless", Temporary: true}
 
 	policy := &ssh.ServerConfig{PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 		if meta.User() != vm.spec.User || !bytes.Equal(key.Marshal(), user.PublicKey().Marshal()) {
@@ -378,7 +380,7 @@ func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 		return nil, nil
 	}}
 
-	policy.AddHostKey(host)
+	policy.AddHostKey(hostSigner)
 
 	child := &engine{finished: make(chan error, 1)}
 
@@ -439,7 +441,7 @@ func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 	}
 
 	if failure == "gpu" {
-		if !retryFramebuffer(ctx, "auto", proof, err) || exists(vm.output) {
+		if !retryFramebuffer(ctx, "auto", proof, err) || host.Exists(vm.output) {
 			t.Fatalf("expected clean exit before job on GPU failure: %v", err)
 		}
 
@@ -447,7 +449,7 @@ func testJob(t *testing.T, withMounts, gpu bool, failure string) {
 	}
 
 	if failure != "" {
-		if err == nil || !strings.Contains(err.Error(), "VirtioFS") || exists(vm.output) {
+		if err == nil || !strings.Contains(err.Error(), "VirtioFS") || host.Exists(vm.output) {
 			t.Fatalf("expected mount failure before job: %v", err)
 		}
 

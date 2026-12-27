@@ -13,6 +13,9 @@ import (
 
 	"golang.org/x/crypto/pbkdf2"
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type receipt struct {
@@ -34,7 +37,7 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 
 	if vm.state.Phase == "prepare" {
 		name := vm.diskPath
-		if !exists(name) {
+		if !host.Exists(name) {
 			temp := filepath.Join(vm.private, "new.img")
 			os.Remove(temp)
 
@@ -43,7 +46,7 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 				return err
 			}
 
-			if exists(name) {
+			if host.Exists(name) {
 				return errors.New("unexpected existing disk")
 			}
 
@@ -53,7 +56,7 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 			}
 		}
 
-		handle, ident, err := pinImage(name, true)
+		handle, ident, err := host.PinImage(name, true)
 		if err != nil {
 			return err
 		}
@@ -69,14 +72,14 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 		vm.spec.FileID = ident
 		vm.state.Phase = "recovery"
 
-		err = saveJSON(vm.statePath, vm.state)
+		err = host.SaveJSON(vm.statePath, vm.state)
 		if err != nil {
 			return err
 		}
 	}
 
 	if vm.mode == "watch" {
-		log.Subln("View only. Closing the window keeps installation running. A new window opens after each restart.")
+		ui.Log.Subln("View only. Closing the window keeps installation running. A new window opens after each restart.")
 	}
 
 	for vm.state.Phase != "ready" {
@@ -91,7 +94,7 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 			return errors.New("invalid or exhausted installation checkpoint")
 		}
 
-		log.Stepln(label)
+		ui.Log.Stepln(label)
 
 		evidence, err := vm.boot(ctx, hard, phase)
 		if err != nil {
@@ -103,29 +106,29 @@ func (vm *machine) install(ctx context.Context, hard <-chan struct{}) error {
 			return fmt.Errorf("%s: %w (logs in %s)", phase, err, vm.work)
 		}
 
-		err = saveJSON(vm.statePath, vm.state)
+		err = host.SaveJSON(vm.statePath, vm.state)
 		if err != nil {
 			return err
 		}
 
 		if evidence.reset {
-			log.Subln("Installer restarted the guest")
+			ui.Log.Subln("Installer restarted the guest")
 		}
 	}
 
-	log.Successln(fmt.Sprintf("Installed macOS Tahoe %s (%s) in %s", vm.spec.MacOS, vm.spec.Build, time.Since(started).Round(time.Second)))
+	ui.Log.Successln(fmt.Sprintf("Installed macOS Tahoe %s (%s) in %s", vm.spec.MacOS, vm.spec.Build, time.Since(started).Round(time.Second)))
 
-	if interactive() && !vm.stdin {
+	if ui.Interactive() && !vm.stdin {
 		password, err := vm.adminPassword()
 		if err != nil {
 			return err
 		}
 
-		log.Subln("Username  " + vm.spec.User)
-		log.Subln("Password  " + password)
+		ui.Log.Subln("Username  " + vm.spec.User)
+		ui.Log.Subln("Password  " + password)
 	}
 
-	log.Subln(fmt.Sprintf("Start with mago start \"%s\"", vm.dir))
+	ui.Log.Subln(fmt.Sprintf("Start with mago start \"%s\"", vm.dir))
 
 	return nil
 }
@@ -173,13 +176,13 @@ func (state *checkpoint) advance(proof evidence) error {
 }
 
 func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, error) {
-	defer heartbeat("Preparing installation media")()
+	defer ui.Heartbeat("Preparing installation media")()
 
 	phase := vm.state.Phase
 	work := vm.work
 
-	id := uuid()
-	nonce := randomHex(16)
+	id := host.UUID()
+	nonce := host.RandomHex(16)
 
 	files := map[string][]byte{
 		"JOB.ID":     []byte(nonce),
@@ -239,10 +242,10 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 		fields["PKGSIZE"] = fmt.Sprint(size)
 		fields["PKGHASH"] = vm.packageSHA
 
-		log.Subln("Mapping the verified installer read-only")
+		ui.Log.Subln("Mapping the verified installer read-only")
 
-		fields["PACKAGE"] = uuid()
-		fields["STAGE"] = uuid()
+		fields["PACKAGE"] = host.UUID()
+		fields["STAGE"] = host.UUID()
 		fields["STAGEBYTES"] = fmt.Sprint(stageSize(size))
 
 		err = installerDisks(ctx, work, pkg.Name(), size, fields["PACKAGE"], fields["STAGE"])
@@ -306,7 +309,7 @@ func (vm *machine) recoveryTools(ctx context.Context, store string) (receipt, er
 
 	command := strings.ReplaceAll(render("go.sh"), "@TASK@", script)
 
-	log.Subln("Preparing unattended Recovery")
+	ui.Log.Subln("Preparing unattended Recovery")
 
 	err = recoveryDisk(ctx, vm.recoveryPath, filepath.Join(work, "recovery.img"), []byte(command))
 	return receipt{nonce, offset}, err

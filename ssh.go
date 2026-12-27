@@ -21,6 +21,9 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/term"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 // OpenVMM accepts loopback connections before the guest starts sshd. Early
@@ -68,7 +71,7 @@ func (vm *machine) sshConfig() error {
     StrictHostKeyChecking yes
 `, vm.alias(), vm.live.Port, vm.spec.User, filepath.ToSlash(vm.key), filepath.ToSlash(vm.trust), vm.hostID())
 
-	return writeFile(filepath.Join(vm.dir, "ssh_config"), []byte(content))
+	return host.WriteFile(filepath.Join(vm.dir, "ssh_config"), []byte(content))
 }
 
 func (vm *machine) connect(ctx context.Context, enroll bool) (*ssh.Client, error) {
@@ -85,8 +88,8 @@ func (vm *machine) dialSSH(ctx context.Context, enroll bool, bannerWait time.Dur
 
 	var key ssh.PublicKey
 
-	check := func(host string, address net.Addr, presented ssh.PublicKey) error {
-		if !exists(vm.trust) && enroll {
+	check := func(_ string, address net.Addr, presented ssh.PublicKey) error {
+		if !host.Exists(vm.trust) && enroll {
 			key = presented
 
 			return nil
@@ -154,7 +157,7 @@ func (vm *machine) dialSSH(ctx context.Context, enroll bool, bannerWait time.Dur
 	}
 
 	if key != nil {
-		err = writeFile(vm.trust, []byte(knownhosts.Line([]string{alias}, key)+"\n"))
+		err = host.WriteFile(vm.trust, []byte(knownhosts.Line([]string{alias}, key)+"\n"))
 		if err != nil {
 			client.Close()
 
@@ -256,7 +259,7 @@ func (vm *machine) verifyGuest(ctx context.Context, client *ssh.Client, phase st
 
 	var output bytes.Buffer
 
-	err := remote(ctx, client, command, nil, &output, progress)
+	err := remote(ctx, client, command, nil, &output, ui.Progress)
 	if err != nil {
 		return fmt.Errorf("guest setup check: %w", err)
 	}
@@ -286,13 +289,13 @@ func (vm *machine) verifyConfiguration(output string) error {
 }
 
 func (vm *machine) ensureTools(ctx context.Context, client *ssh.Client, install bool) error {
-	log.Subln("Checking Clang and the macOS SDK")
+	ui.Log.Subln("Checking Clang and the macOS SDK")
 
 	command := "/bin/bash -c " + quote(string(asset("guest/clt-check.sh")))
 
 	var result bytes.Buffer
 
-	err := remote(ctx, client, command, nil, &result, progress)
+	err := remote(ctx, client, command, nil, &result, ui.Progress)
 	if err != nil {
 		return fmt.Errorf("toolchain check: %w", err)
 	}
@@ -303,7 +306,7 @@ func (vm *machine) ensureTools(ctx context.Context, client *ssh.Client, install 
 			return err
 		}
 
-		log.Subln("Installing Xcode Command Line Tools")
+		ui.Log.Subln("Installing Xcode Command Line Tools")
 
 		setup := "sudo -k -S -p '' -- /bin/bash -c " + quote(string(asset("guest/clt-install.sh")))
 
@@ -318,8 +321,8 @@ func (vm *machine) ensureTools(ctx context.Context, client *ssh.Client, install 
 
 		var stream io.Writer = output
 
-		if verbose && !quiet {
-			stream = io.MultiWriter(output, progress)
+		if ui.Verbose && !ui.Quiet {
+			stream = io.MultiWriter(output, ui.Progress)
 		}
 
 		err = remote(ctx, client, setup, strings.NewReader(password+"\n"), stream, stream)
@@ -335,7 +338,7 @@ func (vm *machine) ensureTools(ctx context.Context, client *ssh.Client, install 
 		return errors.New("compiler or SDK is missing")
 	}
 
-	log.Subln(lines[3] + " - compile, link and execution passed")
+	ui.Log.Subln(lines[3] + " - compile, link and execution passed")
 
 	return nil
 }
@@ -355,14 +358,6 @@ func publicKey(signer ssh.Signer) []byte {
 
 func quote(text string) string {
 	return "'" + strings.ReplaceAll(text, "'", "'\"'\"'") + "'"
-}
-
-func progressOutput() io.Writer {
-	if quiet {
-		return io.Discard
-	}
-
-	return progress
 }
 
 func commandResult(err error) error {

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 const jobExit = "com.apple.xpc.launchd|2026-12-21 15:33:54.704365 (system/local.mago.recovery [61]) <Notice>: exited due to exit(0), ran for 253ms\n"
@@ -16,7 +18,7 @@ func recoverySession(t *testing.T) *monitor {
 
 	vm := newMachine(options{dir: t.TempDir(), action: "create"})
 	vm.work = t.TempDir()
-	vm.state.Guard = uuid()
+	vm.state.Guard = host.UUID()
 	vm.state.Phase = "recovery"
 
 	writeFixture(t, vm.statePath, []byte("{}"))
@@ -35,7 +37,7 @@ func freshSession(t *testing.T) *monitor {
 		t.Fatal(err)
 	}
 
-	session.receipt.offset, err = volume(t.Context(), filepath.Join(vm.work, "tools.img"), "MAGOTOOLS", uuid(), 0, map[string][]byte{"STATUS.BIN": make([]byte, 512)})
+	session.receipt.offset, err = volume(t.Context(), filepath.Join(vm.work, "tools.img"), "MAGOTOOLS", host.UUID(), 0, map[string][]byte{"STATUS.BIN": make([]byte, 512)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +103,7 @@ func TestRecoveryPreservesAmbiguousDisk(t *testing.T) {
 
 			switch test {
 			case "changed guard":
-				session.vm.state.Guard = uuid()
+				session.vm.state.Guard = host.UUID()
 			case "inaccessible tools":
 				session.receipt.offset = 1 << 40
 			case "nonblank receipt":
@@ -121,7 +123,7 @@ func TestRecoveryPreservesAmbiguousDisk(t *testing.T) {
 			case "progress":
 				text = "MAGO1 this-boot LAUNCHD\n" + text
 			case "recorded volume":
-				session.vm.state.Volume = uuid()
+				session.vm.state.Volume = host.UUID()
 			case "configure":
 				session.phase = "configure"
 			case "prior reset":
@@ -197,7 +199,7 @@ func TestWatchArguments(t *testing.T) {
 func TestExtractionFailureKeepsVolume(t *testing.T) {
 	session := recoverySession(t)
 
-	volumeID := uuid()
+	volumeID := host.UUID()
 	markers := "MAGO1 this-boot VOLUMEID " + volumeID + "\nMAGO1 this-boot FORMATTED\nMAGO1 this-boot EXTRACTING\n"
 	tarError := "Install macOS Tahoe.app/Contents/version.plist: Truncated input file (needed 40 bytes, only 0 available): Unknown error: -1\n"
 	failedExit := strings.Replace(jobExit, "exit(0)", "exit(1)", 1)
@@ -217,7 +219,7 @@ func TestExtractionFailureKeepsVolume(t *testing.T) {
 
 	var saved checkpoint
 
-	err = readJSON(session.vm.statePath, &saved)
+	err = host.ReadJSON(session.vm.statePath, &saved)
 	if err != nil || saved.Volume != volumeID || saved.Phase != "recovery" || saved.Handoff {
 		t.Fatal("lost the recovery checkpoint", err)
 	}

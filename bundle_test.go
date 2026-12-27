@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"strings"
 	"testing"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 func TestBundleValidation(t *testing.T) {
@@ -38,7 +40,7 @@ func TestBundleValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err = unpack(buf.Bytes(), digest(buf.Bytes()))
+		_, err = unpack(buf.Bytes(), host.Digest(buf.Bytes()))
 		if err == nil {
 			t.Errorf("accepted invalid paths %v", names)
 		}

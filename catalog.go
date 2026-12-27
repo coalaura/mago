@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 // Apple's public release catalog. Never query seed or customer beta channels.
@@ -293,7 +295,7 @@ func discover(ctx context.Context, version string, get readMetadata) (installer,
 		return installer{}, err
 	}
 
-	best.Integrity = digest(raw)
+	best.Integrity = host.Digest(raw)
 	if !best.valid() {
 		return installer{}, errors.New("unexpected installer identity or integrity data")
 	}

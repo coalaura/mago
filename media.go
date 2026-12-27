@@ -9,6 +9,10 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/transfer"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 // Resolve only a new installation. A restart always follows its checkpoint,
@@ -21,8 +25,8 @@ func (vm *machine) selectInstaller(ctx context.Context) (installer, error) {
 		return bundledInstaller, nil
 	}
 
-	log.Subln("Checking Apple's Tahoe installers")
-	defer heartbeat("Checking Apple's Tahoe installers")()
+	ui.Log.Subln("Checking Apple's Tahoe installers")
+	defer ui.Heartbeat("Checking Apple's Tahoe installers")()
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -43,7 +47,7 @@ func (vm *machine) prepareMedia(ctx context.Context) error {
 
 	switch vm.state.Phase {
 	case "prepare", "recovery":
-		log.Stepln(fmt.Sprintf("Preparing macOS Tahoe %s (%s)", selected.Version, selected.Build))
+		ui.Log.Stepln(fmt.Sprintf("Preparing macOS Tahoe %s (%s)", selected.Version, selected.Build))
 
 		err := vm.fetchInstaller(ctx, selected)
 		if err != nil {
@@ -79,7 +83,7 @@ func (vm *machine) fetchInstaller(ctx context.Context, selected installer) error
 		return err
 	}
 
-	if digest(raw) != selected.Integrity {
+	if host.Digest(raw) != selected.Integrity {
 		return errors.New("installer integrity data changed")
 	}
 
@@ -102,8 +106,8 @@ func (vm *machine) fetchInstaller(ctx context.Context, selected installer) error
 // installer. Reuse its exact pin, including for pre-0.6 checkpoints.
 func (vm *machine) fetchRecovery(ctx context.Context, build string) error {
 	legacy := filepath.Join(vm.cache, "BaseSystem.dmg")
-	if exists(legacy) {
-		err := verifyFile(ctx, legacy, recoveryHash)
+	if host.Exists(legacy) {
+		err := transfer.VerifyFile(ctx, legacy, recoveryHash)
 		if err != nil {
 			return err
 		}
@@ -121,7 +125,7 @@ func (vm *machine) fetchRecovery(ctx context.Context, build string) error {
 		return err
 	}
 
-	lockFile, err := lock(path + ".pair.lock")
+	lockFile, err := host.Lock(path + ".pair.lock")
 	if err != nil {
 		return fmt.Errorf("busy Recovery cache: %w", err)
 	}
@@ -130,7 +134,7 @@ func (vm *machine) fetchRecovery(ctx context.Context, build string) error {
 
 	list := path + ".chunklist"
 
-	if exists(path) {
+	if host.Exists(path) {
 		raw, err := readChunklist(list)
 		if err != nil {
 			return err
@@ -145,12 +149,12 @@ func (vm *machine) fetchRecovery(ctx context.Context, build string) error {
 		return err
 	}
 
-	log.Subln("Requesting Apple Recovery")
+	ui.Log.Subln("Requesting Apple Recovery")
 
 	lookup, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	done := heartbeat("Requesting Apple Recovery")
+	done := ui.Heartbeat("Requesting Apple Recovery")
 	assets, err := recoveryAsset(lookup)
 	done()
 
@@ -168,7 +172,7 @@ func (vm *machine) fetchRecovery(ctx context.Context, build string) error {
 		return err
 	}
 
-	err = writeFile(list, raw)
+	err = host.WriteFile(list, raw)
 	if err != nil {
 		return err
 	}

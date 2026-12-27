@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/transfer"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 const (
@@ -26,98 +29,9 @@ type pin struct {
 	URL, Digest string
 }
 
-type cancelReader struct {
-	ctx    context.Context
-	stream io.Reader
-}
-
-type downloadProgress struct {
-	watchdog      *time.Timer
-	label         string
-	size, written int64
-	last          time.Time
-}
-
-func (reader *cancelReader) Read(buffer []byte) (int, error) {
-	if reader.ctx.Err() != nil {
-		return 0, reader.ctx.Err()
-	}
-
-	return reader.stream.Read(buffer)
-}
-
-func (transfer *downloadProgress) Write(data []byte) (int, error) {
-	if transfer.watchdog != nil {
-		transfer.watchdog.Reset(90 * time.Second)
-	}
-
-	transfer.written += int64(len(data))
-
-	gap := reportInterval()
-
-	if progress.live {
-		gap = 250 * time.Millisecond
-	}
-
-	if time.Since(transfer.last) >= gap {
-		label := fmt.Sprintf("%s  %.1f MiB", transfer.label, float64(transfer.written)/(1<<20))
-
-		if transfer.size > 0 {
-			label += fmt.Sprintf("  %.1f%%", 100*float64(transfer.written)/float64(transfer.size))
-		}
-
-		updateProgress(label)
-
-		transfer.last = time.Now()
-	}
-
-	return len(data), nil
-}
-
-func verifyFile(ctx context.Context, path, expected string) error {
-	stat, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-
-	if !stat.Mode().IsRegular() {
-		return fmt.Errorf("expected a regular file: %s", path)
-	}
-
-	handle, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-
-	defer handle.Close()
-
-	hash := sha256.New()
-
-	var writer io.Writer = hash
-
-	if stat.Size() > 256<<20 {
-		defer progress.clear()
-
-		log.Subln("Verifying " + strings.TrimSuffix(filepath.Base(path), ".part"))
-
-		writer = io.MultiWriter(hash, &downloadProgress{label: "Verifying", size: stat.Size(), last: time.Now()})
-	}
-
-	_, err = io.Copy(writer, &cancelReader{ctx, handle})
-	if err != nil {
-		return err
-	}
-
-	if fmt.Sprintf("%x", hash.Sum(nil)) != expected {
-		return fmt.Errorf("%s differs from the pinned SHA-256, restore the verified file or remove the cache entry", path)
-	}
-
-	return nil
-}
-
 func fetch(ctx context.Context, path string, source pin, cookie string, maxBytes int64) error {
 	return fetchChecked(ctx, path, source.URL, cookie, maxBytes, func(name string) error {
-		return verifyFile(ctx, name, source.Digest)
+		return transfer.VerifyFile(ctx, name, source.Digest)
 	})
 }
 
@@ -127,18 +41,18 @@ func fetchChecked(ctx context.Context, path, address, cookie string, maxBytes in
 		return err
 	}
 
-	if exists(path) {
+	if host.Exists(path) {
 		return verify(path)
 	}
 
-	guard, err := lock(path + ".lock")
+	guard, err := host.Lock(path + ".lock")
 	if err != nil {
 		return fmt.Errorf("download busy for %s: %w", path, err)
 	}
 
 	defer guard.Close()
 
-	if exists(path) {
+	if host.Exists(path) {
 		return verify(path)
 	}
 
@@ -146,7 +60,7 @@ func fetchChecked(ctx context.Context, path, address, cookie string, maxBytes in
 
 	var start int64
 
-	if exists(partial) {
+	if host.Exists(partial) {
 		stat, err := os.Lstat(partial)
 		if err != nil || !stat.Mode().IsRegular() || stat.Size() >= maxBytes {
 			return errors.New("invalid partial download")
@@ -155,7 +69,7 @@ func fetchChecked(ctx context.Context, path, address, cookie string, maxBytes in
 		start = stat.Size()
 	}
 
-	log.Subln("Downloading " + filepath.Base(path))
+	ui.Log.Subln("Downloading " + filepath.Base(path))
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -191,7 +105,7 @@ func fetchChecked(ctx context.Context, path, address, cookie string, maxBytes in
 		},
 	}
 
-	done := heartbeat("Connecting to Apple")
+	done := ui.Heartbeat("Connecting to Apple")
 	response, err := client.Do(req)
 	done()
 
@@ -233,18 +147,18 @@ func fetchChecked(ctx context.Context, path, address, cookie string, maxBytes in
 		return err
 	}
 
-	transfer := &downloadProgress{label: filepath.Base(path), written: start, last: time.Now()}
+	transfer := &ui.Transfer{Label: filepath.Base(path), Written: start, Last: time.Now()}
 
 	if response.ContentLength > 0 {
-		transfer.size = start + response.ContentLength
+		transfer.Size = start + response.ContentLength
 	}
 
 	watchdog := time.AfterFunc(90*time.Second, cancel)
-	transfer.watchdog = watchdog
+	transfer.Watchdog = watchdog
 
 	count, err := io.Copy(io.MultiWriter(file, transfer), io.LimitReader(response.Body, maxBytes-start+1))
 
-	progress.clear()
+	ui.Progress.Clear()
 	watchdog.Stop()
 
 	err = errors.Join(err, file.Close())
@@ -311,7 +225,7 @@ func recoveryAsset(ctx context.Context) (map[string]string, error) {
 		return nil, errors.New("no session issued by Apple Recovery")
 	}
 
-	fields := []string{"cid=" + strings.ToUpper(randomHex(8)), "sn=00000000000000000", "bid=Mac-CFF7D910A743CAAF", "k=" + strings.ToUpper(randomHex(32)), "fg=" + strings.ToUpper(randomHex(32)), "os=latest"}
+	fields := []string{"cid=" + strings.ToUpper(host.RandomHex(8)), "sn=00000000000000000", "bid=Mac-CFF7D910A743CAAF", "k=" + strings.ToUpper(host.RandomHex(32)), "fg=" + strings.ToUpper(host.RandomHex(32)), "os=latest"}
 
 	req, err = http.NewRequestWithContext(ctx, "POST", recoveryURL+"InstallationPayload/RecoveryImage", strings.NewReader(strings.Join(fields, "\n")))
 	if err != nil {

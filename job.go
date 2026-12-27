@@ -13,6 +13,10 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/transfer"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 const (
@@ -30,7 +34,7 @@ func (vm *machine) job(ctx context.Context, client *ssh.Client) error {
 		}
 
 		if vm.script != "" {
-			log.Subln("Running provisioning script")
+			ui.Log.Subln("Running provisioning script")
 
 			return remote(ctx, client, "/bin/bash -eo pipefail -s", bytes.NewReader(vm.jobScript), os.Stdout, os.Stderr)
 		}
@@ -46,7 +50,7 @@ func (vm *machine) job(ctx context.Context, client *ssh.Client) error {
 	}
 
 	if vm.source != "" {
-		log.Subln("Uploading workspace")
+		ui.Log.Subln("Uploading workspace")
 
 		err = vm.upload(ctx, client)
 		if err != nil {
@@ -54,7 +58,7 @@ func (vm *machine) job(ctx context.Context, client *ssh.Client) error {
 		}
 	}
 
-	log.Subln("Running job")
+	ui.Log.Subln("Running job")
 
 	var script io.Reader
 
@@ -76,7 +80,7 @@ func (vm *machine) job(ctx context.Context, client *ssh.Client) error {
 	result := remote(ctx, client, command, script, os.Stdout, os.Stderr)
 
 	if vm.output != "" && ctx.Err() == nil {
-		log.Subln("Collecting artifacts")
+		ui.Log.Subln("Collecting artifacts")
 
 		err = vm.collect(ctx, client)
 		if err != nil {
@@ -161,7 +165,7 @@ func snapshot(ctx context.Context, stream io.Writer, folder, vmPath, cache strin
 		}
 
 		if item.IsDir() {
-			if strings.EqualFold(item.Name(), ".git") || strings.EqualFold(item.Name(), ".mago") || inside(vmPath, path) || inside(cache, path) || exists(filepath.Join(path, "mago.json")) || exists(filepath.Join(path, "machine.json")) && exists(filepath.Join(path, "tahoe.img")) {
+			if strings.EqualFold(item.Name(), ".git") || strings.EqualFold(item.Name(), ".mago") || inside(vmPath, path) || inside(cache, path) || host.Exists(filepath.Join(path, "mago.json")) || host.Exists(filepath.Join(path, "machine.json")) && host.Exists(filepath.Join(path, "tahoe.img")) {
 				if path == folder {
 					return errors.New("unsafe workspace root")
 				}
@@ -221,7 +225,7 @@ func snapshot(ctx context.Context, stream io.Writer, folder, vmPath, cache strin
 			return errors.New("workspace changed during transfer")
 		}
 
-		_, err = io.CopyN(archive, &cancelReader{ctx, file}, info.Size())
+		_, err = io.CopyN(archive, transfer.Reader(ctx, file), info.Size())
 		return err
 	})
 

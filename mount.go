@@ -14,6 +14,9 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 const (
@@ -129,7 +132,7 @@ func (vm *machine) mountGuest(ctx context.Context, client *ssh.Client) error {
 		command.WriteString(quote(share.tag()))
 	}
 
-	err := remote(ctx, client, command.String(), strings.NewReader(vm.password+"\n"), io.Discard, progress)
+	err := remote(ctx, client, command.String(), strings.NewReader(vm.password+"\n"), io.Discard, ui.Progress)
 	if err != nil {
 		return fmt.Errorf("VirtioFS setup failed (%v)", err)
 	}
@@ -155,7 +158,7 @@ func (vm *machine) checkMountAccess(ctx context.Context, client *ssh.Client) err
 		command.WriteString(quote(share.target()))
 	}
 
-	err := remote(ctx, client, command.String(), nil, io.Discard, progress)
+	err := remote(ctx, client, command.String(), nil, io.Discard, ui.Progress)
 	if errors.Is(err, mountAccessDenied) {
 		return errors.New("VirtioFS mounted but macOS denied directory access over SSH. Check Network Volumes access or use mago run with --source and --artifacts")
 	}
@@ -240,7 +243,7 @@ func mountDirectory(dir string) (string, error) {
 		}
 	}
 
-	if exists(filepath.Join(path, ".mago")) {
+	if host.Exists(filepath.Join(path, ".mago")) {
 		return "", errors.New("choose a directory without a .mago folder")
 	}
 
@@ -307,11 +310,11 @@ func attachDevices(args []string, mounts []mount, gpuMode, audio string) []strin
 }
 
 func isVMDirectory(dir string) bool {
-	if strings.EqualFold(filepath.Base(dir), ".mago") || exists(filepath.Join(dir, "mago.json")) {
+	if strings.EqualFold(filepath.Base(dir), ".mago") || host.Exists(filepath.Join(dir, "mago.json")) {
 		return true
 	}
 
-	return exists(filepath.Join(dir, "machine.json")) && exists(filepath.Join(dir, "tahoe.img"))
+	return host.Exists(filepath.Join(dir, "machine.json")) && host.Exists(filepath.Join(dir, "tahoe.img"))
 }
 
 func overlap(first, second string) bool {

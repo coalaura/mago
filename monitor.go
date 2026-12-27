@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type login struct {
@@ -82,7 +85,7 @@ func (session *monitor) loginBannerWait(now time.Time) time.Duration {
 // the accelerator is ready, then share one password override with both steps.
 func (vm *machine) setupGuest(ctx context.Context, client *ssh.Client, gpu bool, work string, desktop io.Writer) error {
 	if gpu {
-		log.Subln("Checking guest graphics")
+		ui.Log.Subln("Checking guest graphics")
 
 		err := waitForGraphics(ctx, work)
 		if err != nil {
@@ -95,7 +98,7 @@ func (vm *machine) setupGuest(ctx context.Context, client *ssh.Client, gpu bool,
 	}()
 
 	if len(vm.mounts) != 0 {
-		log.Subln("Mounting host directories")
+		ui.Log.Subln("Mounting host directories")
 
 		err := vm.mountGuest(ctx, client)
 		if err != nil {
@@ -104,7 +107,7 @@ func (vm *machine) setupGuest(ctx context.Context, client *ssh.Client, gpu bool,
 	}
 
 	if desktop != nil && ctx.Err() == nil {
-		log.Subln("Checking desktop login")
+		ui.Log.Subln("Checking desktop login")
 		vm.signIn(ctx, client, desktop, work)
 	}
 
@@ -112,7 +115,7 @@ func (vm *machine) setupGuest(ctx context.Context, client *ssh.Client, gpu bool,
 }
 
 func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *engine, phase string, receipt receipt, spec config) (evidence, error) {
-	defer progress.clear()
+	defer ui.Progress.Clear()
 
 	session := &monitor{
 		vm:          vm,
@@ -136,7 +139,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	nextReport := session.began.Add(reportInterval())
+	nextReport := session.began.Add(ui.ReportInterval())
 
 	var (
 		pending       bool
@@ -163,12 +166,12 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 		case <-interrupt:
 			interrupt = nil
 			stopRequested = true
-			nextReport = time.Now().Add(reportInterval())
+			nextReport = time.Now().Add(ui.ReportInterval())
 
 			if vm.live.Port == 0 {
-				log.Subln("Stopping at the next safe installer reboot or power off")
+				ui.Log.Subln("Stopping at the next safe installer reboot or power off")
 			} else {
-				log.Subln("Requesting guest shutdown")
+				ui.Log.Subln("Requesting guest shutdown")
 			}
 		case status := <-child.finished:
 			cancel()
@@ -188,7 +191,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			}
 
 			if phase == "ready" {
-				log.Successln("Stopped " + filepath.Base(vm.dir))
+				ui.Log.Successln("Stopped " + filepath.Base(vm.dir))
 			}
 
 			return proof, session.result
@@ -196,7 +199,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			pending = false
 
 			if attempt.err != nil {
-				debug("Waiting for SSH: %v", attempt.err)
+				ui.Debug("Waiting for SSH: %v", attempt.err)
 
 				now := time.Now()
 				if session.loginBannerWait(now) == 0 {
@@ -224,7 +227,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			}
 
 			if !session.connected && child.login != nil {
-				debug("SSH identity verified at %s", time.Since(session.began).Round(time.Millisecond))
+				ui.Debug("SSH identity verified at %s", time.Since(session.began).Round(time.Millisecond))
 			}
 
 			if !session.connected && (vm.live.SharedGPU || len(vm.mounts) != 0 || child.login != nil) {
@@ -252,10 +255,10 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				if current != "" && current != vm.live.HostGPU {
 					vm.live.HostGPU = current
 
-					log.Subln("Active GPU  " + gpuLabel(current))
+					ui.Log.Subln("Active GPU  " + gpuLabel(current))
 				}
 
-				log.Subln("Guest registered the Reims accelerator")
+				ui.Log.Subln("Guest registered the Reims accelerator")
 			}
 
 			session.connected = true
@@ -272,10 +275,10 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				continue
 			}
 
-			log.Successln(fmt.Sprintf("SSH ready in %s on 127.0.0.1:%d", time.Since(session.began).Round(100*time.Millisecond), vm.live.Port))
+			ui.Log.Successln(fmt.Sprintf("SSH ready in %s on 127.0.0.1:%d", time.Since(session.began).Round(100*time.Millisecond), vm.live.Port))
 
 			if vm.action == "start" {
-				log.Subln("Press Ctrl+C to shut down")
+				ui.Log.Subln("Press Ctrl+C to shut down")
 
 				client.Close()
 				client = nil
@@ -337,7 +340,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			shutdown = nil
 
 			if err != nil {
-				debug("SSH shutdown returned %v", err)
+				ui.Debug("SSH shutdown returned %v", err)
 			}
 		case now := <-tick.C:
 			elapsed := now.Sub(session.began)
@@ -354,9 +357,9 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 			}
 
 			// Do not redraw over a user command's stdout or stderr.
-			streaming := running && progress.live && (vm.action == "run" || vm.script != "" || verbose)
+			streaming := running && ui.Progress.Live && (vm.action == "run" || vm.script != "" || ui.Verbose)
 			if !streaming && !now.Before(nextReport) && (vm.action != "start" || !session.connected || stopRequested) {
-				nextReport = now.Add(reportInterval())
+				nextReport = now.Add(ui.ReportInterval())
 				label := session.stage
 
 				if stopRequested && vm.live.Port == 0 {
@@ -373,15 +376,15 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 					status += fmt.Sprintf(", no new serial output for %s", now.Sub(session.timeChanged).Round(time.Second))
 				}
 
-				updateProgress(status)
+				ui.UpdateProgress(status)
 			}
 
 			if session.stopping.IsZero() && stopRequested && vm.live.Port != 0 && !running {
 				session.stopping = now
-				nextReport = now.Add(reportInterval())
+				nextReport = now.Add(ui.ReportInterval())
 				session.stage = "Waiting for shutdown"
 
-				log.Subln(session.stage)
+				ui.Log.Subln(session.stage)
 
 				vm.live.Ready = false
 				vm.publish()
@@ -395,7 +398,7 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				}
 
 				if !session.warned {
-					log.Warnln("Guest has not powered off. Waiting to protect persistent writes. Use stop --force to terminate.")
+					ui.Log.Warnln("Guest has not powered off. Waiting to protect persistent writes. Use stop --force to terminate.")
 					session.warned = true
 
 				}
@@ -433,11 +436,11 @@ func (vm *machine) monitor(ctx context.Context, hard <-chan struct{}, child *eng
 				session.result = errors.New("SSH readiness timeout")
 				stopRequested = true
 
-				log.Warnln("SSH readiness timeout, attempting shutdown")
+				ui.Log.Warnln("SSH readiness timeout, attempting shutdown")
 			}
 
 			if vm.live.Port == 0 && elapsed > 2*time.Hour && !session.warned {
-				log.Warnln("Installation exceeded two hours. Check the serial log before forcing a shutdown.")
+				ui.Log.Warnln("Installation exceeded two hours. Check the serial log before forcing a shutdown.")
 
 				session.warned = true
 			}
@@ -475,10 +478,10 @@ func (session *monitor) observe() {
 
 			if mismatch {
 				value = "device"
-				log.Warnln("Firmware display mode differs from the requested size")
+				ui.Log.Warnln("Firmware display mode differs from the requested size")
 			}
 
-			session.confirmed = writeFile(filepath.Join(vm.work, "ovm-scanout"), []byte(value)) == nil
+			session.confirmed = host.WriteFile(filepath.Join(vm.work, "ovm-scanout"), []byte(value)) == nil
 		}
 	}
 
@@ -505,7 +508,7 @@ func (session *monitor) observe() {
 			if hasVolume && vm.state.Volume == "" && validID(volumeID) {
 				vm.state.Volume = volumeID
 
-				err = saveJSON(vm.statePath, vm.state)
+				err = host.SaveJSON(vm.statePath, vm.state)
 				if err != nil {
 					session.result = err
 				}
@@ -522,7 +525,7 @@ func (session *monitor) observe() {
 			if tag == "INSTALLER" && !vm.state.Handoff {
 				vm.state.Handoff = true
 
-				err = saveJSON(vm.statePath, vm.state)
+				err = host.SaveJSON(vm.statePath, vm.state)
 				if err != nil {
 					session.result = err
 				}
@@ -532,7 +535,7 @@ func (session *monitor) observe() {
 			if ok {
 				session.stage = message
 
-				log.Subln(message)
+				ui.Log.Subln(message)
 			} else if strings.HasPrefix(tag, "FAILED") || tag == "DUPLICATE" {
 				if session.recovery.failure == nil {
 					// The guest's failure trap requests shutdown. Report the reason
@@ -540,10 +543,10 @@ func (session *monitor) observe() {
 					session.recovery.failure = recoveryFailure(tag, raw)
 					session.stage = "Waiting for Recovery to power off after an error"
 
-					log.Subln(session.stage)
+					ui.Log.Subln(session.stage)
 				}
 			} else {
-				debug("Recovery %s", tag)
+				ui.Debug("Recovery %s", tag)
 			}
 		}
 	}
@@ -551,7 +554,7 @@ func (session *monitor) observe() {
 	if !session.connected && session.stopping.IsZero() && vm.live.Port != 0 && session.stage == "Booting macOS" && bytes.Contains(raw, []byte("mount-complete volume Macintosh HD - Data,")) {
 		session.stage = "Waiting for SSH"
 
-		log.Subln(session.stage)
+		ui.Log.Subln(session.stage)
 	}
 }
 

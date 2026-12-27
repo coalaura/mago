@@ -10,10 +10,12 @@ import (
 	"testing"
 
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 func testConfig() config {
-	return config{Version: 1, OS: "tahoe", CPUs: 6, Disk: 128, Memory: 12, Resolution: "1920x1080", User: "mago", ID: uuid(), Guard: uuid()}
+	return config{Version: 1, OS: "tahoe", CPUs: 6, Disk: 128, Memory: 12, Resolution: "1920x1080", User: "mago", ID: host.UUID(), Guard: host.UUID()}
 }
 
 func TestFirmwareProfiles(t *testing.T) {
@@ -137,7 +139,7 @@ func TestFirmwareAssets(t *testing.T) {
 
 func TestGuardAndReceipt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "target.img")
-	id := uuid()
+	id := host.UUID()
 	content := map[string][]byte{"STATUS.BIN": bytes.Repeat([]byte{7}, 512), "SomeLongDirectory/file.data": []byte("file")}
 
 	offset, err := volume(t.Context(), path, "MAGONEW", id, 32*gib, content)
@@ -157,7 +159,7 @@ func TestGuardAndReceipt(t *testing.T) {
 		t.Fatalf("bad GPT guard %s %v", value, err)
 	}
 
-	_, err = storeID(file, uuid())
+	_, err = storeID(file, host.UUID())
 	if err == nil {
 		t.Fatal("incorrect guard accepted")
 	}

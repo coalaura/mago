@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"howett.net/plist"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 const (
@@ -124,7 +126,7 @@ func firmwareProfile(spec config, settings firmware) ([]byte, error) {
 	headless := settings.mode == "headless"
 
 	data := asset("boot/" + configPath)
-	if digest(data) != "1505ce3731304f8a1a5c3090ef36ce24467a0268afbd84fb7f9ccb3a450fa3ee" {
+	if host.Digest(data) != "1505ce3731304f8a1a5c3090ef36ce24467a0268afbd84fb7f9ccb3a450fa3ee" {
 		return nil, errors.New("bad OpenCore template")
 	}
 
@@ -308,13 +310,13 @@ func stageEFI(ctx context.Context, directory string, spec config, settings firmw
 	}
 
 	if (settings.mode == "native" || settings.mode == "watch") && files["EFI/OVM/MODE.BIN"] != nil {
-		err = writeFile(filepath.Join(directory, "ovm-resolution"), []byte(spec.Resolution))
+		err = host.WriteFile(filepath.Join(directory, "ovm-resolution"), []byte(spec.Resolution))
 		if err != nil {
 			return err
 		}
 	}
 
-	_, err = volume(ctx, filepath.Join(directory, "probe.img"), "EFI", uuid(), 0, files)
+	_, err = volume(ctx, filepath.Join(directory, "probe.img"), "EFI", host.UUID(), 0, files)
 	return err
 }
 

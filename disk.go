@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -15,6 +14,9 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/coalaura/mago/internal/host"
+	"github.com/coalaura/mago/internal/transfer"
 )
 
 const (
@@ -84,7 +86,7 @@ func (writer *fatWriter) write(node *fileTree, parent int64, label string) (int6
 			writer.statusOffset = offset
 		}
 
-		_, err := io.CopyN(io.NewOffsetWriter(writer.file, offset), &cancelReader{writer.ctx, node.data}, node.size)
+		_, err := io.CopyN(io.NewOffsetWriter(writer.file, offset), transfer.Reader(writer.ctx, node.data), node.size)
 		return first, err
 	}
 
@@ -126,21 +128,6 @@ func (writer *fatWriter) write(node *fileTree, parent int64, label string) (int6
 
 	_, err := writer.file.WriteAt(rows, offset)
 	return first, err
-}
-
-func uuid() string {
-	var raw [16]byte
-
-	rand.Read(raw[:])
-
-	raw[6] = raw[6]&15 | 64
-	raw[8] = raw[8]&63 | 128
-
-	return uuidText(raw[:])
-}
-
-func uuidText(raw []byte) string {
-	return fmt.Sprintf("%X-%X-%X-%X-%X", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:])
 }
 
 func swapUUID(raw []byte) []byte {
@@ -207,7 +194,7 @@ func partition(file *os.File, label, kind, id string, sectors, capacity int64) e
 	little.PutUint64(rows[40:], uint64(2048+sectors-1))
 	copy(rows[56:128], utf(label))
 
-	disk := guid(uuid())
+	disk := guid(host.UUID())
 
 	headerSectors := []int64{1, last}
 
@@ -296,7 +283,7 @@ func storeID(file *os.File, guard string) (string, error) {
 				return "", errors.New("multiple APFS stores")
 			}
 
-			store = uuidText(swapUUID(entry[16:32]))
+			store = host.UUIDText(swapUUID(entry[16:32]))
 		}
 	}
 
@@ -427,7 +414,7 @@ func volume(ctx context.Context, path, label, id string, capacity int64, content
 
 	defer file.Close()
 
-	err = markSparse(file)
+	err = host.MarkSparse(file)
 	if err != nil {
 		return 0, err
 	}

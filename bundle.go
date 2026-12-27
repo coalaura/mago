@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"strings"
 	"sync"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 //go:embed assets/boot.zip
@@ -23,7 +25,7 @@ var bootFiles = sync.OnceValues(func() (map[string][]byte, error) {
 })
 
 func unpack(data []byte, expected string) (map[string][]byte, error) {
-	if expected != "" && digest(data) != expected {
+	if expected != "" && host.Digest(data) != expected {
 		return nil, errors.New("embedded boot bundle checksum mismatch")
 	}
 

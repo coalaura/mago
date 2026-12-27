@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/coalaura/mago/internal/ui"
 )
 
 type recoveryProgress struct {
@@ -33,7 +35,7 @@ func (session *monitor) checkRecovery(now time.Time) error {
 	if state.failure != nil {
 		if !state.warned && now.Sub(state.lastMarker) >= 90*time.Second {
 			state.warned = true
-			log.Warnln(fmt.Sprintf("%v. Still waiting for power off. Check %s", state.failure, session.vm.work))
+			ui.Log.Warnln(fmt.Sprintf("%v. Still waiting for power off. Check %s", state.failure, session.vm.work))
 		}
 
 		return nil
@@ -54,7 +56,7 @@ func (session *monitor) checkRecovery(now time.Time) error {
 		// formatted or otherwise ambiguous disk.
 		session.stage = "Recovery job exited before a confirmed handoff"
 
-		log.Warnln(fmt.Sprintf("%s (%s). Keeping the VM running. Check %s", session.stage, state.reason, session.vm.work))
+		ui.Log.Warnln(fmt.Sprintf("%s (%s). Keeping the VM running. Check %s", session.stage, state.reason, session.vm.work))
 
 		return nil
 	}
@@ -77,7 +79,7 @@ func (session *monitor) checkRecovery(now time.Time) error {
 			session.stage = "Waiting for the Recovery startup job"
 		}
 
-		log.Warnln(fmt.Sprintf("No new Recovery milestone for %s. The VM is still running. Check %s", now.Sub(since).Round(time.Second), filepath.Join(session.vm.work, "serial.log")))
+		ui.Log.Warnln(fmt.Sprintf("No new Recovery milestone for %s. The VM is still running. Check %s", now.Sub(since).Round(time.Second), filepath.Join(session.vm.work, "serial.log")))
 	}
 
 	return nil

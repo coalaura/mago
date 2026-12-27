@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coalaura/mago/internal/host"
 )
 
 const (
@@ -299,7 +301,7 @@ func TestSilentLoginPort(t *testing.T) {
 	vm := newMachine(options{dir: t.TempDir(), action: "start", autoLogin: true})
 	vm.spec = testConfig()
 
-	err := secureDir(filepath.Dir(vm.key))
+	err := host.SecureDir(filepath.Dir(vm.key))
 	if err != nil {
 		t.Fatal(err)
 	}

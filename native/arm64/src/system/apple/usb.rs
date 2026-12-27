@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
-// Supervisor pipe framing, shared with arm64_mux.go.
+// Supervisor pipe framing, shared with arm64/mux.go.
 const CONFIRM_WRITES: u8 = 254;
 const END_SESSION: u8 = 255;
 const MAX_TRANSFERS: u8 = 12;
