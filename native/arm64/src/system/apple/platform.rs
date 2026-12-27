@@ -60,7 +60,7 @@ impl Vp {
                 cache: &mut self.cache,
             };
             bus.access(&mut dma, &self.gic.dist, pa, bytes, load)?;
-            self.exclusive = None;
+            self.frame.exclusive_size = 0;
             return Ok(());
         }
         if pa & !0xffff == AES {
@@ -71,7 +71,7 @@ impl Vp {
             if high != was_high {
                 self.gic.dist.set_spi_irq(AES_IRQ, high);
             }
-            self.exclusive = None;
+            self.frame.exclusive_size = 0;
             return Ok(());
         }
         dev.platform.access(pa, bytes, load)

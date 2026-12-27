@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const LINES: usize = 256;
 const DEFAULT_BLOCK: u64 = 96;
 const LINKS: usize = 16384;
-const SPILL: usize = 1024;
+const SPILL: usize = 4096;
 const RETURNS: usize = 512;
 const LANDINGS: usize = 512;
 const PACK: usize = 8;
@@ -38,6 +38,9 @@ const USER: i32 = offset_of!(Frame, user) as i32;
 const TPIDR_EL1: i32 = offset_of!(Frame, tpidr_el1) as i32;
 const TPIDR_EL0: i32 = offset_of!(Frame, tpidr_el0) as i32;
 const TPIDRRO_EL0: i32 = offset_of!(Frame, tpidrro_el0) as i32;
+const RAM_BASE: i32 = offset_of!(Frame, ram_base) as i32;
+const EXCLUSIVE_PA: i32 = offset_of!(Frame, exclusive_pa) as i32;
+const EXCLUSIVE_SIZE: i32 = offset_of!(Frame, exclusive_size) as i32;
 const SLOW: u32 = 1;
 const MISS: u32 = 2;
 
@@ -56,6 +59,26 @@ const EMPTY: Slot = Slot {
     value: 0,
 };
 
+// A flush invalidates virtual links even when the underlying code page
+// survives. Re-link only AFTER a fresh, permission-checked fetch confirms
+// both the virtual PC and physical page. Never consulted by generated code.
+#[derive(Clone, Copy)]
+struct CachedBlock {
+    slot: Slot,
+    page: u64,
+    last_used: u64,
+}
+
+const UNRESOLVED: CachedBlock = CachedBlock {
+    slot: EMPTY,
+    page: 0,
+    last_used: 0,
+};
+
+fn block_index(pc: u64) -> usize {
+    ((pc >> 2) ^ (pc >> 16)) as usize % LINKS
+}
+
 #[repr(C)]
 struct Tables {
     // Each primary bank is followed immediately by its second way.
@@ -69,6 +92,7 @@ struct Tables {
     returns: [Slot; RETURNS],
     // Successful landings by BTYPE. These hold guest PCs only, never host targets.
     landings: [[u64; LANDINGS]; 2],
+    resolved: Box<[CachedBlock]>,
 }
 
 // Every block stops at the physical page boundary. Aliases share a
@@ -150,6 +174,10 @@ impl Tables {
     }
 
     fn relocate(&mut self, pc: u64, old: *const u8, new: *const u8) {
+        let cached = &mut self.resolved[block_index(pc)].slot;
+        if cached.tag == pc && cached.value == old as u64 {
+            cached.value = new as u64;
+        }
         for slot in self.edges(pc as usize / 4) {
             if slot.tag == pc && slot.value == old as u64 {
                 slot.value = new as u64;
@@ -181,6 +209,9 @@ pub struct Cache {
     pub compiled: u64,
     pub generated_bytes: u64,
     pub link_misses: u64,
+    pub relinks: u64,
+    pub flushes: u64,
+    pub collisions: u64,
     pub refills: [u64; 2],
     block_limit: Option<u64>,
     pub translation: Duration,
@@ -202,6 +233,7 @@ impl Default for Tables {
             links: [EMPTY; LINKS],
             returns: [EMPTY; RETURNS],
             landings: [[u64::MAX; LANDINGS]; 2],
+            resolved: vec![UNRESOLVED; LINKS].into_boxed_slice(),
         }
     }
 }
@@ -223,6 +255,7 @@ enum Lowered {
     LongMultiply,
     ZeroLine,
     ConditionalCompare,
+    Fence,
     Strip,
 }
 
@@ -236,10 +269,11 @@ impl Cache {
         (self.resident, mappings)
     }
 
-    // One active address space. Switching TTBRs, ASIDs, exception levels or
-    // invalidating translations drops all shortcuts, but retains compiled
-    // code keyed by both the virtual PC (ADR/branches) and physical bytes.
+    // Switching TTBRs, ASIDs, exception levels or invalidating translations
+    // drops all virtual shortcuts. Compiled code is keyed by both virtual
+    // PC (ADR/branches) and physical page, rechecked before relinking.
     pub fn flush(&mut self) {
+        self.flushes += 1;
         self.clear_data();
         self.tables.fetch.fill(EMPTY);
         self.tables.landings.fill([u64::MAX; LANDINGS]);
@@ -301,6 +335,7 @@ impl Cache {
         // Unlink all aliases before the mappings drop. Keep unrelated links
         // and data translations warm across self-modifying code and DMA.
         for &pc in code.blocks.keys() {
+            self.tables.resolved[block_index(pc)].slot = EMPTY;
             self.tables.unlink(pc as usize / 4);
         }
         self.resident -= code.blocks.len();
@@ -318,6 +353,7 @@ impl Cache {
         pages.sort_unstable();
 
         self.flush();
+        self.tables.resolved.fill(UNRESOLVED);
         for (_, page) in pages {
             if self.resident <= target {
                 break;
@@ -379,6 +415,7 @@ impl Cache {
         user: bool,
         fuel: u64,
     ) -> Result<Stop> {
+        frame.ram_base = mmu.board.base;
         frame.user = user;
         frame.zva_enabled = !user || mmu.sctlr & (1 << 14) != 0;
         let pc = frame.pc;
@@ -395,6 +432,7 @@ impl Cache {
         }
 
         self.link_misses += 1;
+        self.collisions += u64::from(slot.tag != EMPTY.tag);
         let pa = match self.tables.fetch(mmu, ram, pc, user) {
             Ok(pa) => pa,
             Err(fault) => return Ok(Stop::Fault(fault)),
@@ -404,6 +442,20 @@ impl Cache {
             return Ok(Stop::Fault(Fault::external(pc, Access::Fetch)));
         };
         let page = pa / PAGE;
+        let index = block_index(pc);
+        let cached = self.tables.resolved[index];
+        if cached.slot.tag == pc && cached.page == page {
+            // Preserve page recency without hashing both maps on every
+            // relink. Only newly compiled code advances the eviction clock.
+            if cached.last_used != self.compiled {
+                let code = self.pages.get_mut(&page).expect("live resolved page");
+                code.last_used = self.compiled;
+                self.tables.resolved[index].last_used = self.compiled;
+            }
+            self.relinks += 1;
+            self.link(cached.slot);
+            return self.enter(frame, ram, mmu.board, fuel, cached.slot.value as *const u8);
+        }
         let limit = if mmu.board.apple { 4 * LIMIT } else { LIMIT };
         if self.resident >= limit {
             let cached = self
@@ -438,6 +490,11 @@ impl Cache {
         let slot = Slot {
             tag: pc,
             value: code as u64,
+        };
+        self.tables.resolved[index] = CachedBlock {
+            slot,
+            page,
+            last_used: code_page.last_used,
         };
         self.link(slot);
         self.enter(frame, ram, mmu.board, fuel, code)
@@ -501,6 +558,17 @@ fn trampoline() -> Result<Mmap> {
 // RAX holds the virtual address. A tag covers one 4 KiB slice, including
 // for larger guest granules. Slow accesses validate both sides of a split.
 fn lookup(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> Result<()> {
+    // Ordinary stores (including CAS and DC ZVA) must observe a live
+    // exclusive reservation. Let the interpreter decide whether the
+    // operation commits and clears it. Store translations stay warm.
+    if !load {
+        a.cmp(qword_ptr(rcx + EXCLUSIVE_SIZE), 0)?;
+        a.jne(slow)?;
+    }
+    translate(a, bytes, load, slow)
+}
+
+fn translate(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> Result<()> {
     let base = if load {
         offset_of!(Tables, load)
     } else {
@@ -624,6 +692,11 @@ fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
     if raw & 0xff600000 == 0x9b200000 {
         return Some(Lowered::LongMultiply);
     }
+    // Same sequentially consistent host fence as the assist. Changes to
+    // translation, permissions and code bytes still terminate execution.
+    if super::is_barrier(raw) {
+        return Some(Lowered::Fence);
+    }
     if let Some(op) = atomic::decode(raw) {
         return Some(Lowered::Atomic(op));
     }
@@ -698,7 +771,7 @@ impl Transfer {
         if self.vectors == 0 {
             self.mem.bytes() as i32
         } else {
-            self.vectors as i32 * 16
+            self.vectors as i32 * self.mem.size as i32
         }
     }
 }
@@ -803,6 +876,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
             | Lowered::LongMultiply
             | Lowered::ThreadId(_)
             | Lowered::ConditionalCompare
+            | Lowered::Fence
             | Lowered::Strip => {}
         }
 
@@ -873,6 +947,10 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
             Lowered::Atomic(op) => {
                 let fault = slow_path(&mut a);
                 op.emit(&mut a, &regs, raw, fault)?;
+                continue;
+            }
+            Lowered::Fence => {
+                a.mfence()?;
                 continue;
             }
             Lowered::CountZeros => {
@@ -1134,6 +1212,61 @@ mod tests {
     }
 
     #[test]
+    fn barriers_keep_reservations_and_stop_at_clrex() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let clrex = 0xd5033f5fu32;
+        // DMB ISH, DSB SY, ISB SY, CLREX
+        let words = [0xd5033bbf, 0xd5033f9f, 0xd5033fdf, clrex];
+        for (i, word) in words.iter().enumerate() {
+            ram.write_plain(i as u64 * 4, word).unwrap();
+        }
+        vp.frame.exclusive_size = 8;
+        let stop = vp
+            .cache
+            .run(&mut vp.frame, &vp.mmu, &ram, false, 8)
+            .unwrap();
+        assert!(matches!(stop, Stop::Assist(w) if w == clrex));
+        assert_eq!((vp.frame.pc, vp.frame.remaining), (BASE + 12, 4));
+        assert_eq!(vp.frame.exclusive_size, 8);
+    }
+
+    #[test]
+    fn relink_rechecks_physical_mapping_and_rejects_retired_code() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cache = Cache::default();
+        let mmu = Mmu::default();
+        let mut frame = Frame::default();
+        let mut run = |cache: &mut Cache, pa| {
+            cache.flush();
+            // Model a new fetch translation for the same virtual PC.
+            cache.tables.fetch[(BASE / PAGE) as usize % LINES] = Slot {
+                tag: BASE,
+                value: pa,
+            };
+            frame.pc = BASE;
+            let stop = cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+            assert!(matches!(stop, Stop::Assist(BRK)));
+            frame.x[0]
+        };
+        for (page, word) in [(0, 0xd2800020u32), (PAGE, 0xd2800040)] {
+            ram.write_plain(page, &word).unwrap();
+            ram.write_plain(page + 4, &BRK).unwrap();
+        }
+        assert_eq!(run(&mut cache, BASE), 1);
+        assert_eq!(run(&mut cache, BASE), 1);
+        assert_eq!(cache.relinks, 1);
+        assert_eq!(run(&mut cache, BASE + PAGE), 2);
+        assert_eq!(cache.relinks, 1);
+        assert!(cache.written(BASE + PAGE));
+        ram.write_plain(PAGE, &0xd2800060u32).unwrap();
+        assert_eq!(run(&mut cache, BASE + PAGE), 3);
+        cache.reclaim(0);
+        assert_eq!(run(&mut cache, BASE), 1);
+        assert_eq!(cache.relinks, 1);
+    }
+
+    #[test]
     fn packed_code_relocates_live_edges_and_unlinks_before_drop() {
         let ram = GuestMemory::allocate(SIZE);
         let mut cache = Cache::default();
@@ -1157,6 +1290,7 @@ mod tests {
         }
 
         assert_eq!(cache.occupancy(), (PACK * 2 + 1, 3));
+        cache.flush(); // exercise relocated resolved entries, too
         for index in 0..PACK as u64 * 2 {
             frame.pc = BASE + index * 8;
             frame.x[0] = 0;
@@ -1548,6 +1682,71 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // Measure cache use with a rotating set of contexts and stack frames.
+    // This excludes HVC and key setup time. Each pass checks the guest PC.
+    #[test]
+    #[ignore = "host timing benchmark"]
+    fn restore_cache_benchmark() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.mmu.sctlr = 1 << 30;
+        for (i, word) in [0xd503237f, 0xd65f0fff, BRK].iter().enumerate() {
+            ram.write_plain(i as u64 * 4, word).unwrap();
+        }
+        for page in 1..=64 {
+            ram.write_plain(page * PAGE, &BRK).unwrap();
+        }
+        for pass in ["cold", "warm"] {
+            let mut assists = 0;
+            let start = Instant::now();
+            for i in 0..250_000u64 {
+                vp.frame.pc = BASE;
+                vp.frame.x[30] = BASE + 8;
+                vp.frame.x[31] = 0x10000 + ((i % 1024) << 4);
+                if i % 16 == 0 {
+                    vp.cache.select_b_context((i / 16) % 4);
+                }
+                loop {
+                    let stop = vp
+                        .cache
+                        .run(&mut vp.frame, &vp.mmu, &ram, false, 128)
+                        .unwrap();
+                    match stop {
+                        Stop::Assist(BRK) => break,
+                        Stop::Assist(word) => {
+                            assists += 1;
+                            if !vp.pauth(word).unwrap() {
+                                vp.frame.pc += 4;
+                            }
+                        }
+                        Stop::Dispatch => {}
+                        _ => panic!("benchmark fault"),
+                    }
+                }
+                assert_eq!(vp.frame.pc, BASE + 8);
+            }
+            eprintln!(
+                "{pass} 250k PAC pairs: {:?}, {assists} assists",
+                start.elapsed()
+            );
+        }
+        for pass in ["cold", "warm"] {
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                vp.cache.flush();
+                for page in 1..=64 {
+                    vp.frame.pc = BASE + page * PAGE;
+                    let stop = vp
+                        .cache
+                        .run(&mut vp.frame, &vp.mmu, &ram, false, 128)
+                        .unwrap();
+                    assert!(matches!(stop, Stop::Assist(BRK)));
+                }
+            }
+            eprintln!("{pass} 10k flushes x 64 blocks: {:?}", start.elapsed());
         }
     }
 

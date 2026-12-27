@@ -25,6 +25,9 @@ pub(super) struct Profile {
     cpu: Option<Duration>,
     translation: Duration,
     link_misses: u64,
+    relinks: u64,
+    collisions: u64,
+    flushes: u64,
     generated_bytes: u64,
     refills: [u64; 2],
     io: IoProfile,
@@ -45,6 +48,9 @@ impl Profile {
             cpu: cpu_time(),
             translation: Duration::ZERO,
             link_misses: 0,
+            relinks: 0,
+            collisions: 0,
+            flushes: 0,
             generated_bytes: 0,
             refills: [0; 2],
             io: IoProfile::default(),
@@ -182,6 +188,15 @@ impl Profile {
                 cache.refills[0] - self.refills[0],
                 cache.refills[1] - self.refills[1]
             );
+            eprintln!(
+                "ARM64 | {} virtual cache flushes, {} occupied primary slots on miss, {} verified physical relinks",
+                cache.flushes - self.flushes,
+                cache.collisions - self.collisions,
+                cache.relinks - self.relinks,
+            );
+            self.relinks = cache.relinks;
+            self.collisions = cache.collisions;
+            self.flushes = cache.flushes;
             self.link_misses = cache.link_misses;
             self.generated_bytes = cache.generated_bytes;
             self.refills = cache.refills;
@@ -206,17 +221,23 @@ impl Profile {
         let mut cost = HashMap::with_capacity(self.samples.len());
         let mut dispatch_times = Vec::with_capacity(self.samples.len());
         let mut assist_times = Vec::with_capacity(self.samples.len());
+        let mut simd_cost = HashMap::new();
 
         for sample in &self.samples {
             *work.entry(sample.entry).or_insert(0u64) += sample.instructions;
             if !sample.dispatch_time.is_zero() {
                 dispatch_times.push(sample.dispatch_time);
             }
-            if !sample.assist_time.is_zero() {
-                assist_times.push(sample.assist_time);
-                if let Some((_, word)) = sample.assist {
-                    *cost.entry(u64::from(word)).or_insert(0u64) +=
-                        sample.assist_time.as_nanos() as u64;
+            if sample.assist_time.is_zero() {
+                continue;
+            }
+
+            assist_times.push(sample.assist_time);
+            if let Some((_, word)) = sample.assist {
+                let elapsed = sample.assist_time.as_nanos() as u64;
+                *cost.entry(u64::from(word)).or_default() += elapsed;
+                if super::uses_fp(word) {
+                    *simd_cost.entry(u64::from(word)).or_default() += elapsed;
                 }
             }
         }
@@ -232,6 +253,12 @@ impl Profile {
             "ARM64 | sampled assist opcodes by total host ns [{}]",
             ranked(cost)
         );
+        if !simd_cost.is_empty() {
+            eprintln!(
+                "ARM64 | sampled SIMD assists by total host ns [{}]",
+                ranked(simd_cost)
+            );
+        }
         self.since = Instant::now();
         self.instructions = vp.instructions;
         self.entries = vp.entries;

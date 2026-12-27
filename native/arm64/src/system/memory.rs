@@ -295,7 +295,7 @@ impl Vp {
             };
 
             if map.offset(pa, *len, access).is_some() {
-                if !unprivileged && !transfer.exclusive && self.exclusive.is_none() {
+                if !unprivileged {
                     self.cache.fill_data(&self.mmu, va, pa, access);
                 }
             } else if count != *len
@@ -314,11 +314,12 @@ impl Vp {
         }
 
         if transfer.exclusive {
-            let reservation = Some((spans[0].0, count));
             if transfer.load {
-                self.exclusive = reservation;
-                self.cache.clear_stores();
-            } else if self.exclusive.take() != reservation {
+                self.frame.exclusive_pa = spans[0].0;
+                self.frame.exclusive_size = count;
+            } else if std::mem::take(&mut self.frame.exclusive_size) != count
+                || self.frame.exclusive_pa != spans[0].0
+            {
                 self.write(w >> 16 & 31, 1);
                 return Ok(true);
             }
@@ -331,7 +332,7 @@ impl Vp {
         let regs = [Some(w & 31), transfer.pair.map(|reg| (reg as u32).min(31))];
         let multi = multiple(w);
         if !transfer.load {
-            self.exclusive = None;
+            self.frame.exclusive_size = 0;
 
             if multi {
                 self.structure_transfer(w, &mut buf, false)?;
@@ -386,7 +387,7 @@ impl Vp {
                     .target
                     .apple()?
                     .access(ram, &mut self.cache, pa, bytes, transfer.load)?;
-                self.exclusive = None;
+                self.frame.exclusive_size = 0;
             } else {
                 self.device_access(io, poll, pa, bytes, transfer.load)?;
             }

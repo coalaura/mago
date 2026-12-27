@@ -63,7 +63,7 @@ func (session *restoreSession) serveAsset(port uint16, args dict, async bool) (d
 
 	if async && port != 0 {
 		fetch := startAssetFetch(session.ctx, client, target)
-		session.addService(&restoreMux{assetPort: port, fetch: fetch})
+		session.addService(&restoreMux{replyPort: port, fetch: fetch})
 
 		return nil, nil
 	}
@@ -77,7 +77,7 @@ func (session *restoreSession) serveAsset(port uint16, args dict, async bool) (d
 		return reply, nil
 	}
 
-	mux := &restoreMux{assetPort: port}
+	mux := &restoreMux{replyPort: port}
 
 	err = mux.queueReply(reply, session)
 	if err != nil {

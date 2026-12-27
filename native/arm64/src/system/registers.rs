@@ -20,7 +20,7 @@ impl Vp {
                 let Some(offset) = self.mmu.board.ram(pa, 64) else {
                     return self.abort(super::Fault::external(va, Access::Write));
                 };
-                self.exclusive = None;
+                self.frame.exclusive_size = 0;
                 self.invalidations += u64::from(self.cache.written(pa));
                 ram.write_at(offset, &[0; 64])?;
                 self.cache.fill(self.mmu.board, va & !63, pa, Access::Write);

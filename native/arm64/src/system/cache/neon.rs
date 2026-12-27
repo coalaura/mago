@@ -76,7 +76,7 @@ pub(super) fn decode(w: u32) -> Option<Vector> {
         _ if matches!(w & 0x3e000000, 0x2c000000 | 0x3c000000) => {
             let mem = simd_memory(w).ok()?;
             let overlapping_load = mem.load && mem.pair == Some((w & 31) as usize);
-            if mem.size != 16 || overlapping_load {
+            if !matches!(mem.size, 4 | 8 | 16) || overlapping_load {
                 return None;
             }
             Memory(mem, 1 + usize::from(mem.pair.is_some()))
@@ -119,13 +119,22 @@ pub(super) fn transfer(a: &mut CodeAssembler, rd: usize, mem: Memory, count: usi
         } else {
             mem.pair.unwrap_or((rd + index) & 31)
         };
-        let address = xmmword_ptr(rdx + rax + (index * 16) as i32);
+        let address = rdx + rax + (index as i32 * mem.size as i32);
+        // MOVD and MOVQ loads clear the rest of the destination Q register.
         if mem.load {
-            a.movdqu(xmm0, address)?;
+            match mem.size {
+                4 => a.movd(xmm0, dword_ptr(address))?,
+                8 => a.movq(xmm0, qword_ptr(address))?,
+                _ => a.movdqu(xmm0, xmmword_ptr(address))?,
+            }
             a.movdqa(slot(register), xmm0)?;
         } else {
             a.movdqa(xmm0, slot(register))?;
-            a.movdqu(address, xmm0)?;
+            match mem.size {
+                4 => a.movd(dword_ptr(address), xmm0)?,
+                8 => a.movq(qword_ptr(address), xmm0)?,
+                _ => a.movdqu(xmmword_ptr(address), xmm0)?,
+            }
         }
     }
     Ok(())
@@ -266,7 +275,7 @@ impl Vector {
                 regs.address(a, inst, mem)?;
                 // Validate the entire access before updating registers or RAM.
                 // Misses take the usual fault/MMIO path.
-                lookup(a, 16 * count as u32, mem.load, fault)?;
+                lookup(a, mem.size * count as u32, mem.load, fault)?;
                 transfer(a, rd, mem, count)?;
                 if mem.writeback != 0 {
                     regs.read(a, rax, rn)?;
@@ -520,9 +529,45 @@ mod tests {
                 pc += 8;
             }
         }
-        for op in [0x0e228420, 0x4f0f5420, 0x6f000420, 0x4cdf0840, 0xfd400020] {
+        for op in [0x0e228420, 0x4f0f5420, 0x6f000420, 0x4cdf0840, 0x7d400020] {
             assert!(super::decode(op).is_none());
         }
+    }
+
+    #[test]
+    fn narrow_pair_loads_clear_high_bits_and_stores_preserve_neighbors() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.frame.fp_enabled = true;
+        let page = BASE + PAGE;
+        // LDP D0,D1,[X2] / STP S0,S1,[X3] / LDR S2,[X3] / STR D1,[X4].
+        let ops = [0x6d400440u32, 0x2d000460, 0xbd400062, 0xfd000081, BRK];
+        for (i, w) in ops.into_iter().enumerate() {
+            ram.write_plain(i as u64 * 4, &w).unwrap();
+        }
+        vp.frame.vectors.fill(u128::MAX);
+        vp.frame.x[2..5].copy_from_slice(&[page + 1, page + 21, page + 33]);
+        ram.write_at(PAGE, &[0xff; 48]).unwrap();
+        ram.write_plain(PAGE + 1, &0x1111222233334444u64).unwrap();
+        ram.write_plain(PAGE + 9, &0x5555666677778888u64).unwrap();
+        assert_eq!(run(&mut vp, &ram), ops[0]);
+        vp.cache.fill(Board::default(), page, page, Access::Read);
+        vp.cache.fill(Board::default(), page, page, Access::Write);
+        assert_eq!(run(&mut vp, &ram), BRK);
+        assert_eq!(
+            vp.frame.vectors[..3],
+            [0x1111222233334444, 0x5555666677778888, 0x33334444]
+        );
+        assert_eq!(
+            ram.read_plain::<u64>(PAGE + 21).unwrap(),
+            0x7777888833334444
+        );
+        assert_eq!(ram.read_plain::<u32>(PAGE + 29).unwrap(), u32::MAX);
+        assert_eq!(
+            ram.read_plain::<u64>(PAGE + 33).unwrap(),
+            0x5555666677778888
+        );
+        assert_eq!(ram.read_plain::<u32>(PAGE + 41).unwrap(), u32::MAX);
     }
 
     #[test]

@@ -276,7 +276,7 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	}
 
 	switch name {
-	case "SystemImageData", "RecoveryOSASRImage", "URLAsset":
+	case "SystemImageData", "RecoveryOSASRImage", "URLAsset", "BootabilityBundle", "BootabilityBundleV2":
 		port, err := session.servicePort(message, name)
 		if err != nil {
 			return nil, err
@@ -284,11 +284,14 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 
 		debug("VMApple | %s %s (DataPort=%d, checkpoint=%.100q)", kind, name, port, session.lastCheckpoint)
 
-		if name == "URLAsset" {
+		switch name {
+		case "URLAsset":
 			return session.serveAsset(port, args, kind == "AsyncDataRequestMsg")
+		case "BootabilityBundle", "BootabilityBundleV2":
+			return nil, session.serveBootability(port, name)
+		default:
+			return nil, session.startASR(port)
 		}
-
-		return nil, session.startASR(port)
 	}
 
 	if kind == "AsyncDataRequestMsg" {

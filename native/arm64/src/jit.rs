@@ -25,6 +25,10 @@ pub struct Frame {
     pub tpidr_el1: u64,
     pub tpidr_el0: u64,
     pub tpidrro_el0: u64,
+    // Single-VP local monitor, in physical addresses. Size zero is clear.
+    pub exclusive_pa: u64,
+    pub exclusive_size: usize,
+    pub ram_base: u64,
 }
 
 pub const QUANTUM: u64 = 32_768;

@@ -72,7 +72,7 @@ impl Vp {
     pub(super) fn apple_hvc(&mut self, call: u32) -> Result<()> {
         match call {
             0xc1000000 => self.cache.invalidate_pointers(),
-            0xc1000002..=0xc1000005 => self.cache.invalidate_bank(call == 0xc1000003),
+            0xc1000002 | 0xc1000004 | 0xc1000005 => self.cache.invalidate_bank(false),
             _ => {}
         }
 
@@ -113,6 +113,9 @@ impl Vp {
                 self.regs.insert(reg + 1, keys[1]);
                 self.regs.insert(reg + 8, keys[2]);
                 self.regs.insert(reg + 9, keys[3]);
+                if group == 3 {
+                    self.cache.select_b_context(self.frame.x[1]);
+                }
             }
             0xc1000004 => dev.user_keys = Some(dev.keys(4, self.frame.x[1])?),
             0xc1000005 => {

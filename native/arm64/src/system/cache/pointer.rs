@@ -8,6 +8,7 @@ use crate::jit::Frame;
 use crate::system::pauth;
 use anyhow::Result;
 use iced_x86::code_asm::*;
+use std::collections::HashMap;
 use std::mem::offset_of;
 
 const SLOTS: usize = 65536;
@@ -34,6 +35,10 @@ pub(super) struct Results {
     // VMApple switches A and B keys independently. A change to either
     // bank cannot affect the other bank's results.
     stamp: [u64; 2],
+    // VMApple group 3 IDs are immutable for one boot. Re-select a
+    // previous generation only on that exact HVC, never on a raw MSR.
+    b_contexts: HashMap<u64, u64>,
+    next_b: u64,
     // A sized Box has one pointer, loaded by the generated code.
     entries: Box<[Entry; SLOTS]>,
 }
@@ -42,10 +47,24 @@ impl Default for Results {
     fn default() -> Self {
         Self {
             stamp: [GENERATION; 2],
+            b_contexts: HashMap::new(),
+            next_b: GENERATION,
             entries: vec![Entry::default(); SLOTS]
                 .try_into()
                 .expect("one pointer entry per slot"),
         }
+    }
+}
+
+impl Results {
+    fn fresh_b(&mut self) -> u64 {
+        self.next_b = self.next_b.wrapping_add(GENERATION);
+        if self.next_b == 0 {
+            self.entries.fill(Entry::default());
+            self.b_contexts.clear();
+            self.next_b = GENERATION;
+        }
+        self.next_b
     }
 }
 
@@ -138,12 +157,32 @@ impl Cache {
 
     pub fn invalidate_bank(&mut self, key_b: bool) {
         let table = &mut self.tables.pointers;
-        let stamp = &mut table.stamp[usize::from(key_b)];
+        if key_b {
+            table.b_contexts.clear();
+            table.stamp[1] = table.fresh_b() | (table.stamp[1] & USER);
+            return;
+        }
+
+        let stamp = &mut table.stamp[0];
         *stamp = stamp.wrapping_add(GENERATION);
         if *stamp < GENERATION {
             table.entries.fill(Entry::default());
             *stamp += GENERATION;
         }
+    }
+
+    // A generation names an entire IB/DB pair and its control state.
+    // Key initialization, SCTLR, TCR and either B-key MSR forget every ID.
+    pub fn select_b_context(&mut self, id: u64) {
+        let table = &mut self.tables.pointers;
+        let generation = if let Some(&known) = table.b_contexts.get(&id) {
+            known
+        } else {
+            let fresh = table.fresh_b();
+            table.b_contexts.insert(id, fresh);
+            fresh
+        };
+        table.stamp[1] = generation | (table.stamp[1] & USER);
     }
 
     pub fn set_pointer_mode(&mut self, user: bool) {
@@ -256,9 +295,12 @@ mod tests {
         cpu.pauth(SIGN).unwrap();
         let signed = cpu.frame.x[30];
 
-        assert_eq!(run(&mut cpu, &ram, 4), RET);
-        assert!(cpu.pauth(RET).unwrap());
-        assert_eq!(cpu.frame.pc, BASE + 8);
+        // The signing miss also evaluated authentication of this exact LR.
+        // On the first return, the target block has not been linked yet.
+        cpu.frame.pc = BASE + 4;
+        let stop = cpu.cache.run(&mut cpu.frame, &cpu.mmu, &ram, false, 32);
+        assert!(matches!(stop.unwrap(), Stop::Dispatch));
+        assert_eq!((cpu.frame.pc, cpu.frame.x[30]), (BASE + 8, signed));
         assert_eq!(run(&mut cpu, &ram, 8), BRK);
 
         cpu.frame.x[30] = BASE + 8;
@@ -278,6 +320,36 @@ mod tests {
 
         cpu.frame.x[30] = BASE + 8;
         cpu.frame.x[31] ^= 1 << 32;
+        assert_eq!(run(&mut cpu, &ram, 0), SIGN);
+    }
+
+    #[test]
+    fn b_contexts_reuse_only_identical_banks_and_controls() {
+        let ram = GuestMemory::allocate(SIZE);
+        ram.write_plain(0, &SIGN).unwrap();
+        ram.write_plain(4, &BRK).unwrap();
+        let mut cpu = Vp::for_test(BASE, 0);
+        cpu.mmu.sctlr = 1 << 30;
+        cpu.frame.x[31] = 0x1234;
+        cpu.cache.select_b_context(17);
+        cpu.frame.x[30] = BASE;
+        assert_eq!(run(&mut cpu, &ram, 0), SIGN);
+        cpu.pauth(SIGN).unwrap();
+        let signed = cpu.frame.x[30];
+        cpu.frame.x[30] = BASE;
+        cpu.cache.select_b_context(18);
+        assert_eq!(run(&mut cpu, &ram, 0), SIGN);
+        cpu.cache.select_b_context(17);
+        assert_eq!(run(&mut cpu, &ram, 0), BRK);
+        assert_eq!(cpu.frame.x[30], signed);
+        cpu.frame.x[30] = BASE;
+        cpu.cache.invalidate_bank(true);
+        cpu.cache.select_b_context(17);
+        assert_eq!(run(&mut cpu, &ram, 0), SIGN);
+        cpu.pauth(SIGN).unwrap();
+        cpu.cache.invalidate_pointers();
+        cpu.cache.select_b_context(17);
+        cpu.frame.x[30] = BASE;
         assert_eq!(run(&mut cpu, &ram, 0), SIGN);
     }
 

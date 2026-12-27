@@ -53,6 +53,18 @@ const IRQ: u64 = 1 << 7;
 const QUANTUM: u64 = 4096;
 const WFI: u32 = 0xd503207f;
 
+fn is_vector(word: u32) -> bool {
+    word >> 24 == 0xce || word & 0x8e000000 == 0x0e000000 || word & 0xfe000000 == 0x9e000000
+}
+
+fn uses_fp(word: u32) -> bool {
+    is_vector(word) || word & 0x0e000000 == 0x0c000000 || word & 0xffdfffc0 == 0xd51b4400
+}
+
+fn is_barrier(word: u32) -> bool {
+    matches!(word & 0xfffff0ff, 0xd503309f | 0xd50330bf) || word == 0xd5033fdf
+}
+
 enum Target {
     Check,
     Linux,
@@ -168,7 +180,6 @@ pub struct Vp {
     spsr: u64,
     esr: u64,
     far: u64,
-    exclusive: Option<(u64, usize)>,
     instructions: u64,
     idle_ticks: u64,
     entries: u64,
@@ -237,7 +248,6 @@ impl Vp {
             spsr: 0,
             esr: 0,
             far: 0,
-            exclusive: None,
             instructions: 0,
             idle_ticks: 0,
             entries: 0,
@@ -389,7 +399,7 @@ impl Vp {
         let flags = self.nzcv();
         self.spsr = self.pstate | flags;
         self.elr = pc;
-        self.exclusive = None;
+        self.frame.exclusive_size = 0;
         let pan = if self.mmu.board.apple && self.mmu.sctlr & (1 << 23) == 0 {
             PAN
         } else {
@@ -600,7 +610,7 @@ impl Vp {
                     if dev.service_restore(ram, &mut self.cache, &self.gic.dist)? {
                         return Ok(());
                     }
-                    self.exclusive = None;
+                    self.frame.exclusive_size = 0;
                     irq_poll = 0;
                 }
             }
@@ -709,15 +719,11 @@ impl Vp {
         io: &impl CpuIo,
         poll: &mut impl FnMut(),
     ) -> Result<bool> {
-        let vector =
-            w >> 24 == 0xce || w & 0x8e000000 == 0x0e000000 || w & 0xfe000000 == 0x9e000000;
-        let vector_memory = w & 0x0e000000 == 0x0c000000;
-        let fp_status = w & 0xffdfffc0 == 0xd51b4400;
-        let uses_fp = vector || vector_memory || fp_status;
+        let fp = uses_fp(w);
 
         if self.boot.verbose {
             let counts = &mut self.breakdown;
-            if uses_fp {
+            if fp {
                 counts.simd += 1;
             } else if pauth::matches(w) {
                 counts.auth += 1;
@@ -732,7 +738,7 @@ impl Vp {
             }
         }
 
-        if uses_fp && !self.fp_enabled() {
+        if fp && !self.fp_enabled() {
             // Linux uses FPEN to lazily switch vector state between tasks.
             self.exception(false, 0x1e000000, self.frame.pc);
             return Ok(false);
@@ -756,7 +762,7 @@ impl Vp {
                     return Ok(false);
                 }
             }
-            _ if vector => self.simd(w)?,
+            _ if is_vector(w) => self.simd(w)?,
             0xd4000002 if !self.user() => match self.frame.x[0] as u32 {
                 0x84000008 => return Ok(true),
                 call @ (0xc1000000..=0xc1000006 | 0xc10000f0) if self.mmu.board.apple => {
@@ -806,8 +812,8 @@ impl Vp {
                 return Ok(false);
             }
             WFI => self.wait(poll)?,
-            _ if w & 0xfffff0ff == 0xd503305f => self.exclusive = None,
-            _ if matches!(w & 0xfffff0ff, 0xd503309f | 0xd50330bf) || w == 0xd5033fdf => {
+            _ if w & 0xfffff0ff == 0xd503305f => self.frame.exclusive_size = 0,
+            _ if is_barrier(w) => {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             }
             _ if w & 0xfffff01f == 0xd503201f => {} // architectural hints

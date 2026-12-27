@@ -445,7 +445,7 @@ func TestRestoreRejectsPrematureReset(t *testing.T) {
 			asset := &restoreMux{
 				connected:    true,
 				local:        restoreLocal + 1,
-				assetPort:    testAssetPort,
+				replyPort:    testAssetPort,
 				sent:         traceAssetEnd,
 				received:     1,
 				acknowledged: 1,
@@ -480,9 +480,9 @@ func TestRestoreRejectsPrematureReset(t *testing.T) {
 		})
 	}
 
-	asset := restoreMux{connected: true, local: restoreLocal + 1, assetPort: testAssetPort, sent: traceAssetEnd, received: 1}
+	asset := restoreMux{connected: true, local: restoreLocal + 1, replyPort: testAssetPort, sent: traceAssetEnd, received: 1}
 	frame := deviceTCP(muxRST, 1, traceAssetEnd, []byte("Connection refused"))
-	binary.BigEndian.PutUint16(frame[16:], asset.assetPort)
+	binary.BigEndian.PutUint16(frame[16:], asset.replyPort)
 	binary.BigEndian.PutUint16(frame[18:], asset.local)
 
 	_, err := asset.accept(frame, &restoreSession{})
@@ -505,7 +505,7 @@ func TestRestoreAssetPartialWindow(t *testing.T) {
 	asset := session.services[0]
 
 	frame := deviceTCP(muxSYN|muxACK, 0, 1, nil)
-	binary.BigEndian.PutUint16(frame[16:], asset.assetPort)
+	binary.BigEndian.PutUint16(frame[16:], asset.replyPort)
 	binary.BigEndian.PutUint16(frame[18:], asset.local)
 	binary.BigEndian.PutUint16(frame[30:], 1) // 256 bytes
 

@@ -64,7 +64,7 @@ func (session *restoreSession) transferError(err error) error {
 		} else {
 			inFlight := service.sent - service.acknowledged
 
-			fmt.Fprintf(&progress, "URLAsset port=%d, unsent=%d, in-flight=%d, ", service.assetPort, len(service.outgoing), inFlight)
+			fmt.Fprintf(&progress, "%s port=%d, unsent=%d, in-flight=%d, ", service.serviceName(), service.replyPort, len(service.outgoing), inFlight)
 		}
 	}
 

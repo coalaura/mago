@@ -247,6 +247,16 @@ impl Vp {
         let value = self.pointer(self.read(reg), modifier, key as usize, op);
         self.cache.remember_pointer(w, &self.frame, value);
         self.write(reg, value);
+        if matches!(w, 0xd503233f | 0xd503237f) {
+            // PACIASP/PACIBSP and the matching return usually share a
+            // modifier. Evaluate AUT with the actual signed bytes while
+            // the memo is hot. Never assume signing round-trips: a malformed
+            // input can produce a failure encoding. RET still compares the
+            // entire LR, SP and key/control generation before using it.
+            let target = self.pointer(value, sp, key as usize, Authenticate);
+            let ret = 0xd65f0bff | (key << 10);
+            self.cache.remember_pointer(ret, &self.frame, target);
+        }
         Ok(false)
     }
 }

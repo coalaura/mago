@@ -70,9 +70,8 @@ impl Vp {
             self.abort(Fault::external(va, access))?;
             return Ok(false);
         };
-        // The same store table is cleared on LDXR and when RAM becomes
-        // executable. Never populate it while a reservation is live.
-        if self.exclusive.is_none() && !pair {
+        // Generated stores check the monitor independently of translation.
+        if !pair {
             self.cache.fill_data(&self.mmu, va, pa, access);
         }
         let mut data = [0; 16];
@@ -98,7 +97,7 @@ impl Vp {
         };
         if let Some(new) = new {
             self.invalidations += u64::from(self.cache.written(pa));
-            self.exclusive = None;
+            self.frame.exclusive_size = 0;
             ram.write_at(offset, &new.to_le_bytes()[..bytes])?;
         }
         self.write(reg, old as u64 & mask);

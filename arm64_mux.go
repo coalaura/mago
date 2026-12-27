@@ -53,9 +53,10 @@ type firmwareTransfer struct {
 }
 
 type restoreMux struct {
+	bundle                       string // Nonempty only for a raw bootability reply.
 	image                        *asrImage
 	fetch                        *assetFetch
-	local, assetPort             uint16
+	local, replyPort             uint16
 	tx, rx                       uint16
 	sent, received, acknowledged uint32
 	connected, closed            bool
@@ -89,11 +90,14 @@ func (session *restoreSession) servicePort(message dict, dataType string) (uint1
 	}
 
 	if port == 0 {
-		if dataType == "URLAsset" {
+		switch dataType {
+		case "URLAsset":
 			return 0, nil // Inline reply on the control connection.
+		case "SystemImageData", "RecoveryOSASRImage":
+			port = asrPort
+		default:
+			return 0, fmt.Errorf("%s requires a separate data port", dataType)
 		}
-
-		port = asrPort
 	}
 
 	if len(session.services) >= maxRestoreServices {
@@ -149,12 +153,16 @@ func (session *restoreSession) closeServices() {
 }
 
 func (mux *restoreMux) controlChannel() bool {
-	return mux.image == nil && mux.assetPort == 0
+	return mux.image == nil && mux.replyPort == 0
 }
 
 func (mux *restoreMux) serviceName() string {
 	if mux.image != nil {
 		return "ASR"
+	}
+
+	if mux.bundle != "" {
+		return mux.bundle
 	}
 
 	return "URLAsset"
@@ -165,8 +173,8 @@ func (mux *restoreMux) ports() (uint16, uint16) {
 		return mux.local, mux.image.remote
 	}
 
-	if mux.assetPort != 0 {
-		return mux.local, mux.assetPort
+	if mux.replyPort != 0 {
+		return mux.local, mux.replyPort
 	}
 
 	return restoreLocal, restorePort
@@ -216,7 +224,7 @@ func (mux *restoreMux) enqueuePlist(message dict, format int) error {
 		limit = 96 << 20
 	}
 
-	if large || mux.assetPort != 0 {
+	if large || mux.replyPort != 0 {
 		format = plist.BinaryFormat
 	}
 
@@ -277,7 +285,7 @@ func (mux *restoreMux) queueReply(reply dict, session *restoreSession) error {
 	mux.assetEnds = append(mux.assetEnds, end)
 	session.assetQueued++
 
-	debug("VMApple | URLAsset queued on port %d (end=%d)", mux.assetPort, end)
+	debug("VMApple | URLAsset queued on port %d (end=%d)", mux.replyPort, end)
 
 	return nil
 }
@@ -291,15 +299,15 @@ func (mux *restoreMux) recordSentAssets(before uint32, session *restoreSession) 
 		if int32(before-end) < 0 {
 			session.assetSent++
 
-			debug("VMApple | URLAsset sent on port %d (end=%d)", mux.assetPort, end)
+			debug("VMApple | URLAsset sent on port %d (end=%d)", mux.replyPort, end)
 		}
 	}
 }
 
 func (mux *restoreMux) acknowledge(ack uint32, session *restoreSession) {
 	// Only new ACKs during a transfer count toward the install watchdog.
-	assetOrFirmware := mux.assetPort != 0 || len(mux.firmware) != 0
-	if ack != mux.acknowledged && (assetOrFirmware || mux.controlChannel() && session.fileName != "") {
+	replyOrFirmware := mux.replyPort != 0 || len(mux.firmware) != 0
+	if ack != mux.acknowledged && (replyOrFirmware || mux.controlChannel() && session.fileName != "") {
 		session.monitor.advance()
 	}
 
@@ -310,7 +318,7 @@ func (mux *restoreMux) acknowledge(ack uint32, session *restoreSession) {
 		mux.assetEnds = mux.assetEnds[1:]
 		session.assetAcked++
 
-		debug("VMApple | URLAsset acknowledged on port %d (ack=%d)", mux.assetPort, ack)
+		debug("VMApple | URLAsset acknowledged on port %d (ack=%d)", mux.replyPort, ack)
 	}
 
 	if mux.image != nil {
@@ -350,8 +358,8 @@ func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
 		return mux.consumeASR(data)
 	}
 
-	if mux.assetPort != 0 {
-		return errors.New("unexpected payload on URLAsset reply port")
+	if mux.replyPort != 0 {
+		return fmt.Errorf("unexpected payload on %s reply port", mux.serviceName())
 	}
 
 	mux.incoming = append(mux.incoming, data...)
@@ -409,7 +417,7 @@ func (mux *restoreMux) drained() bool {
 		return mux.image.stream != nil && mux.image.acked == mux.image.size
 	}
 
-	return mux.assetPort != 0 && mux.fetch == nil && mux.sent > 1 && len(mux.assetEnds) == 0
+	return mux.replyPort != 0 && mux.fetch == nil && mux.sent > 1 && len(mux.assetEnds) == 0
 }
 
 // USBMux uses RST for orderly disconnects as well as errors. A bare RST
