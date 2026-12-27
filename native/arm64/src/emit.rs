@@ -1,5 +1,5 @@
-//! Register allocation and scalar x86-64 lowering. Use a single allocation
-//! across linked blocks so edges never require shuffling registers.
+//! Register allocation and scalar x86-64 lowering. Linked blocks share a
+//! register layout at entry and exit, even when they use local pins.
 
 use crate::decode::{Alu, Instruction, Memory, Op, Operand, ZERO, zero};
 use crate::jit::Frame;
@@ -15,6 +15,7 @@ const Z: i32 = N + 1;
 const C: i32 = N + 2;
 const V: i32 = N + 3;
 
+#[derive(Clone, Copy)]
 pub struct Allocation {
     slots: [Option<Reg>; 32],
 }
@@ -34,15 +35,63 @@ impl Allocation {
         Self { slots }
     }
 
-    pub fn new(code: &[Instruction]) -> Self {
+    fn register_uses(code: impl Iterator<Item = Instruction>) -> [usize; ZERO + 1] {
         let mut uses = [0; ZERO + 1];
-
         for inst in code {
             for index in inst.registers() {
                 uses[index] += 1;
             }
         }
+        uses
+    }
 
+    // Replacing a pin costs four moves (save/load on entry and exit).
+    // Leave a margin for uses that don't eliminate a move.
+    pub fn specialize(mut self, code: impl Iterator<Item = Instruction>) -> Self {
+        let uses = Self::register_uses(code);
+        loop {
+            let cold = (0..self.slots.len())
+                .filter(|&i| self.slots[i].is_some())
+                .min_by_key(|&i| uses[i]);
+            let hot = (0..self.slots.len())
+                .filter(|&i| self.slots[i].is_none())
+                .max_by_key(|&i| uses[i]);
+            let (Some(cold), Some(hot)) = (cold, hot) else {
+                break;
+            };
+            if uses[hot] <= uses[cold] + 6 {
+                break;
+            }
+            self.slots.swap(cold, hot);
+        }
+        self
+    }
+
+    // Only the changed pins move. Store the old owners before loading
+    // replacements so memory and registers agree even on an early exit.
+    pub fn switch(&self, a: &mut CodeAssembler, to: &Self) -> Result<()> {
+        if self.slots == to.slots {
+            return Ok(());
+        }
+        for (i, &pin) in self.slots.iter().enumerate() {
+            if let Some(reg) = pin
+                && pin != to.slots[i]
+            {
+                a.mov(slot(i), reg)?;
+            }
+        }
+        for (i, &pin) in to.slots.iter().enumerate() {
+            if let Some(reg) = pin
+                && pin != self.slots[i]
+            {
+                a.mov(reg, slot(i))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn new(code: &[Instruction]) -> Self {
+        let uses = Self::register_uses(code.iter().copied());
         let mut priority: [usize; 32] = std::array::from_fn(|index| index);
         priority.sort_by_key(|&index| std::cmp::Reverse(uses[index]));
         let mut slots = [None; 32];
@@ -185,6 +234,41 @@ impl Allocation {
         Ok(())
     }
 
+    fn binary_operands(
+        &self,
+        a: &mut CodeAssembler,
+        inst: Instruction,
+        rhs: Operand,
+    ) -> Result<(Reg, Reg)> {
+        let Instruction { rd, rn, wide, .. } = inst;
+        let Some(dst) = self.slots.get(rd).copied().flatten().filter(|_| wide) else {
+            self.read(a, rax, rn)?;
+            self.operand(a, rhs, wide)?;
+            return Ok((rax, r10));
+        };
+
+        // Save an aliased RHS before loading the left operand into the pinned destination.
+        let pinned = match rhs {
+            Operand::Shift {
+                reg,
+                amount: 0,
+                invert: false,
+                ..
+            } if reg != rd || rd == rn => self.slots.get(reg).copied().flatten(),
+            _ => None,
+        };
+        let src = if let Some(reg) = pinned {
+            reg
+        } else {
+            self.operand(a, rhs, true)?;
+            r10
+        };
+        if rd != rn {
+            self.read(a, dst, rn)?;
+        }
+        Ok((dst, src))
+    }
+
     pub fn scalar(&self, a: &mut CodeAssembler, inst: Instruction) -> Result<()> {
         let Instruction { rd, rn, wide, op } = inst;
         match op {
@@ -197,14 +281,13 @@ impl Allocation {
                 a.or(rax, r10)?;
             }
             Op::Binary(op, rhs, flags) => {
-                self.read(a, rax, rn)?;
-                self.operand(a, rhs, wide)?;
+                let (dst, src) = self.binary_operands(a, inst, rhs)?;
                 match (op, wide) {
-                    (Alu::Add, true) => a.add(rax, r10)?,
-                    (Alu::Sub, true) => a.sub(rax, r10)?,
-                    (Alu::And, true) => a.and(rax, r10)?,
-                    (Alu::Or, true) => a.or(rax, r10)?,
-                    (Alu::Xor, true) => a.xor(rax, r10)?,
+                    (Alu::Add, true) => a.add(dst, src)?,
+                    (Alu::Sub, true) => a.sub(dst, src)?,
+                    (Alu::And, true) => a.and(dst, src)?,
+                    (Alu::Or, true) => a.or(dst, src)?,
+                    (Alu::Xor, true) => a.xor(dst, src)?,
                     (Alu::Add, false) => a.add(eax, r10d)?,
                     (Alu::Sub, false) => a.sub(eax, r10d)?,
                     (Alu::And, false) => a.and(eax, r10d)?,
@@ -216,7 +299,10 @@ impl Allocation {
                     save_flags(a, op)?;
                 }
 
-                return self.write(a, rd, rax);
+                if dst == rax {
+                    self.write(a, rd, rax)?;
+                }
+                return Ok(());
             }
             Op::Carry { rm, sub, flags } => {
                 self.read(a, rax, rn)?;

@@ -210,29 +210,53 @@ fn restore_bank(mut data: Vec<u8>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-// The supervisor prefixes the USB stream with a SHA-384 digest only on install.
-fn read_boot_hash(mut input: impl Read) -> Result<[u8; BOOT_HASH_SIZE]> {
-    let mut hash = [0; BOOT_HASH_SIZE];
-    input
-        .read_exact(&mut hash)
-        .context("reading boot manifest hash")?;
-    ensure!(hash != [0; BOOT_HASH_SIZE], "empty boot manifest hash");
-    Ok(hash)
+// Only install boots have a header before the first USB transfer.
+struct BootIdentity {
+    hash: [u8; BOOT_HASH_SIZE],
+    security_domain: u32,
 }
 
-// Fill only the reserved slot. Never replace a manifest supplied by firmware.
-fn set_boot_hash(chosen: &mut Node, hash: &[u8; BOOT_HASH_SIZE]) -> Result<()> {
-    let mut fields = chosen
-        .props
-        .iter_mut()
-        .filter(|(key, _)| key == "boot-manifest-hash");
-    let (_, field) = fields.next().context("missing boot manifest hash")?;
-    ensure!(
-        fields.next().is_none() && field.as_slice() == [0; BOOT_HASH_SIZE],
-        "unexpected boot manifest hash in restore template"
-    );
-    field.copy_from_slice(hash);
-    Ok(())
+impl BootIdentity {
+    fn read(mut input: impl Read) -> Result<Self> {
+        let mut hash = [0; BOOT_HASH_SIZE];
+        input
+            .read_exact(&mut hash)
+            .context("reading boot manifest hash")?;
+        ensure!(hash != [0; BOOT_HASH_SIZE], "empty boot manifest hash");
+
+        let mut domain = [0; 4];
+        input
+            .read_exact(&mut domain)
+            .context("reading boot security domain")?;
+        let security_domain = u32::from_le_bytes(domain);
+        ensure!(security_domain != 0, "empty boot security domain");
+
+        Ok(Self {
+            hash,
+            security_domain,
+        })
+    }
+
+    // Fill only the reserved slot. Never replace a manifest supplied by firmware.
+    fn apply(&self, chosen: &mut Node) -> Result<()> {
+        let mut fields = chosen
+            .props
+            .iter_mut()
+            .filter(|(key, _)| key == "boot-manifest-hash");
+        let (_, field) = fields.next().context("missing boot manifest hash")?;
+        ensure!(
+            fields.next().is_none() && field.as_slice() == [0; BOOT_HASH_SIZE],
+            "unexpected boot manifest hash in restore template"
+        );
+        field.copy_from_slice(&self.hash);
+
+        ensure!(
+            !chosen.props.iter().any(|(key, _)| key == "security-domain"),
+            "unexpected security domain in restore template"
+        );
+        chosen.set("security-domain", self.security_domain.to_le_bytes());
+        Ok(())
+    }
 }
 
 fn device_tree(
@@ -240,7 +264,7 @@ fn device_tree(
     base: u64,
     id: u64,
     bank: Vec<u8>,
-    boot_hash: Option<&[u8; BOOT_HASH_SIZE]>,
+    identity: Option<&BootIdentity>,
 ) -> Result<Vec<u8>> {
     let mut root = Node::parse(&mut data, 0)?;
     ensure!(data.is_empty(), "trailing data after device tree");
@@ -268,8 +292,8 @@ fn device_tree(
         .set("reg", range(base + PRAM, RAM as u64 - PRAM));
 
     let chosen = root.child("chosen")?;
-    if let Some(hash) = boot_hash {
-        set_boot_hash(chosen, hash)?;
+    if let Some(identity) = identity {
+        identity.apply(chosen)?;
     }
 
     let mut seed = [0; 256];
@@ -584,8 +608,8 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
 }
 
 pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) -> Result<()> {
-    let boot_hash = if install {
-        Some(read_boot_hash(std::io::stdin().lock())?)
+    let identity = if install {
+        Some(BootIdentity::read(std::io::stdin().lock())?)
     } else {
         None
     };
@@ -611,10 +635,13 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
         base,
         id,
         bank,
-        boot_hash.as_ref(),
+        identity.as_ref(),
     )?;
-    if verbose && boot_hash.is_some() {
-        eprintln!("VMApple | system ticket digest supplied to XNU (SHA-384)");
+    if verbose && let Some(identity) = identity {
+        eprintln!(
+            "VMApple | system ticket digest supplied to XNU (SHA-384), /chosen/security-domain={:#x}",
+            identity.security_domain
+        );
     }
 
     let trust = component(dir, "trustcache", KERNEL - TRUST - 8)?;
@@ -756,24 +783,33 @@ mod tests {
     }
 
     #[test]
-    fn install_reads_exactly_one_manifest_hash() {
+    fn install_reads_exactly_one_boot_identity() {
         let hash: [u8; BOOT_HASH_SIZE] = std::array::from_fn(|index| index as u8);
-        let mut pipe = Read::chain(hash.as_slice(), &[0xfe][..]);
-        assert_eq!(read_boot_hash(&mut pipe).unwrap(), hash);
+        let mut pipe = Read::chain(hash.as_slice(), &[4, 3, 2, 1, 0xfe][..]);
+        let identity = BootIdentity::read(&mut pipe).unwrap();
+        assert_eq!(identity.hash, hash);
+        assert_eq!(identity.security_domain, 0x0102_0304);
 
         let mut next = [0];
         pipe.read_exact(&mut next).unwrap();
         assert_eq!(next, [0xfe]);
-        assert!(read_boot_hash(&hash[..BOOT_HASH_SIZE - 1]).is_err());
-        assert!(read_boot_hash(&[0; BOOT_HASH_SIZE][..]).is_err());
+
+        assert!(BootIdentity::read(&hash[..BOOT_HASH_SIZE - 1]).is_err());
+        assert!(BootIdentity::read(&[0; BOOT_HASH_SIZE][..]).is_err());
+        assert!(BootIdentity::read(Read::chain(hash.as_slice(), &[1, 0, 0][..])).is_err());
+        assert!(BootIdentity::read(Read::chain(hash.as_slice(), &[0; 4][..])).is_err());
     }
 
     #[test]
     fn install_manifest_requires_one_empty_slot() {
         let hash: [u8; BOOT_HASH_SIZE] = std::array::from_fn(|index| index as u8);
+        let identity = BootIdentity {
+            hash,
+            security_domain: 1,
+        };
         let empty = [0; BOOT_HASH_SIZE];
         let base = super::super::Board::apple(RAM).base;
-        let build = |fields: &[&[u8]], digest| {
+        let build = |fields: &[&[u8]], boot| {
             let mut root = restore_template();
             let chosen = root.child("chosen").unwrap();
             for field in fields {
@@ -784,19 +820,35 @@ mod tests {
 
             let mut bytes = Vec::new();
             root.encode(&mut bytes);
-            device_tree(&bytes, base, 42, nvram_bank(), digest)
+            device_tree(&bytes, base, 42, nvram_bank(), boot)
         };
 
-        assert!(build(&[], Some(&hash)).is_err());
-        assert!(build(&[&[0; 32]], Some(&hash)).is_err());
-        assert!(build(&[&[1; BOOT_HASH_SIZE]], Some(&hash)).is_err());
-        assert!(build(&[&empty, &empty], Some(&hash)).is_err());
+        assert!(build(&[], Some(&identity)).is_err());
+        assert!(build(&[&[0; 32]], Some(&identity)).is_err());
+        assert!(build(&[&[1; BOOT_HASH_SIZE]], Some(&identity)).is_err());
+        assert!(build(&[&empty, &empty], Some(&identity)).is_err());
 
-        for digest in [None, Some(&hash)] {
-            let bytes = build(&[&empty], digest).unwrap();
+        let mut conflict = restore_template();
+        let chosen = conflict.child("chosen").unwrap();
+        chosen.set("boot-manifest-hash", empty);
+        chosen.set("security-domain", 2u32.to_le_bytes());
+        let mut bytes = Vec::new();
+        conflict.encode(&mut bytes);
+        assert!(device_tree(&bytes, base, 42, nvram_bank(), Some(&identity)).is_err());
+
+        for boot in [None, Some(&identity)] {
+            let bytes = build(&[&empty], boot).unwrap();
             let mut tree = Node::parse(&mut bytes.as_slice(), 0).unwrap();
             let chosen = tree.child("chosen").unwrap();
-            let expected = digest.unwrap_or(&empty);
+            let expected = boot.map_or(&empty, |id| &id.hash);
+            let domain = chosen
+                .props
+                .iter()
+                .find(|(key, _)| key == "security-domain");
+            assert_eq!(
+                domain.map(|(_, bytes)| bytes.as_slice()),
+                boot.map(|_| &[1, 0, 0, 0][..])
+            );
             assert!(chosen.props.iter().any(|(key, value)| {
                 key == "boot-manifest-hash" && value.as_slice() == expected
             }));

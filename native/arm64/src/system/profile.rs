@@ -1,6 +1,7 @@
-//! Sample dispatcher entries and interpreter exits. Direct JIT links bypass
-//! the dispatcher, so sample frequency measures events rather than CPU time.
+//! Sample warm host intervals and guest instructions independently. Entry
+//! counts and per-chain timings alone cannot locate work behind direct links.
 
+use super::cache::{Events, Probe};
 use super::{AssistCounts, Stop, Target, Vp, apple::IoProfile};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -16,7 +17,8 @@ struct Sample {
     entry: u64,
     assist: Option<(u64, u32)>,
     instructions: u64,
-    dispatch_time: Duration,
+    // Total and pre-JIT wall time, on the same warm dispatch.
+    timing: Option<(Duration, Duration)>,
     assist_time: Duration,
 }
 
@@ -28,6 +30,7 @@ pub(super) struct Profile {
     relinks: u64,
     collisions: u64,
     flushes: u64,
+    events: Events,
     generated_bytes: u64,
     refills: [u64; 2],
     io: IoProfile,
@@ -39,6 +42,8 @@ pub(super) struct Profile {
     seed: u64,
     seen: u64,
     samples: Vec<Sample>,
+    hits: Vec<(u64, Option<u32>)>,
+    probes: u64,
 }
 
 impl Profile {
@@ -51,6 +56,7 @@ impl Profile {
             relinks: 0,
             collisions: 0,
             flushes: 0,
+            events: Events::default(),
             generated_bytes: 0,
             refills: [0; 2],
             io: IoProfile::default(),
@@ -62,48 +68,74 @@ impl Profile {
             seed: 1,
             seen: 0,
             samples: Vec::with_capacity(CAPACITY),
+            hits: Vec::new(),
+            probes: 0,
         }
     }
 
     // Time sampled entries only. Omit cold compilations from the warm
     // dispatch percentiles, but keep them in the instruction counts.
-    pub(super) fn begin(&self, vp: &Vp) -> Option<(Instant, u64)> {
-        (vp.entries >= self.next).then(|| (Instant::now(), vp.cache.compiled))
+    pub(super) fn begin(&mut self, vp: &mut Vp) -> Option<(Instant, u64)> {
+        if vp.entries < self.next {
+            return None;
+        }
+        let draw = self.random();
+        let now = Instant::now();
+        vp.cache.probe = Some(if draw & 3 == 0 {
+            Probe::Instruction((draw >> 2) % super::QUANTUM)
+        } else {
+            Probe::Clock(now)
+        });
+        Some((now, vp.cache.compiled))
     }
 
     pub(super) fn observe(
         &mut self,
         entry: u64,
-        vp: &Vp,
+        vp: &mut Vp,
         stop: &Stop,
         start: Option<(Instant, u64)>,
     ) -> Option<(Instant, usize)> {
+        let interval = start.map(|(start, compiled)| (start, compiled, Instant::now()));
         if vp.entries.is_multiple_of(4096) && self.since.elapsed().as_secs() >= 15 {
             self.report(vp);
         }
 
-        let (start, compiled) = start?;
+        let (start, compiled, end) = interval?;
+        let probe = vp.cache.probe.take();
+
         // Jitter avoids repeatedly hitting the same phase of a loop.
         self.next = vp.entries + 1 + self.random() % 2048;
         let assist = match *stop {
             Stop::Assist(word) => Some((vp.frame.pc, word)),
             _ => None,
         };
-        let instructions = if matches!(stop, Stop::Fault(_)) {
+        let fault = matches!(stop, Stop::Fault(_));
+        let instructions = if fault {
             0
         } else {
             super::QUANTUM - vp.frame.remaining
         };
-        let dispatch_time = if compiled == vp.cache.compiled {
-            start.elapsed()
-        } else {
-            Duration::ZERO
+        let timing = match probe {
+            Some(Probe::Clock(entered)) if compiled == vp.cache.compiled && !fault => {
+                Some((end - start, entered - start))
+            }
+            Some(Probe::Hit { block, word }) => {
+                self.probes += 1;
+                self.hits.push((block, word));
+                None
+            }
+            Some(Probe::Instruction(_)) => {
+                self.probes += 1;
+                None
+            }
+            _ => None,
         };
         let index = self.record(Sample {
             entry,
             assist,
             instructions,
-            dispatch_time,
+            timing,
             assist_time: Duration::ZERO,
         })?;
 
@@ -194,6 +226,19 @@ impl Profile {
                 cache.collisions - self.collisions,
                 cache.relinks - self.relinks,
             );
+            let events = cache.events;
+            eprintln!(
+                "ARM64 | EL switches {}, PAN data clears {}, TTBR changed/unchanged {}/{}, control writes {}, TLBI VA/full {}/{}, reclaims {}",
+                events.switches - self.events.switches,
+                events.pan - self.events.pan,
+                events.ttbr - self.events.ttbr,
+                events.unchanged_ttbr - self.events.unchanged_ttbr,
+                events.controls - self.events.controls,
+                events.tlbi_va - self.events.tlbi_va,
+                events.tlbi_full - self.events.tlbi_full,
+                events.reclaim - self.events.reclaim,
+            );
+            self.events = events;
             self.relinks = cache.relinks;
             self.collisions = cache.collisions;
             self.flushes = cache.flushes;
@@ -222,11 +267,20 @@ impl Profile {
         let mut dispatch_times = Vec::with_capacity(self.samples.len());
         let mut assist_times = Vec::with_capacity(self.samples.len());
         let mut simd_cost = HashMap::new();
+        let mut host = HashMap::new();
+        let mut lookup = Duration::ZERO;
+        let mut execution = Duration::ZERO;
+        let mut assist_total = Duration::ZERO;
 
         for sample in &self.samples {
             *work.entry(sample.entry).or_insert(0u64) += sample.instructions;
-            if !sample.dispatch_time.is_zero() {
-                dispatch_times.push(sample.dispatch_time);
+            if let Some((total, before)) = sample.timing {
+                lookup += before;
+                assist_total += sample.assist_time;
+                let run = total.saturating_sub(before);
+                execution += run;
+                *host.entry(sample.entry).or_default() += run.as_nanos() as u64;
+                dispatch_times.push(total);
             }
             if sample.assist_time.is_zero() {
                 continue;
@@ -241,6 +295,30 @@ impl Profile {
                 }
             }
         }
+
+        eprintln!(
+            "ARM64 | {} warm samples, lookup/JIT chain/assist {}/{}/{} ns, chain entry PCs by host ns [{}]",
+            dispatch_times.len(),
+            lookup.as_nanos(),
+            execution.as_nanos(),
+            assist_total.as_nanos(),
+            ranked(host)
+        );
+
+        let blocks = self.hits.iter().map(|&(pc, _)| pc);
+        let words = self
+            .hits
+            .iter()
+            .filter_map(|&(_, word)| word.map(u64::from));
+        eprintln!(
+            "ARM64 | {}/{} guest instruction probes hit, linked block PCs [{}], executed opcodes [{}]",
+            self.hits.len(),
+            self.probes,
+            top(blocks),
+            top(words)
+        );
+        self.hits.clear();
+        self.probes = 0;
 
         eprintln!(
             "ARM64 | sampled ns p50/p95: warm dispatch {}, assist {} | entry PCs by guest instructions [{}]",

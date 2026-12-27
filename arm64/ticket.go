@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	_ "embed"
 	"encoding/asn1"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -43,11 +44,28 @@ type firmwareNonces struct {
 //go:embed assets/apple-root-ca.pem
 var appleRootPEM []byte
 
+// The signing request and device tree share a nonzero 32-bit security domain.
+func (session *restoreSession) securityDomain() (uint32, error) {
+	raw, _ := session.media.erase["ApSecurityDomain"].(string)
+
+	value, err := strconv.ParseUint(raw, 0, 32)
+	if err != nil || value == 0 {
+		return 0, errors.New("invalid ApSecurityDomain in build identity")
+	}
+
+	return uint32(value), nil
+}
+
 func (session *restoreSession) ticketIdentity() (dict, error) {
 	identity := session.media.erase
 
 	if len(session.nonces.ap) != 32 || len(session.nonces.sep) != 20 || session.ecid == 0 {
 		return nil, errors.New("incomplete personalization identity")
+	}
+
+	domain, err := session.securityDomain()
+	if err != nil {
+		return nil, err
 	}
 
 	data := dict{
@@ -56,11 +74,12 @@ func (session *restoreSession) ticketIdentity() (dict, error) {
 		"@VersionInfo":      "mago-" + session.version,
 		"@HostPlatformInfo": runtime.GOOS,
 		"ApProductionMode":  true,
+		"ApSecurityDomain":  uint64(domain),
 		"ApSecurityMode":    true,
 		"ApECID":            session.ecid,
 	}
 
-	fields := [...]string{"ApChipID", "ApBoardID", "ApSecurityDomain"}
+	fields := [...]string{"ApChipID", "ApBoardID"}
 
 	for _, key := range fields {
 		val, _ := identity[key].(string)
@@ -162,11 +181,16 @@ func (session *restoreSession) ticketRequest(recovery bool) (dict, error) {
 	return data, nil
 }
 
-// XNU needs the digest of the same system IM4M later used for RootTicket
-// and boot objects. RecoveryOS gets a separate ticket on demand.
-func (session *restoreSession) bootManifestHash() ([]byte, error) {
+// Install boots prefix the USB stream with the SHA-384 digest of the system
+// IM4M used for RootTicket and boot objects, then the little-endian domain.
+func (session *restoreSession) bootIdentity() ([]byte, error) {
 	if session.media == nil {
 		return nil, nil
+	}
+
+	domain, err := session.securityDomain()
+	if err != nil {
+		return nil, err
 	}
 
 	ticket, err := session.ticket(false)
@@ -176,7 +200,7 @@ func (session *restoreSession) bootManifestHash() ([]byte, error) {
 
 	hash := sha512.Sum384(ticket)
 
-	return hash[:], nil
+	return binary.LittleEndian.AppendUint32(hash[:], domain), nil
 }
 
 func (session *restoreSession) ticket(recovery bool) ([]byte, error) {

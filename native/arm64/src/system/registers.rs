@@ -4,6 +4,11 @@ use anyhow::{Result, bail, ensure};
 use guestmem::GuestMemory;
 
 impl Vp {
+    fn flush_translations(&mut self) {
+        self.cache.flush();
+        self.mmu.wide_regions.set(0);
+    }
+
     pub(super) fn sys(&mut self, w: u32, ram: &GuestMemory) -> Result<()> {
         let reg = w & 0xffffffe0;
         match reg {
@@ -25,7 +30,17 @@ impl Vp {
                 ram.write_at(offset, &[0; 64])?;
                 self.cache.fill(self.mmu.board, va & !63, pa, Access::Write);
             }
-            0xd5088000..=0xd5088fff if !self.user() => self.cache.flush(), // TLBI, one VP
+            0xd5088000..=0xd5088fff if !self.user() => {
+                // VAE1, VAAE1, VALE1 and VAALE1 (local or IS). Other
+                // encodings, including ASID and range TLBI, stay global.
+                let va = self.read(w & 31) << 12;
+                if reg & !0x4c0 == 0xd5088320 && self.mmu.narrow_tlbi(va) {
+                    self.cache.invalidate_va(va);
+                } else {
+                    self.cache.events.tlbi_full += 1;
+                    self.flush_translations();
+                }
+            }
             0xd5087800 | 0xd5087820 | 0xd5087840 | 0xd5087860 if !self.user() => {
                 let access = if w & 32 != 0 {
                     Access::Write
@@ -94,6 +109,7 @@ impl Vp {
 
         if write {
             if matches!(reg, Reg::SCTLR | Reg::TCR_EL1) {
+                self.cache.events.controls += 1;
                 self.cache.invalidate_pointers();
             } else if matches!(raw, 0xc108..=0xc10b | 0xc110..=0xc113) {
                 // IA/DA and IB/DB are independent banks.
@@ -103,16 +119,22 @@ impl Vp {
             match reg {
                 Reg::SCTLR => {
                     self.mmu.sctlr = value;
-                    self.cache.flush();
+                    self.flush_translations();
                 }
                 Reg::TCR_EL1 => {
                     self.mmu.tcr = value;
                     self.cache.set_extensions(value);
-                    self.cache.flush();
+                    self.flush_translations();
                 }
                 Reg::TTBR0_EL1 | Reg::TTBR1_EL1 => {
-                    self.mmu.ttbr[usize::from(reg == Reg::TTBR1_EL1)] = value;
-                    self.cache.flush();
+                    let ttbr = &mut self.mmu.ttbr[usize::from(reg == Reg::TTBR1_EL1)];
+                    if *ttbr != value {
+                        *ttbr = value;
+                        self.cache.events.ttbr += 1;
+                        self.flush_translations();
+                    } else {
+                        self.cache.events.unchanged_ttbr += 1;
+                    }
                 }
                 Reg::VBAR => self.vbar = value & !2047,
                 Reg::SP_EL0 => {

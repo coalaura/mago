@@ -44,6 +44,7 @@ const GICR: u64 = 0x080a_0000;
 const GICR_SIZE: u64 = 0x20000;
 const HZ: u64 = 24_000_000;
 const UART_POLL_TICKS: u64 = HZ / 100;
+const EL_MASK: u64 = 3 << 2;
 const BTYPE: u64 = 3 << 10;
 const PAN: u64 = 1 << 22;
 const UAO: u64 = 1 << 23;
@@ -355,7 +356,7 @@ impl Vp {
     }
 
     fn user(&self) -> bool {
-        self.pstate & 12 == 0
+        self.pstate & EL_MASK == 0
     }
 
     fn nzcv(&self) -> u64 {
@@ -372,15 +373,17 @@ impl Vp {
             std::mem::swap(&mut self.frame.x[31], &mut self.other_sp);
         }
 
-        if changed & 12 != 0 {
-            self.cache.flush();
-        } else if changed & PAN != 0 {
-            // PAN affects privileged loads and stores, never fetch permissions.
-            self.cache.clear_data();
+        let switched_el = changed & EL_MASK != 0;
+        if switched_el {
+            self.cache.switch_el();
+        }
+        // PAN only affects privileged accesses in the newly active bank.
+        if value & EL_MASK != 0 && (switched_el || changed & PAN != 0) {
+            self.cache.set_pan(value & PAN != 0);
         }
 
         self.pstate = value & (0x3cf | PAN | UAO | DIT | BTYPE);
-        if changed & 12 != 0 {
+        if switched_el {
             self.cache.set_pointer_mode(self.user());
             self.frame.fp_enabled = self.fp_enabled();
         }
@@ -660,7 +663,7 @@ impl Vp {
 
             let entry = self.frame.pc;
             let user = self.user();
-            let start = profile.as_ref().and_then(|profile| profile.begin(self));
+            let start = profile.as_mut().and_then(|profile| profile.begin(self));
             let stop = self
                 .cache
                 .run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?;

@@ -221,7 +221,7 @@ func arm64Command(ctx context.Context, self string, args ...string) *exec.Cmd {
 }
 
 func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
-	hash, err := session.bootManifestHash()
+	identity, err := session.bootIdentity()
 	if err != nil {
 		return fmt.Errorf("personalizing restore boot: %w", err)
 	}
@@ -243,15 +243,15 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 		return err
 	}
 
-	// Install boots consume the SHA-384 digest before the first USB transfer.
-	if hash != nil {
-		_, err = input.Write(hash)
+	// Install boots consume the manifest digest and security domain before the first USB transfer.
+	if identity != nil {
+		_, err = input.Write(identity)
 		if err != nil {
 			input.Close()
 			output.Close()
 			_ = cmd.Wait()
 
-			return fmt.Errorf("sending boot manifest hash: %w", err)
+			return fmt.Errorf("sending boot identity: %w", err)
 		}
 	}
 

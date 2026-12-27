@@ -3,6 +3,7 @@
 //! table. For example, 4 KiB pages with a 48-bit VA need four levels.
 use super::Board;
 use guestmem::GuestMemory;
+use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Access {
@@ -35,9 +36,21 @@ pub struct Mmu {
     pub sctlr: u64,
     pub tcr: u64,
     pub ttbr: [u64; 2],
+    pub(super) wide_regions: Cell<u64>,
 }
 
 impl Mmu {
+    // One bit per hashed 16 GiB region (the largest possible group of
+    // contiguous L1 blocks). Never narrow an invalidation based on a new
+    // descriptor: a cached translation may predate a block split.
+    fn region_bit(va: u64) -> u64 {
+        1 << ((va >> 34) & 63)
+    }
+
+    pub fn narrow_tlbi(&self, va: u64) -> bool {
+        self.sctlr & 1 != 0 && self.wide_regions.get() & Self::region_bit(va) == 0
+    }
+
     pub fn walk(
         &self,
         ram: &GuestMemory,
@@ -134,6 +147,11 @@ impl Mmu {
             };
             if (user && no_user) || denied {
                 return Err(fault(12 + level));
+            }
+
+            if level < 3 || pte & (1 << 52) != 0 {
+                let regions = self.wide_regions.get() | Self::region_bit(va);
+                self.wide_regions.set(regions);
             }
 
             let offset = (1u64 << span) - 1;

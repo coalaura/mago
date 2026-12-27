@@ -396,11 +396,38 @@ func TestDFUTicket(t *testing.T) {
 	}
 }
 
+func TestBootSecurityDomain(t *testing.T) {
+	nonces := firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20)}
+	session, _ := testSigningSession(t, nonces)
+	session.systemTicket = []byte("cached IM4M")
+	session.media.erase["ApSecurityDomain"] = "0x12345678"
+
+	header, err := session.bootIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(header) != sha512.Size384+4 || binary.LittleEndian.Uint32(header[sha512.Size384:]) != 0x12345678 {
+		t.Fatalf("wrong boot identity: %x", header)
+	}
+
+	invalid := [...]any{nil, 1, "", "0", "-1", "0x100000000"}
+
+	for _, domain := range invalid {
+		session.media.erase["ApSecurityDomain"] = domain
+
+		_, err = session.bootIdentity()
+		if err == nil {
+			t.Fatalf("accepted invalid domain %#v", domain)
+		}
+	}
+}
+
 func TestRestoreBootManifest(t *testing.T) {
 	probe := restoreSession{}
 
-	hash, err := probe.bootManifestHash()
-	if err != nil || hash != nil {
+	header, err := probe.bootIdentity()
+	if err != nil || header != nil {
 		t.Fatal("probe requested personalization", err)
 	}
 
@@ -446,10 +473,11 @@ func TestRestoreBootManifest(t *testing.T) {
 	session, _ := testSigningSession(t, nonces)
 	session.signing = &http.Client{Transport: transport}
 
-	expected := sha512.Sum384(tickets[0])
+	hash := sha512.Sum384(tickets[0])
+	expected := append(hash[:], 1, 0, 0, 0)
 
-	hash, err = session.bootManifestHash()
-	if err != nil || calls != 1 || !bytes.Equal(hash, expected[:]) {
+	header, err = session.bootIdentity()
+	if err != nil || calls != 1 || !bytes.Equal(header, expected) {
 		t.Fatal("wrong system boot measurement", err)
 	}
 

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const LINES: usize = 256;
 const DEFAULT_BLOCK: u64 = 96;
+const MIN_SPECIALIZE: usize = 48;
 const LINKS: usize = 16384;
 const SPILL: usize = 4096;
 const RETURNS: usize = 512;
@@ -93,6 +94,11 @@ struct Tables {
     // Successful landings by BTYPE. These hold guest PCs only, never host targets.
     landings: [[u64; LANDINGS]; 2],
     resolved: Box<[CachedBlock]>,
+    touched: Vec<usize>,
+    pan: bool,
+    // Conservative membership filter for links and BTI landings. Hash
+    // collisions only cause extra scans, never a missed invalidation.
+    executable: [u64; 64],
 }
 
 // Every block stops at the physical page boundary. Aliases share a
@@ -114,7 +120,13 @@ impl CodePage {
     // All branches within a block are relative and all inter-block jumps
     // use Tables. Repack only on the dispatcher stack, before retiring any
     // mapping. No executable page is ever made writable again.
-    fn publish(&mut self, pc: u64, bytes: &[u8], tables: &mut Tables) -> Result<*const u8> {
+    fn publish(
+        &mut self,
+        pc: u64,
+        bytes: &[u8],
+        tables: &mut Tables,
+        mut suspended: Option<&mut Tables>,
+    ) -> Result<*const u8> {
         // Blocks are only evicted as a page. The incomplete group always
         // occupies the tail of mappings, one mapping per pending PC.
         let count = self.blocks.len() % PACK;
@@ -148,6 +160,9 @@ impl CodePage {
             let old = pending[index].as_ptr();
             let new = base.wrapping_add(offsets[index]);
             tables.relocate(tag, old, new);
+            if let Some(bank) = suspended.as_deref_mut() {
+                bank.relocate(tag, old, new);
+            }
             self.blocks.insert(tag, (first, offsets[index]));
         }
 
@@ -158,7 +173,128 @@ impl CodePage {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Events {
+    pub switches: u64,
+    pub pan: u64,
+    pub ttbr: u64,
+    pub unchanged_ttbr: u64,
+    pub controls: u64,
+    pub tlbi_va: u64,
+    pub tlbi_full: u64,
+    pub reclaim: u64,
+}
+
 impl Tables {
+    fn clear_data(&mut self) {
+        self.load.fill([EMPTY; LINES]);
+        self.store.fill([EMPTY; LINES]);
+    }
+
+    fn flush(&mut self) {
+        self.clear_data();
+        self.fetch.fill(EMPTY);
+        self.landings.fill([u64::MAX; LANDINGS]);
+        self.executable.fill(0);
+        if self.touched.len() == SPARSE_LIMIT {
+            self.links.fill(EMPTY);
+            self.spill.fill(EMPTY);
+            self.returns.fill(EMPTY);
+        } else {
+            for i in 0..self.touched.len() {
+                self.unlink(self.touched[i]);
+            }
+        }
+        self.touched.clear();
+    }
+
+    fn code_bit(&mut self, pc: u64) -> (&mut u64, u64) {
+        let page = (pc >> 14) as usize;
+        let index = page / 64 % self.executable.len();
+        (&mut self.executable[index], 1 << (page % 64))
+    }
+
+    fn mark_code(&mut self, pc: u64) {
+        let (word, bit) = self.code_bit(pc);
+        *word |= bit;
+    }
+
+    // Over-invalidate to 16 KiB for either supported granule. Ignore
+    // ASID, TTL and top-byte tags. Matching VAs in both ELs are revoked.
+    fn invalidate_va(&mut self, va: u64) {
+        let matches = |tag: u64| (tag ^ va) & 0x00ff_ffff_ffff_c000 == 0;
+        let first = (va / PAGE) as usize % LINES & !3;
+        for i in first..first + 4 {
+            let ways = self
+                .load
+                .iter_mut()
+                .chain(&mut self.store)
+                .map(|way| &mut way[i]);
+            for slot in ways.chain([&mut self.fetch[i]]) {
+                if matches(slot.tag) {
+                    *slot = EMPTY;
+                }
+            }
+        }
+        let (word, bit) = self.code_bit(va);
+        if *word & bit == 0 {
+            return;
+        }
+        // Keep the membership bit set: a colliding page may still be live.
+        for slot in self
+            .links
+            .iter_mut()
+            .chain(&mut self.spill)
+            .chain(&mut self.returns)
+        {
+            if matches(slot.tag) {
+                *slot = EMPTY;
+            }
+        }
+        for pc in self.landings.iter_mut().flatten() {
+            if matches(*pc) {
+                *pc = u64::MAX;
+            }
+        }
+    }
+
+    fn written(&mut self, code: &CodePage) {
+        self.landings.fill([u64::MAX; LANDINGS]);
+        for &pc in code.blocks.keys() {
+            self.resolved[block_index(pc)].slot = EMPTY;
+            self.unlink(pc as usize / 4);
+        }
+    }
+
+    fn linked(&self, pc: u64) -> Option<*const u8> {
+        let index = pc as usize / 4;
+        let slot = self.links[index % LINKS];
+        if slot.tag == pc {
+            return Some(slot.value as *const u8);
+        }
+        let slot = self.spill[index % SPILL];
+        (slot.tag == pc).then_some(slot.value as *const u8)
+    }
+
+    // Sample only when the physical mapping belongs to this exact RX entry.
+    fn sample_word(
+        &self,
+        ram: &GuestMemory,
+        board: Board,
+        block: u64,
+        target: *const u8,
+        skip: u64,
+    ) -> Option<u32> {
+        let cached = self.resolved[block_index(block)];
+        if cached.slot.tag != block || cached.slot.value != target as u64 {
+            return None;
+        }
+
+        let pa = cached.page * PAGE + block % PAGE + skip * 4;
+        let offset = board.offset(pa, 4, Access::Fetch)?;
+        ram.read_plain(offset).ok()
+    }
+
     fn edges(&mut self, index: usize) -> [&mut Slot; 3] {
         [
             &mut self.links[index % LINKS],
@@ -202,6 +338,14 @@ impl Tables {
     }
 }
 
+// Separate timing and instruction probes: a split chain must not bias
+// elapsed-time measurements. No instrumentation in translated blocks.
+pub enum Probe {
+    Clock(Instant),
+    Instruction(u64),
+    Hit { block: u64, word: Option<u32> },
+}
+
 #[derive(Default)]
 pub struct Cache {
     pages: HashMap<u64, CodePage>,
@@ -217,8 +361,10 @@ pub struct Cache {
     pub translation: Duration,
     pub evicted: usize,
     tables: Box<Tables>,
+    suspended: Option<Box<Tables>>,
+    pub events: Events,
+    pub probe: Option<Probe>,
     trampoline: Option<Mmap>,
-    touched: Vec<usize>,
 }
 
 impl Default for Tables {
@@ -234,6 +380,9 @@ impl Default for Tables {
             returns: [EMPTY; RETURNS],
             landings: [[u64::MAX; LANDINGS]; 2],
             resolved: vec![UNRESOLVED; LINKS].into_boxed_slice(),
+            touched: Vec::new(),
+            pan: false,
+            executable: [0; 64],
         }
     }
 }
@@ -269,38 +418,55 @@ impl Cache {
         (self.resident, mappings)
     }
 
-    // Switching TTBRs, ASIDs, exception levels or invalidating translations
-    // drops all virtual shortcuts. Compiled code is keyed by both virtual
-    // PC (ADR/branches) and physical page, rechecked before relinking.
+    fn banks(&mut self) -> impl Iterator<Item = &mut Tables> {
+        std::iter::once(self.tables.as_mut()).chain(self.suspended.as_deref_mut())
+    }
+
+    // EL0 and EL1 never share permission checks. A change to either TTBR
+    // (including ASID), TCR or SCTLR invalidates both banks. The trampoline
+    // loads the active base on entry, so published code needs no patching.
+    pub fn switch_el(&mut self) {
+        self.events.switches += 1;
+        let suspended = self.suspended.get_or_insert_with(Box::default);
+        std::mem::swap(&mut self.tables, suspended);
+
+        // PAC keys, generations and extension masks belong to the VP.
+        std::mem::swap(&mut self.tables.pointers, &mut suspended.pointers);
+        std::mem::swap(&mut self.tables.extensions, &mut suspended.extensions);
+    }
+
+    pub fn set_pan(&mut self, pan: bool) {
+        if self.tables.pan != pan {
+            self.events.pan += 1;
+            self.tables.pan = pan;
+            self.clear_data();
+        }
+    }
+
     pub fn flush(&mut self) {
         self.flushes += 1;
-        self.clear_data();
-        self.tables.fetch.fill(EMPTY);
-        self.tables.landings.fill([u64::MAX; LANDINGS]);
-
-        // Short kernel entries often touch very few slots. Avoid writing
-        // every link on privilege changes. Dense tables clear in bulk.
-        if self.touched.len() == SPARSE_LIMIT {
-            self.tables.links.fill(EMPTY);
-            self.tables.spill.fill(EMPTY);
-            self.tables.returns.fill(EMPTY);
-        } else {
-            for &index in &self.touched {
-                self.tables.unlink(index);
-            }
+        for bank in self.banks() {
+            bank.flush();
         }
-        self.touched.clear();
+    }
+
+    pub fn invalidate_va(&mut self, va: u64) {
+        self.events.tlbi_va += 1;
+        for bank in self.banks() {
+            bank.invalidate_va(va);
+        }
     }
 
     fn link(&mut self, slot: Slot) {
         let index = slot.tag as usize / 4 % LINKS;
         let old = self.tables.links[index];
+        self.tables.mark_code(slot.tag);
 
         // A collided slot is already tracked. Page invalidation can add
         // duplicates, but the list is bounded and clearing twice is safe.
         if old.tag == EMPTY.tag {
-            if self.touched.len() < SPARSE_LIMIT {
-                self.touched.push(index);
+            if self.tables.touched.len() < SPARSE_LIMIT {
+                self.tables.touched.push(index);
             }
         } else if old.tag != slot.tag {
             self.tables.spill[index % SPILL] = old;
@@ -312,15 +478,16 @@ impl Cache {
 
     pub fn remember_landing(&mut self, pc: u64, kind: u64) {
         if matches!(kind, 1 | 2) && pc & 3 == 0 {
+            self.tables.mark_code(pc);
             self.tables.landings[kind as usize - 1][pc as usize / 4 % LANDINGS] = pc;
         }
     }
 
     pub fn clear_data(&mut self) {
-        self.tables.load.fill([EMPTY; LINES]);
-        self.clear_stores();
+        self.tables.clear_data();
     }
 
+    #[cfg(test)]
     pub fn clear_stores(&mut self) {
         self.tables.store.fill([EMPTY; LINES]);
     }
@@ -330,13 +497,9 @@ impl Cache {
         let Some(code) = self.pages.remove(&page) else {
             return false;
         };
-        self.tables.landings.fill([u64::MAX; LANDINGS]);
-        // Every shortcut to an executable mapping is indexed by its VA.
-        // Unlink all aliases before the mappings drop. Keep unrelated links
-        // and data translations warm across self-modifying code and DMA.
-        for &pc in code.blocks.keys() {
-            self.tables.resolved[block_index(pc)].slot = EMPTY;
-            self.tables.unlink(pc as usize / 4);
+        // A physical write also revokes aliases in the suspended EL.
+        for bank in self.banks() {
+            bank.written(&code);
         }
         self.resident -= code.blocks.len();
         true
@@ -352,8 +515,11 @@ impl Cache {
             .collect();
         pages.sort_unstable();
 
+        self.events.reclaim += 1;
         self.flush();
-        self.tables.resolved.fill(UNRESOLVED);
+        for bank in self.banks() {
+            bank.resolved.fill(UNRESOLVED);
+        }
         for (_, page) in pages {
             if self.resident <= target {
                 break;
@@ -420,17 +586,11 @@ impl Cache {
         frame.zva_enabled = !user || mmu.sctlr & (1 << 14) != 0;
         let pc = frame.pc;
         ensure!(pc & 3 == 0, "unaligned PC {pc:#x}");
-        let index = pc as usize / 4;
-        let slot = self.tables.links[index % LINKS];
-        if slot.tag == pc {
-            return self.enter(frame, ram, mmu.board, fuel, slot.value as *const u8);
+        if let Some(code) = self.tables.linked(pc) {
+            return self.enter(frame, ram, mmu.board, fuel, code);
         }
 
-        let alternate = self.tables.spill[index % SPILL];
-        if alternate.tag == pc {
-            return self.enter(frame, ram, mmu.board, fuel, alternate.value as *const u8);
-        }
-
+        let slot = self.tables.links[pc as usize / 4 % LINKS];
         self.link_misses += 1;
         self.collisions += u64::from(slot.tag != EMPTY.tag);
         let pa = match self.tables.fetch(mmu, ram, pc, user) {
@@ -470,6 +630,9 @@ impl Cache {
         let code_page = self.pages.entry(page).or_insert_with(|| {
             // A writable alias might predate the first fetch on this page.
             self.tables.store.fill([EMPTY; LINES]);
+            if let Some(suspended) = &mut self.suspended {
+                suspended.store.fill([EMPTY; LINES]);
+            }
             CodePage::default()
         });
         code_page.last_used = self.compiled;
@@ -481,7 +644,8 @@ impl Cache {
             let limit = *self.block_limit.get_or_insert_with(configured_block_limit);
             let bytes = compile(ram, pc, offset, mmu.board.apple, limit)?;
             self.generated_bytes += bytes.len() as u64;
-            let code = code_page.publish(pc, &bytes, &mut self.tables)?;
+            let code =
+                code_page.publish(pc, &bytes, &mut self.tables, self.suspended.as_deref_mut())?;
             self.translation += start.elapsed();
             self.compiled += 1;
             self.resident += 1;
@@ -521,9 +685,45 @@ impl Cache {
         // SAFETY: the VP owns this cache, so no slot can be invalidated while
         // generated code runs. Only validated, page-local RAM accesses use
         // base directly. All other transfers exit before architectural effects.
-        let reason = unsafe {
-            let enter: Trampoline = std::mem::transmute(entry.as_ptr());
-            enter(frame, base, fuel, self.tables.as_ref(), code)
+        let enter: Trampoline = unsafe { std::mem::transmute(entry.as_ptr()) };
+        let run = |frame: &mut Frame, budget, code| {
+            enter(frame, base, budget, self.tables.as_ref(), code)
+        };
+        let reason = match &mut self.probe {
+            Some(Probe::Clock(at)) => {
+                *at = Instant::now();
+                run(frame, fuel, code)
+            }
+            Some(Probe::Instruction(index)) if *index < fuel => {
+                // Pick a uniform instruction in the original quantum. A
+                // short chain contributes only if it reaches that index.
+                // Fuel exhaustion refunds the entire unstarted block.
+                let reserve = fuel - *index;
+                let reason = run(frame, *index, code);
+                let block = frame.pc;
+                let skip = frame.remaining;
+                frame.remaining += reserve;
+
+                // A real link miss cannot match a live, aligned slot.
+                // Resume the suspended block with the original budget,
+                // without a dispatcher tick, interrupt check or new walk.
+                if reason == MISS
+                    && block & 3 == 0
+                    && let Some(target) = self.tables.linked(block)
+                {
+                    let budget = frame.remaining;
+                    let reason = run(frame, budget, target);
+                    let retired = budget - frame.remaining - u64::from(reason == SLOW);
+                    if retired > skip {
+                        let word = self.tables.sample_word(ram, board, block, target, skip);
+                        self.probe = Some(Probe::Hit { block, word });
+                    }
+                    reason
+                } else {
+                    reason
+                }
+            }
+            _ => run(frame, fuel, code),
         };
         Ok(if reason == SLOW {
             Stop::Assist(frame.instruction)
@@ -887,7 +1087,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     }
 
     // Linked blocks share a register layout, regardless of compilation order.
-    let regs = Allocation::system();
+    let shared = Allocation::system();
     let mut a = CodeAssembler::new(64)?;
     let mut miss = a.create_label();
     let mut suspend = a.create_label();
@@ -897,6 +1097,18 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     let cost = code.len() as i32 + i32::from(assist.is_some());
     a.sub(r8, cost)?;
     a.js(suspend)?;
+
+    // No outgoing branches inside a specialized region. Both the normal
+    // edge and every fault path restore the common link layout.
+    let regs = if !terminated && code.len() >= MIN_SPECIALIZE {
+        shared.specialize(code.iter().filter_map(|&(op, _)| match op {
+            Lowered::Scalar(inst) => Some(inst),
+            _ => None,
+        }))
+    } else {
+        shared
+    };
+    shared.switch(&mut a, &regs)?;
 
     let mut flags = None;
     let next = start.wrapping_add(code.len() as u64 * 4);
@@ -1017,7 +1229,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 let length = if vector.is_memory() {
                     memory_group(&mut a, &regs, &code[i..], fault)?
                 } else {
-                    neon::accumulate(&mut a, &code[i..])?
+                    neon::accumulate(&mut a, &regs, &code[i..])?
                 };
                 if length != 0 {
                     if length > 1 {
@@ -1074,6 +1286,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
         }
     }
 
+    regs.switch(&mut a, &shared)?;
     if let Some(raw) = assist {
         a.mov(dword_ptr(rcx + INSTRUCTION), raw)?;
         a.mov(rax, next)?;
@@ -1082,11 +1295,17 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
         chain(&mut a, Some(next), false, miss)?;
     }
 
-    for (mut label, pc, raw, refund) in slow {
-        a.set_label(&mut label)?;
-        a.mov(dword_ptr(rcx + INSTRUCTION), raw)?;
-        a.add(r8, refund)?;
-        a.mov(rax, pc)?;
+    if !slow.is_empty() {
+        let mut slow_exit = a.create_label();
+        for (mut label, pc, raw, refund) in slow {
+            a.set_label(&mut label)?;
+            a.mov(dword_ptr(rcx + INSTRUCTION), raw)?;
+            a.add(r8, refund)?;
+            a.mov(rax, pc)?;
+            a.jmp(slow_exit)?;
+        }
+        a.set_label(&mut slow_exit)?;
+        regs.switch(&mut a, &shared)?;
         exit(&mut a, SLOW)?;
     }
 
@@ -1104,6 +1323,183 @@ mod tests {
     use crate::system::{BASE, SIZE, Vp};
 
     const BRK: u32 = 0xd4200000;
+
+    #[test]
+    fn el_banks_isolate_permissions_and_revoke_shared_code() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let table = |cache: &Cache| cache.tables.load[0][0].tag;
+        vp.cache.fill(vp.mmu.board, BASE, BASE, Access::Read);
+        vp.cache.fill(vp.mmu.board, BASE, BASE, Access::Write);
+        vp.state(0);
+        assert_eq!(table(&vp.cache), EMPTY.tag);
+        vp.cache.fill(vp.mmu.board, BASE, BASE + PAGE, Access::Read);
+        ram.write_plain(0, &BRK).unwrap();
+        vp.cache.run(&mut vp.frame, &vp.mmu, &ram, true, 4).unwrap();
+        vp.cache.remember_landing(BASE, 1);
+        let code = vp.cache.tables.linked(BASE).unwrap();
+        vp.state(5);
+        assert_eq!(table(&vp.cache), BASE);
+        assert_eq!(vp.cache.tables.store[0][0].tag, EMPTY.tag);
+        assert!(vp.cache.tables.linked(BASE).is_none());
+        assert_eq!(vp.cache.tables.landings[0][0], u64::MAX);
+        vp.state(5 | super::super::PAN);
+        assert_eq!(table(&vp.cache), EMPTY.tag);
+        vp.state(0);
+        assert_eq!(vp.cache.tables.load[0][0].value, PAGE.wrapping_sub(BASE));
+        assert_eq!(vp.cache.tables.linked(BASE), Some(code));
+        assert_eq!(vp.cache.flushes, 0);
+        vp.state(5);
+        assert!(vp.cache.written(BASE));
+        vp.state(0);
+        assert!(vp.cache.tables.linked(BASE).is_none());
+        assert_eq!(vp.cache.tables.landings[0][0], u64::MAX);
+        assert_eq!(
+            vp.cache.tables.resolved[block_index(BASE)].slot.tag,
+            EMPTY.tag
+        );
+    }
+
+    #[test]
+    fn va_tlbi_revokes_all_slices_tags_and_els_but_keeps_other_pages() {
+        let ram = GuestMemory::allocate(4096);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.mmu.sctlr = 1;
+        let tagged = BASE | (0xab << 56);
+        let keep = BASE + 4 * PAGE;
+        for state in [0, 5] {
+            vp.state(state);
+            for i in 0..5 {
+                let va = BASE + i * PAGE;
+                vp.cache.fill(vp.mmu.board, va, va, Access::Read);
+                vp.cache
+                    .fill(vp.mmu.board, tagged + i * PAGE, va, Access::Read);
+                vp.cache.fill(vp.mmu.board, va, va, Access::Write);
+                vp.cache.tables.fetch[i as usize] = Slot { tag: va, value: va };
+            }
+            for pc in [BASE, BASE + LINKS as u64 * 4, keep + 4] {
+                vp.cache.link(Slot { tag: pc, value: 1 });
+            }
+            vp.cache.remember_landing(BASE, 1);
+            vp.cache.remember_landing(keep + 4, 2);
+        }
+        vp.frame.x[1] = (123 << 48) | ((BASE + 3 * PAGE) >> 12);
+        vp.sys(0xd5088321, &ram).unwrap(); // TLBI VAE1IS, X1
+        assert_eq!((vp.cache.events.tlbi_va, vp.cache.flushes), (1, 0));
+        for state in [0, 5] {
+            vp.state(state);
+            let bank = &vp.cache.tables;
+            for way in bank.load.iter().chain(&bank.store).chain([&bank.fetch]) {
+                assert!(way[..4].iter().all(|slot| slot.tag == EMPTY.tag));
+            }
+            assert_eq!(bank.fetch[4].tag, keep);
+            assert_eq!(bank.spill[0].tag, EMPTY.tag);
+            assert!(bank.linked(keep + 4).is_some());
+            assert_eq!(bank.landings[0][0], u64::MAX);
+            assert_eq!(bank.landings[1][1], keep + 4);
+        }
+        vp.frame.x[1] = 0;
+        vp.register(0xd5182001).unwrap(); // MSR TTBR0_EL1, X1
+        assert_eq!(vp.cache.events.unchanged_ttbr, 1);
+        assert!(vp.cache.tables.linked(keep + 4).is_some());
+        vp.frame.x[1] = 1 << 48;
+        vp.register(0xd5182001).unwrap();
+        assert_eq!((vp.cache.events.ttbr, vp.cache.flushes), (1, 1));
+        assert!(vp.cache.tables.linked(keep + 4).is_none());
+        vp.state(0);
+        assert!(vp.cache.tables.linked(keep + 4).is_none());
+    }
+
+    #[test]
+    fn block_split_and_range_tlbi_require_full_invalidation() {
+        let ram = GuestMemory::allocate(0x4000);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.mmu.sctlr = 1;
+        vp.mmu.tcr = 16;
+        vp.mmu.ttbr[0] = BASE;
+        ram.write_plain(0, &(BASE + PAGE + 3)).unwrap();
+        let pte = BASE | 0x401;
+        ram.write_plain(PAGE, &pte).unwrap();
+        let pa = vp.mmu.walk(&ram, PAGE, false, Access::Read).unwrap();
+        vp.cache.fill(vp.mmu.board, PAGE, pa, Access::Read);
+        ram.write_plain(PAGE, &0u64).unwrap();
+        vp.frame.x[0] = 8;
+        vp.sys(0xd50887e0, &ram).unwrap(); // VAALE1 within the former 1 GiB block
+        assert_eq!(vp.cache.tables.load[0][1].tag, EMPTY.tag);
+        vp.sys(0xd5088220, &ram).unwrap(); // range TLBI
+        assert_eq!((vp.cache.events.tlbi_full, vp.cache.flushes), (2, 2));
+    }
+
+    #[test]
+    fn local_pins_commit_before_assist_and_restore_the_link_layout() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mmu = Mmu::default();
+        let mut cache = Cache::default();
+        let mut frame = Frame {
+            pc: BASE,
+            ..Default::default()
+        };
+        // x12 is normally spilled. Alias the RHS, then fault mid-block.
+        frame.x[0] = 3;
+        frame.x[12] = 7;
+        frame.x[31] = 0x1234;
+        let load = 0xf940002du32; // ldr x13, [x1]
+        let limit = configured_block_limit();
+        for i in 0..limit {
+            let word = if i == 30 { load } else { 0x8b0c000c }; // add x12, x0, x12
+            ram.write_plain(i * 4, &word).unwrap();
+        }
+        ram.write_plain(4 * limit, &BRK).unwrap();
+        let stop = cache.run(&mut frame, &mmu, &ram, false, 128).unwrap();
+        assert!(matches!(stop, Stop::Assist(w) if w == load));
+        assert_eq!((frame.pc, frame.remaining), (BASE + 120, 97));
+        assert_eq!((frame.x[12], frame.x[0], frame.x[31]), (97, 3, 0x1234));
+        frame.pc = BASE;
+        frame.x[1] = BASE;
+        cache.fill(mmu.board, BASE, BASE, Access::Read);
+        cache.run(&mut frame, &mmu, &ram, false, 128).unwrap();
+        assert_eq!(
+            (frame.pc, frame.x[12], frame.x[0], frame.x[31]),
+            (BASE + 4 * limit, 97 + 3 * (limit - 1), 3, 0x1234)
+        );
+    }
+
+    #[test]
+    fn probes_sample_inside_links_without_changing_execution_or_fuel() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cache = Cache::default();
+        let mmu = Mmu::default();
+        let add = 0x91000400u32;
+        for (i, word) in [add, 0x14000001, add, add, BRK].iter().enumerate() {
+            ram.write_plain(i as u64 * 4, word).unwrap();
+        }
+        for index in 0..8 {
+            let mut frame = Frame {
+                pc: BASE,
+                ..Default::default()
+            };
+            cache.probe = Some(Probe::Instruction(index));
+            let stop = cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+            if index == 0 {
+                // Initial link miss ends this chain even with a probe armed.
+                assert!(matches!(stop, Stop::Dispatch));
+                assert_eq!((frame.pc, frame.remaining), (BASE + 8, 6));
+                cache.probe = None;
+                cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+                continue;
+            }
+            assert!(matches!(stop, Stop::Assist(BRK)));
+            assert_eq!((frame.pc, frame.remaining, frame.x[0]), (BASE + 16, 3, 3));
+            match cache.probe.take() {
+                Some(Probe::Hit { block, word }) if index < 4 => {
+                    assert_eq!(block, if index < 2 { BASE } else { BASE + 8 });
+                    assert_eq!(word, Some(if index == 1 { 0x14000001 } else { add }));
+                }
+                Some(Probe::Instruction(_)) if index >= 4 => {}
+                _ => panic!("unexpected instruction sample at {index}"),
+            }
+        }
+    }
 
     #[test]
     fn aliases_are_revoked_when_a_page_becomes_code() {
@@ -1194,9 +1590,9 @@ mod tests {
                     });
                 }
             }
-            assert_eq!(cache.touched.len(), count.min(SPARSE_LIMIT));
+            assert_eq!(cache.tables.touched.len(), count.min(SPARSE_LIMIT));
             cache.flush();
-            assert!(cache.touched.is_empty());
+            assert!(cache.tables.touched.is_empty());
 
             let slots = cache
                 .tables
@@ -1284,12 +1680,19 @@ mod tests {
             cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
 
             if index == 0 {
+                // Repacking in the other EL must relocate this suspended link.
+                cache.switch_el();
                 frame.pc = BASE + collision;
                 cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
             }
         }
 
         assert_eq!(cache.occupancy(), (PACK * 2 + 1, 3));
+        cache.switch_el();
+        frame.pc = BASE;
+        cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+        assert_eq!(frame.x[0], 1);
+        cache.switch_el();
         cache.flush(); // exercise relocated resolved entries, too
         for index in 0..PACK as u64 * 2 {
             frame.pc = BASE + index * 8;
@@ -1595,6 +1998,10 @@ mod tests {
         let mut reference = Vp::for_test(BASE, 0);
         let mut code = vec![
             0x6e221c00u32,
+            0x91000400, // add x0, x0, #1 between dependent vector operations
+            0x6f560400, // ushr v0.2d, v0.2d, #42
+            0x93c03801, // ror x1, x0, #14
+            0x4f6a5400, // shl v0.2d, v0.2d, #42
             0x4ea01c21,
             0x4e218400,
             0x6e208421,
@@ -1617,7 +2024,9 @@ mod tests {
         reference.frame.vectors = vp.frame.vectors;
         vp.frame.fp_enabled = true;
         for &word in &code {
-            reference.simd(word).unwrap();
+            if super::super::uses_fp(word) {
+                reference.simd(word).unwrap();
+            }
         }
         let stop = vp
             .cache
@@ -1625,6 +2034,7 @@ mod tests {
             .unwrap();
         assert!(matches!(stop, Stop::Assist(word) if word == load));
         assert_eq!(vp.frame.vectors, reference.frame.vectors);
+        assert_eq!((vp.frame.x[0], vp.frame.x[1]), (1, 1u64.rotate_right(14)));
         assert_eq!(vp.frame.pc, BASE + code.len() as u64 * 4);
         assert_eq!(vp.frame.remaining, 47 - code.len() as u64);
     }

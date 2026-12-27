@@ -141,17 +141,32 @@ pub(super) fn transfer(a: &mut CodeAssembler, rd: usize, mem: Memory, count: usi
 }
 
 // Cache up to five full-width accumulators in volatile Win64 registers.
-// Only non-faulting, in-place operations enter a run. Commit every dirty Q
-// before any memory check, branch, assist or other instruction. XMM0 is
+// Keep accumulators across non-faulting integer arithmetic, which uses
+// no XMM scratch. Commit every dirty Q before any possible exit. XMM0 is
 // reserved for the zero round key. No state survives a block boundary.
-pub(super) fn accumulate(a: &mut CodeAssembler, code: &[(Lowered, u32)]) -> Result<usize> {
+pub(super) fn accumulate(
+    a: &mut CodeAssembler,
+    regs: &Allocation,
+    code: &[(Lowered, u32)],
+) -> Result<usize> {
     use Vector::*;
     let host = [xmm1, xmm2, xmm3, xmm4, xmm5];
     let mut dirty = [None; 32];
     let mut count = 0;
     let mut consumed = 0;
     let mut zero_key = false;
-    while let Some(&(Lowered::Vector(mut op), word)) = code.get(consumed) {
+    while let Some(&(op, word)) = code.get(consumed) {
+        let mut op = match op {
+            Lowered::Vector(vector) => vector,
+            Lowered::Scalar(inst)
+                if matches!(inst.op, Op::Binary(_, _, false) | Op::Extract { .. }) =>
+            {
+                regs.scalar(a, inst)?;
+                consumed += 1;
+                continue;
+            }
+            _ => break,
+        };
         let rd = (word & 31) as usize;
         let rn = (word >> 5 & 31) as usize;
         let rm = (word >> 16 & 31) as usize;
@@ -164,6 +179,7 @@ pub(super) fn accumulate(a: &mut CodeAssembler, code: &[(Lowered, u32)]) -> Resu
         }
         let source = match op {
             AesRound(_) | Aes(0 | 1) => rn,
+            ShiftLeft(64..) | ShiftRight(64..) if rd == rn => rn,
             Xor | And | Or | Add | Sub if rd == rn => rm,
             Xor | And | Or | Add if rd == rm => rn,
             _ => break,
@@ -205,6 +221,8 @@ pub(super) fn accumulate(a: &mut CodeAssembler, code: &[(Lowered, u32)]) -> Resu
                     _ => unreachable!(),
                 }
             }
+            ShiftLeft(imm) => a.psllq(dst, imm - 64)?,
+            ShiftRight(imm) => a.psrlq(dst, 128 - imm)?,
             Xor => apply!(pxor),
             And => apply!(pand),
             Or => apply!(por),
