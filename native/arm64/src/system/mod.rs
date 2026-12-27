@@ -423,6 +423,8 @@ impl Vp {
         self.far = fault.va;
 
         let class = if fault.access == Access::Fetch {
+            // A same-EL abort doesn't necessarily switch cache banks.
+            self.cache.invalidate_va(fault.va);
             0x20
         } else {
             0x24
@@ -684,7 +686,7 @@ impl Vp {
                     .assist(word, ram, io, poll)
                     .with_context(|| format!("instruction {word:#010x}"))?;
                 if let (Some(timing), Some(profile)) = (assist_timing, &mut profile) {
-                    profile.finish_assist(timing);
+                    profile.finish_assist(timing, self);
                 }
                 let mask_changed = self.pstate & (IRQ | FIQ) != old_mask;
                 if word == WFI || mask_changed || self.mmio != prev_mmio {
@@ -749,7 +751,9 @@ impl Vp {
 
         match w {
             _ if w & 0xffdffc1f == 0xd61f0000 => {
-                self.branch_type(w, ram)?;
+                if !self.branch_type(w, ram)? {
+                    return Ok(false);
+                }
                 let target = self.read(w >> 5 & 31);
                 if w & (1 << 21) != 0 {
                     self.write(30, self.frame.pc.wrapping_add(4));
@@ -758,8 +762,8 @@ impl Vp {
                 return Ok(false);
             }
             _ if pauth::matches(w) => {
-                if w & 0xfedff800 == 0xd61f0800 {
-                    self.branch_type(w, ram)?;
+                if w & 0xfedff800 == 0xd61f0800 && !self.branch_type(w, ram)? {
+                    return Ok(false);
                 }
                 if self.pauth(w)? {
                     return Ok(false);

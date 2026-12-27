@@ -1,7 +1,7 @@
 //! Branch Target Identification for the VMApple VP. Validate landing pads
 //! before taking a cached link. BTYPE survives exceptions via SPSR_EL1.
 use super::{Access, BTYPE, Fault, Vp};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use guestmem::GuestMemory;
 
 fn allowed(word: u32, kind: u64, strict: bool) -> bool {
@@ -15,9 +15,11 @@ fn allowed(word: u32, kind: u64, strict: bool) -> bool {
 }
 
 impl Vp {
-    pub(super) fn branch_type(&mut self, w: u32, ram: &GuestMemory) -> Result<()> {
+    // As with landing(), false means the guest took an exception. The
+    // caller must leave LR and the exception PC untouched in that case.
+    pub(super) fn branch_type(&mut self, w: u32, ram: &GuestMemory) -> Result<bool> {
         if !self.mmu.board.apple {
-            return Ok(());
+            return Ok(true);
         }
         let kind = if w & (1 << 21) != 0 {
             2
@@ -30,11 +32,15 @@ impl Vp {
             match mapping {
                 Ok((_, true)) => 3,
                 Ok((_, false)) => 1,
-                Err(_) => bail!("invalid branch source"),
+                Err(fault) => {
+                    self.cache.events.branch_faults += 1;
+                    self.abort(fault)?;
+                    return Ok(false);
+                }
             }
         };
         self.pstate = (self.pstate & !BTYPE) | (kind << 10);
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn landing(&mut self, ram: &GuestMemory) -> Result<bool> {
@@ -79,6 +85,46 @@ mod tests {
             assert!(allowed(0xd50324df, kind, false));
             assert!(!allowed(0xd503201f, kind, false));
         }
+    }
+
+    #[test]
+    fn revoked_authenticated_branch_source_faults_before_side_effects() {
+        use crate::system::{Board, Stop};
+
+        let pc = 0x101487724u64;
+        let word = 0xd71f0890u32; // braa x4, x16
+        let board = Board::apple(1 << 20);
+        let ram = GuestMemory::allocate(board.allocation());
+        let mut vp = Vp::for_test(pc, 0);
+        vp.vbar = 0x8000;
+        vp.mmu.board = board;
+        vp.mmu.sctlr = 1;
+        vp.mmu.tcr = 28 | (2 << 14);
+        vp.mmu.ttbr[0] = board.base;
+        let leaf = 0x4000 + ((pc >> 14) & 2047) * 8;
+        ram.write_plain((pc >> 25) * 8, &(board.base + 0x4003))
+            .unwrap();
+        ram.write_plain(leaf, &(board.base + 0x104c3)).unwrap();
+        ram.write_plain(0x10000 + (pc & 0x3fff), &word).unwrap();
+        vp.state(0);
+        vp.frame.x[30] = 0x1234;
+        let run = |vp: &mut Vp| {
+            vp.cache
+                .run(&mut vp.frame, &vp.mmu, &ram, true, 64)
+                .unwrap()
+        };
+        assert!(matches!(run(&mut vp), Stop::Assist(w) if w == word));
+
+        vp.state(5);
+        ram.write_plain(leaf, &0u64).unwrap();
+        vp.state(0);
+        assert!(matches!(run(&mut vp), Stop::Fault(f) if f.va == pc && f.access == Access::Fetch));
+
+        // Also cover a failed walk inside an already dispatched assist.
+        assert!(!vp.branch_type(word, &ram).unwrap());
+        assert_eq!((vp.far, vp.elr, vp.esr), (pc, pc, 0x82000007));
+        assert_eq!((vp.frame.pc, vp.frame.x[30]), (0x8400, 0x1234));
+        assert_eq!(vp.spsr & BTYPE, 0);
     }
 
     #[test]

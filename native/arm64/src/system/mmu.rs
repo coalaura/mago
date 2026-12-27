@@ -29,6 +29,13 @@ impl Fault {
     }
 }
 
+// Conservative upper bounds for block and contiguous translations.
+const REGION_SHIFTS: [u64; 4] = [21, 25, 30, 34];
+
+fn region_bit(va: u64, shift: u64) -> u64 {
+    1 << ((va >> shift) & 63)
+}
+
 #[derive(Default)]
 pub struct Mmu {
     pub board: Board,
@@ -36,19 +43,33 @@ pub struct Mmu {
     pub sctlr: u64,
     pub tcr: u64,
     pub ttbr: [u64; 2],
-    pub(super) wide_regions: Cell<u64>,
+    pub(super) wide_regions: Cell<[u64; REGION_SHIFTS.len()]>,
 }
 
 impl Mmu {
-    // One bit per hashed 16 GiB region (the largest possible group of
-    // contiguous L1 blocks). Never narrow an invalidation based on a new
-    // descriptor: a cached translation may predate a block split.
-    fn region_bit(va: u64) -> u64 {
-        1 << ((va >> 34) & 63)
+    // Remember the old mapping even if the guest has already split it.
+    // Avoid treating a 2 MiB block as a reason to flush an entire 16 GiB
+    // region. Hash collisions can only force extra full invalidations.
+    fn record_wide(&self, va: u64, span: u64, contiguous: bool) {
+        let class = match (span, contiguous) {
+            (12 | 14, true) | (21, false) => 0, // contiguous pages or 2 MiB
+            (21, true) | (25, false) => 1,      // 32 MiB
+            (25, true) | (30, false) => 2,      // 1 GiB
+            _ => 3,                             // up to 16 GiB for contiguous L1 blocks
+        };
+        let mut regions = self.wide_regions.get();
+        regions[class] |= region_bit(va, REGION_SHIFTS[class]);
+        self.wide_regions.set(regions);
     }
 
     pub fn narrow_tlbi(&self, va: u64) -> bool {
-        self.sctlr & 1 != 0 && self.wide_regions.get() & Self::region_bit(va) == 0
+        self.sctlr & 1 != 0
+            && self
+                .wide_regions
+                .get()
+                .into_iter()
+                .zip(REGION_SHIFTS)
+                .all(|(bits, shift)| bits & region_bit(va, shift) == 0)
     }
 
     pub fn walk(
@@ -149,9 +170,9 @@ impl Mmu {
                 return Err(fault(12 + level));
             }
 
-            if level < 3 || pte & (1 << 52) != 0 {
-                let regions = self.wide_regions.get() | Self::region_bit(va);
-                self.wide_regions.set(regions);
+            let contiguous = pte & (1 << 52) != 0;
+            if level < 3 || contiguous {
+                self.record_wide(va, span, contiguous);
             }
 
             let offset = (1u64 << span) - 1;
@@ -165,6 +186,30 @@ impl Mmu {
 mod tests {
     use super::*;
     use crate::system::BASE;
+
+    #[test]
+    fn wide_tlbi_filter_covers_the_entire_old_group() {
+        let mmu = Mmu {
+            sctlr: 1,
+            ..Default::default()
+        };
+        for (span, contiguous, size) in [
+            (12, true, 16),
+            (14, true, 21),
+            (21, false, 21),
+            (21, true, 25),
+            (25, false, 25),
+            (25, true, 30),
+            (30, false, 30),
+            (30, true, 34),
+        ] {
+            mmu.wide_regions.set(Default::default());
+            let base = 1u64 << 38;
+            mmu.record_wide(base + (1 << size) - 1, span, contiguous);
+            assert!(!mmu.narrow_tlbi(base));
+            assert!(mmu.narrow_tlbi(base + (1 << size.max(21))));
+        }
+    }
 
     #[test]
     fn four_level_walk_and_permissions() {

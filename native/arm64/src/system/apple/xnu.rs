@@ -214,6 +214,7 @@ fn restore_bank(mut data: Vec<u8>) -> Result<Vec<u8>> {
 struct BootIdentity {
     hash: [u8; BOOT_HASH_SIZE],
     security_domain: u32,
+    chip_epoch: u32,
 }
 
 impl BootIdentity {
@@ -224,16 +225,21 @@ impl BootIdentity {
             .context("reading boot manifest hash")?;
         ensure!(hash != [0; BOOT_HASH_SIZE], "empty boot manifest hash");
 
-        let mut domain = [0; 4];
-        input
-            .read_exact(&mut domain)
-            .context("reading boot security domain")?;
-        let security_domain = u32::from_le_bytes(domain);
+        let mut read_word = || -> std::io::Result<u32> {
+            let mut bytes = [0; 4];
+            input.read_exact(&mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
+        };
+        let security_domain = read_word().context("reading boot security domain")?;
         ensure!(security_domain != 0, "empty boot security domain");
+
+        let chip_epoch = read_word().context("reading boot chip epoch")?;
+        ensure!((1..=255).contains(&chip_epoch), "invalid boot chip epoch");
 
         Ok(Self {
             hash,
             security_domain,
+            chip_epoch,
         })
     }
 
@@ -250,11 +256,16 @@ impl BootIdentity {
         );
         field.copy_from_slice(&self.hash);
 
-        ensure!(
-            !chosen.props.iter().any(|(key, _)| key == "security-domain"),
-            "unexpected security domain in restore template"
-        );
-        chosen.set("security-domain", self.security_domain.to_le_bytes());
+        for (name, value) in [
+            ("security-domain", self.security_domain),
+            ("chip-epoch", self.chip_epoch),
+        ] {
+            ensure!(
+                !chosen.props.iter().any(|(key, _)| key == name),
+                "unexpected {name} in restore template"
+            );
+            chosen.set(name, value.to_le_bytes());
+        }
         Ok(())
     }
 }
@@ -639,8 +650,8 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
     )?;
     if verbose && let Some(identity) = identity {
         eprintln!(
-            "VMApple | system ticket digest supplied to XNU (SHA-384), /chosen/security-domain={:#x}",
-            identity.security_domain
+            "VMApple | system ticket digest supplied to XNU (SHA-384), /chosen/security-domain={:#x}, /chosen/chip-epoch={:#x}",
+            identity.security_domain, identity.chip_epoch
         );
     }
 
@@ -785,11 +796,19 @@ mod tests {
     #[test]
     fn install_reads_exactly_one_boot_identity() {
         let hash: [u8; BOOT_HASH_SIZE] = std::array::from_fn(|index| index as u8);
-        let mut pipe = Read::chain(hash.as_slice(), &[4, 3, 2, 1, 0xfe][..]);
+        let mut pipe = Read::chain(hash.as_slice(), &[4, 3, 2, 1, 2, 0, 0, 0, 0xfe][..]);
         let identity = BootIdentity::read(&mut pipe).unwrap();
         assert_eq!(identity.hash, hash);
         assert_eq!(identity.security_domain, 0x0102_0304);
+        assert_eq!(identity.chip_epoch, 2);
 
+        for bad in [
+            &[1, 0, 0, 0][..],
+            &[1, 0, 0, 0, 0, 0, 0, 0],
+            &[1, 0, 0, 0, 0, 1, 0, 0],
+        ] {
+            assert!(BootIdentity::read(Read::chain(hash.as_slice(), bad)).is_err());
+        }
         let mut next = [0];
         pipe.read_exact(&mut next).unwrap();
         assert_eq!(next, [0xfe]);
@@ -806,6 +825,7 @@ mod tests {
         let identity = BootIdentity {
             hash,
             security_domain: 1,
+            chip_epoch: 2,
         };
         let empty = [0; BOOT_HASH_SIZE];
         let base = super::super::Board::apple(RAM).base;
@@ -828,27 +848,28 @@ mod tests {
         assert!(build(&[&[1; BOOT_HASH_SIZE]], Some(&identity)).is_err());
         assert!(build(&[&empty, &empty], Some(&identity)).is_err());
 
-        let mut conflict = restore_template();
-        let chosen = conflict.child("chosen").unwrap();
-        chosen.set("boot-manifest-hash", empty);
-        chosen.set("security-domain", 2u32.to_le_bytes());
-        let mut bytes = Vec::new();
-        conflict.encode(&mut bytes);
-        assert!(device_tree(&bytes, base, 42, nvram_bank(), Some(&identity)).is_err());
-
+        for name in ["security-domain", "chip-epoch"] {
+            let mut conflict = restore_template();
+            let chosen = conflict.child("chosen").unwrap();
+            chosen.set("boot-manifest-hash", empty);
+            chosen.set(name, 2u32.to_le_bytes());
+            let mut bytes = Vec::new();
+            conflict.encode(&mut bytes);
+            assert!(device_tree(&bytes, base, 42, nvram_bank(), Some(&identity)).is_err());
+        }
         for boot in [None, Some(&identity)] {
             let bytes = build(&[&empty], boot).unwrap();
             let mut tree = Node::parse(&mut bytes.as_slice(), 0).unwrap();
             let chosen = tree.child("chosen").unwrap();
             let expected = boot.map_or(&empty, |id| &id.hash);
-            let domain = chosen
-                .props
-                .iter()
-                .find(|(key, _)| key == "security-domain");
-            assert_eq!(
-                domain.map(|(_, bytes)| bytes.as_slice()),
-                boot.map(|_| &[1, 0, 0, 0][..])
-            );
+            for (name, value) in [("security-domain", 1u32), ("chip-epoch", 2)] {
+                let prop = chosen.props.iter().find(|(key, _)| key == name);
+                let expected = value.to_le_bytes();
+                assert_eq!(
+                    prop.map(|(_, bytes)| bytes.as_slice()),
+                    boot.map(|_| expected.as_slice())
+                );
+            }
             assert!(chosen.props.iter().any(|(key, value)| {
                 key == "boot-manifest-hash" && value.as_slice() == expected
             }));

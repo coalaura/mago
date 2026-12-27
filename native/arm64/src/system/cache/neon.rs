@@ -30,6 +30,16 @@ pub(super) enum Vector {
     Reverse(u32),
     Aes(u32),
     AesRound(bool),
+    Insert {
+        size: u32,
+        offset: u32,
+    },
+    MoveLane {
+        size: u32,
+        offset: u32,
+        signed: bool,
+    },
+    Duplicate(u32),
     Fmov,
     Zero,
     ByteReduction(bool),
@@ -39,8 +49,8 @@ pub(super) enum Vector {
     Rounds(bool),
 }
 
-// Fast paths cover full Q writes. Narrowing, saturation, rounding, FP
-// exceptions and unrecognized encodings stay with the existing assists.
+// Narrowing, saturation, rounding, FP exceptions and unrecognized
+// encodings stay with the existing assists.
 pub(super) fn decode(w: u32) -> Option<Vector> {
     use Vector::*;
 
@@ -49,6 +59,34 @@ pub(super) fn decode(w: u32) -> Option<Vector> {
         0x6e31a800 => return Some(ByteReduction(true)),
         0x6e30a800 => return Some(ByteReduction(false)),
         _ => {}
+    }
+
+    // In a copy immediate the lowest set bit gives the element width.
+    // The remaining upper bits select the lane, including the upper D.
+    let imm5 = w >> 16 & 31;
+    if imm5 & 15 != 0 {
+        let q = w & (1 << 30) != 0;
+        let size = 1 << imm5.trailing_zeros();
+        let offset = (imm5 >> 1) & !(size - 1);
+        match w & 0xbfe0fc00 {
+            0x0e001c00 if q => return Some(Insert { size, offset }),
+            0x0e003c00 if q == (size == 8) => {
+                return Some(MoveLane {
+                    size,
+                    offset,
+                    signed: false,
+                });
+            }
+            0x0e002c00 if size < (if q { 8 } else { 4 }) => {
+                return Some(MoveLane {
+                    size,
+                    offset,
+                    signed: true,
+                });
+            }
+            0x0e000c00 if imm5 == size && (q || size < 8) => return Some(Duplicate(size)),
+            _ => {}
+        }
     }
 
     let imm = w >> 16 & 127;
@@ -140,17 +178,17 @@ pub(super) fn transfer(a: &mut CodeAssembler, rd: usize, mem: Memory, count: usi
     Ok(())
 }
 
-// Cache up to five full-width accumulators in volatile Win64 registers.
-// Keep accumulators across non-faulting integer arithmetic, which uses
-// no XMM scratch. Commit every dirty Q before any possible exit. XMM0 is
-// reserved for the zero round key. No state survives a block boundary.
+// Keep Q results in volatile Win64 registers until the next potential exit.
+// XMM0 is available as a sixth pin unless it holds the AES zero key. Scalar
+// arithmetic here cannot fault or use XMM scratch. Memory and all unhandled
+// instructions see a fully committed frame.
 pub(super) fn accumulate(
     a: &mut CodeAssembler,
     regs: &Allocation,
     code: &[(Lowered, u32)],
 ) -> Result<usize> {
     use Vector::*;
-    let host = [xmm1, xmm2, xmm3, xmm4, xmm5];
+    let host = [xmm1, xmm2, xmm3, xmm4, xmm5, xmm0];
     let mut dirty = [None; 32];
     let mut count = 0;
     let mut consumed = 0;
@@ -177,32 +215,58 @@ pub(super) fn accumulate(
             op = fused;
             length = 2;
         }
-        let source = match op {
-            AesRound(_) | Aes(0 | 1) => rn,
-            ShiftLeft(64..) | ShiftRight(64..) if rd == rn => rn,
-            Xor | And | Or | Add | Sub if rd == rn => rm,
-            Xor | And | Or | Add if rd == rm => rn,
+        // A scalar read of an available vector need not end the run.
+        if let Fmov = op
+            && word & 0x0001_0000 == 0
+            && let Some(src) = dirty[rn]
+        {
+            if word >> 31 != 0 {
+                a.movq(rax, src)?;
+            } else {
+                a.movd(eax, src)?;
+            }
+            regs.write(a, zero(rd), rax)?;
+            consumed += 1;
+            continue;
+        }
+
+        // Pick the left input before allocating the output. A full overwrite
+        // does not need a reload. Do not destroy a live right input on aliases.
+        let aes = matches!(op, AesRound(_) | Aes(0 | 1));
+        let (left, source) = match op {
+            AesRound(_) | Aes(0 | 1) if count < host.len() => (Some(rd), rn),
+            Duplicate(4) if word >> 30 != 0 => (None, rn),
+            ShiftLeft(64..) | ShiftRight(64..) => (Some(rn), rn),
+            Extract(_) if is_x86_feature_detected!("ssse3") && rd != rn => (Some(rm), rn),
+            Xor | And | Or | Add if rd == rm => (Some(rm), rn),
+            Xor | And | Or | Add | Sub if rd != rm || rd == rn => (Some(rn), rm),
             _ => break,
         };
         let dst = if let Some(reg) = dirty[rd] {
             reg
-        } else if count < host.len() {
+        } else if count < host.len() - usize::from(zero_key || aes) {
             let reg = host[count];
             count += 1;
-            dirty[rd] = Some(reg);
-            a.movdqa(reg, slot(rd))?;
             reg
         } else {
             break;
         };
+        if let Some(left) = left {
+            match dirty[left] {
+                Some(src) if src == dst => {}
+                Some(src) => a.movdqa(dst, src)?,
+                None => a.movdqa(dst, slot(left))?,
+            }
+        }
+        dirty[rd] = Some(dst);
         // Read the latest value even when an accumulator becomes another
         // lane's source or the key aliases the destination.
         macro_rules! apply {
-            ($ins:ident) => {
+            ($ins:ident $(, $imm:expr)?) => {
                 if let Some(src) = dirty[source] {
-                    a.$ins(dst, src)?;
+                    a.$ins(dst, src $(, $imm)?)?;
                 } else {
-                    a.$ins(dst, slot(source))?;
+                    a.$ins(dst, slot(source) $(, $imm)?)?;
                 }
             };
         }
@@ -221,6 +285,12 @@ pub(super) fn accumulate(
                     _ => unreachable!(),
                 }
             }
+            Duplicate(4) => {
+                regs.read(a, rax, zero(rn))?;
+                a.movd(dst, eax)?;
+                a.pshufd(dst, dst, 0u32)?;
+            }
+            Extract(bytes) => apply!(palignr, bytes),
             ShiftLeft(imm) => a.psllq(dst, imm - 64)?,
             ShiftRight(imm) => a.psrlq(dst, 128 - imm)?,
             Xor => apply!(pxor),
@@ -367,6 +437,59 @@ impl Vector {
                 a.por(xmm0, xmm1)?;
             }
             Zero => a.pxor(xmm0, xmm0)?,
+            Insert { size, offset } => {
+                // A scalar store preserves the other lanes, even for INS from ZR.
+                regs.read(a, rax, zero(rn))?;
+                let lane = rcx + (offset_of!(Frame, vectors) + 16 * rd + offset as usize) as i32;
+                match size {
+                    1 => a.mov(byte_ptr(lane), al)?,
+                    2 => a.mov(word_ptr(lane), ax)?,
+                    4 => a.mov(dword_ptr(lane), eax)?,
+                    8 => a.mov(qword_ptr(lane), rax)?,
+                    _ => unreachable!(),
+                }
+                return Ok(());
+            }
+            MoveLane {
+                size,
+                offset,
+                signed,
+            } => {
+                let lane = rcx + (offset_of!(Frame, vectors) + 16 * rn + offset as usize) as i32;
+                match (size, signed, w >> 30 != 0) {
+                    (1, false, _) => a.movzx(eax, byte_ptr(lane))?,
+                    (2, false, _) => a.movzx(eax, word_ptr(lane))?,
+                    (4, false, _) => a.mov(eax, dword_ptr(lane))?,
+                    (8, false, _) => a.mov(rax, qword_ptr(lane))?,
+                    (1, true, false) => a.movsx(eax, byte_ptr(lane))?,
+                    (2, true, false) => a.movsx(eax, word_ptr(lane))?,
+                    (1, true, true) => a.movsx(rax, byte_ptr(lane))?,
+                    (2, true, true) => a.movsx(rax, word_ptr(lane))?,
+                    (4, true, true) => a.movsxd(rax, dword_ptr(lane))?,
+                    _ => unreachable!(),
+                }
+                regs.write(a, zero(rd), rax)?;
+                return Ok(());
+            }
+            Duplicate(size) => {
+                regs.read(a, rax, zero(rn))?;
+                if size == 8 {
+                    a.movq(xmm0, rax)?;
+                    a.punpcklqdq(xmm0, xmm0)?;
+                } else {
+                    a.movd(xmm0, eax)?;
+                    if size == 1 {
+                        a.punpcklbw(xmm0, xmm0)?;
+                    }
+                    if size <= 2 {
+                        a.punpcklwd(xmm0, xmm0)?;
+                    }
+                    a.pshufd(xmm0, xmm0, 0u32)?;
+                    if w >> 30 == 0 {
+                        a.movq(xmm0, xmm0)?;
+                    }
+                }
+            }
             Fmov => {
                 let wide = w >> 31 != 0;
                 if w & (1 << 16) == 0 {
@@ -505,6 +628,24 @@ mod tests {
         for i in 0..4 {
             words.extend([0x4e228420 | (i << 22), 0x6e228420 | (i << 22)]);
         }
+        for size in [1u32, 2, 4, 8] {
+            words.push(0x4e000c20 | size << 16);
+            if size < 8 {
+                words.push(0x0e000c20 | size << 16);
+            }
+            for lane in 0..16 / size {
+                let imm = ((lane * 2 + 1) * size) << 16;
+                words.push(0x4e001c20 | imm);
+                words.push(if size == 8 { 0x4e003c20 } else { 0x0e003c20 } | imm);
+                if size < 8 {
+                    words.push(0x4e002c20 | imm);
+                }
+                if size < 4 {
+                    words.push(0x0e002c20 | imm);
+                }
+            }
+        }
+        words.extend([0x4e1f1fe0, 0x4e080fe0, 0x0e043c3f, 0x4e042c3f]);
         for imm in [16, 31, 32, 63, 64, 87, 127] {
             words.extend([0x4f005420 | (imm << 16), 0x6f000420 | (imm << 16)]);
         }
@@ -547,7 +688,10 @@ mod tests {
                 pc += 8;
             }
         }
-        for op in [0x0e228420, 0x4f0f5420, 0x6f000420, 0x4cdf0840, 0x7d400020] {
+        for op in [
+            0x0e228420, 0x4f0f5420, 0x6f000420, 0x4cdf0840, 0x7d400020, 0x4e001c20, 0x4e101c20,
+            0x4e043c20, 0x0e083c20, 0x0e042c20, 0x4e082c20, 0x0e080c20, 0x4e030c20,
+        ] {
             assert!(super::decode(op).is_none());
         }
     }

@@ -1,4 +1,4 @@
-//! Firmware-side USB for VMApple. Read the device and nonce descriptors
+//! Firmware-side USB for VMApple. Read the device, serial and nonce descriptors
 //! from AVPBooter before starting the restore OS on the same virtual Mac.
 use super::{Board, Cache, PAGE};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +10,8 @@ enum Stage {
     #[default]
     Reset,
     Device,
-    Nonces,
+    Serial,
+    Nonces(u8),
     Complete,
 }
 
@@ -116,32 +117,22 @@ impl Dfu {
                         && data[8..10] == [0xac, 5],
                     "expected an Apple DFU device"
                 );
-                self.request
-                    .extend([8, 0, 0, 0, 0, 1, 128, 6, 1, 3, 9, 4, 255, 0]);
-                Stage::Nonces
+                // iSerialNumber identifies the string with the chip's security epoch.
+                ensure!(data[16] != 0, "missing DFU serial number");
+                self.request_string(data[16]);
+                Stage::Serial
             }
-            Stage::Nonces => {
-                ensure!(
-                    status == 1
-                        && endpoint == 0
-                        && data.len() >= 2
-                        && data[1] == 3
-                        && usize::from(data[0]) <= data.len()
-                        && data[0] >= 2
-                        && data[0].is_multiple_of(2),
-                    "invalid DFU string descriptor"
-                );
-                let chars: Vec<_> = data[2..data[0] as usize]
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect();
-                let text = String::from_utf16(&chars)?;
-                ensure!(
-                    text.is_ascii() && text.contains("NONC:"),
-                    "missing firmware AP nonce"
-                );
+            Stage::Serial => {
+                let serial = string_descriptor(status, endpoint, data)?;
+                let epoch = chip_epoch(&serial)?;
+                self.request_string(1);
+                Stage::Nonces(epoch)
+            }
+            Stage::Nonces(epoch) => {
+                let text = string_descriptor(status, endpoint, data)?;
+                ensure!(text.contains("NONC:"), "missing firmware AP nonce");
                 self.descriptor
-                    .set(text)
+                    .set(format!("SCEP:{epoch:02X} {text}"))
                     .map_err(|_| anyhow::anyhow!("duplicate nonce descriptor"))?;
                 Stage::Complete
             }
@@ -149,6 +140,45 @@ impl Dfu {
         };
         Ok(())
     }
+
+    fn request_string(&mut self, index: u8) {
+        self.request
+            .extend([8, 0, 0, 0, 0, 1, 128, 6, index, 3, 9, 4, 255, 0]);
+    }
+}
+
+fn chip_epoch(serial: &str) -> Result<u8> {
+    let mut epochs = serial
+        .split_ascii_whitespace()
+        .filter_map(|field| field.strip_prefix("SCEP:"));
+    let field = epochs.next().context("missing DFU chip epoch")?;
+    ensure!(
+        epochs.next().is_none() && field.len() == 2 && field.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid DFU chip epoch"
+    );
+    let epoch = u8::from_str_radix(field, 16)?;
+    ensure!(epoch != 0, "empty DFU chip epoch");
+    Ok(epoch)
+}
+
+fn string_descriptor(status: u8, endpoint: u8, data: &[u8]) -> Result<String> {
+    ensure!(
+        status == 1
+            && endpoint == 0
+            && data.len() >= 2
+            && data[1] == 3
+            && usize::from(data[0]) <= data.len()
+            && data[0] >= 2
+            && data[0].is_multiple_of(2),
+        "invalid DFU string descriptor"
+    );
+    let chars: Vec<_> = data[2..data[0] as usize]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let text = String::from_utf16(&chars)?;
+    ensure!(text.is_ascii(), "non-ASCII DFU string");
+    Ok(text)
 }
 
 fn transfer(
@@ -211,16 +241,34 @@ mod tests {
         device[..4].copy_from_slice(&[1, 0, 18, 1]);
         assert!(dfu.response(&device).is_err());
         device[10..12].copy_from_slice(&[0xac, 5]);
+        assert!(dfu.response(&device).is_err());
+        device[18] = 4;
         dfu.response(&device).unwrap();
+        assert_eq!(&dfu.request[6..], &[128, 6, 4, 3, 9, 4, 255, 0]);
+        dfu.request.clear();
+        let string = |text: &str| {
+            let mut bytes = vec![1, 0, 0, 3];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes[2] = (bytes.len() - 2) as u8;
+            bytes
+        };
+        for bad in [
+            "SDOM:01",
+            "SCEP:00",
+            "SCEP:+1",
+            "SCEP:FFF",
+            "SCEP:01 SCEP:02",
+        ] {
+            assert!(dfu.response(&string(bad)).is_err());
+        }
+        dfu.response(&string("SDOM:01 SCEP:0A BDID:20")).unwrap();
         assert_eq!(&dfu.request[6..], &[128, 6, 1, 3, 9, 4, 255, 0]);
         assert!(dfu.response(&[1, 0, 5, 3, 0, 0, 0]).is_err());
         assert!(dfu.response(&[1, 0, 20, 3]).is_err());
-        let mut bytes = vec![1, 0, 0, 3];
         let text = format!(" NONC:{} SNON:{}", "ab".repeat(32), "cd".repeat(20));
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        bytes[2] = (bytes.len() - 2) as u8;
+        let bytes = string(&text);
         dfu.response(&bytes).unwrap();
-        assert_eq!(dfu.descriptor.get(), Some(&text));
+        assert_eq!(dfu.descriptor.get(), Some(&format!("SCEP:0A {text}")));
         assert!(dfu.response(&bytes).is_err());
     }
 }

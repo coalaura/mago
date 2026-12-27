@@ -161,15 +161,15 @@ impl Allocation {
                 amount,
             } => {
                 self.read(a, r10, reg)?;
-                if bits == 32 && !signed {
-                    a.mov(r10d, r10d)?;
-                } else if bits < 64 {
-                    a.shl(r10, 64 - bits)?;
-                    if signed {
-                        a.sar(r10, 64 - bits)?;
-                    } else {
-                        a.shr(r10, 64 - bits)?;
-                    }
+                match (bits, signed) {
+                    (8, false) => a.movzx(r10d, r10b)?,
+                    (8, true) => a.movsx(r10, r10b)?,
+                    (16, false) => a.movzx(r10d, r10w)?,
+                    (16, true) => a.movsx(r10, r10w)?,
+                    (32, false) => a.mov(r10d, r10d)?,
+                    (32, true) => a.movsxd(r10, r10d)?,
+                    (64, _) => {}
+                    _ => unreachable!(),
                 }
                 if amount != 0 {
                     a.shl(r10, amount)?;
@@ -332,6 +332,21 @@ impl Allocation {
                 // the frame pointer until both operands have been consumed.
                 self.read(a, rax, rn)?;
                 self.read(a, r10, rm)?;
+                // BMI2 variable shifts mask the count like A64 and keep
+                // RCX available as the frame base throughout a decode loop.
+                if kind != 3 && is_x86_feature_detected!("bmi2") {
+                    // OpenVMM builds iced-x86 with no_vex. These fixed-register
+                    // encodings use (E/R)AX for input and output and R10(D)
+                    // for the count. VEX.W selects the operand width.
+                    let prefix = match kind {
+                        0 => 0x29, // SHLX
+                        1 => 0x2b, // SHRX
+                        2 => 0x2a, // SARX
+                        _ => unreachable!(),
+                    };
+                    a.db(&[0xc4, 0xe2, prefix | (u8::from(wide) << 7), 0xf7, 0xc0])?;
+                    return self.write(a, rd, rax);
+                }
                 a.xchg(rcx, r10)?;
                 match (kind, wide) {
                     (0, true) => a.shl(rax, cl)?,
@@ -474,6 +489,15 @@ impl Allocation {
         match mem.offset {
             Operand::Immediate(0) => {}
             Operand::Immediate(delta) => a.add(rax, delta as i32)?,
+            Operand::Extend {
+                reg,
+                bits: 64,
+                amount: amount @ 1..=3,
+                ..
+            } => {
+                self.read(a, r10, reg)?;
+                a.lea(rax, ptr(rax + r10 * (1i32 << amount)))?;
+            }
             index => {
                 self.operand(a, index, true)?;
                 a.add(rax, r10)?;

@@ -6,7 +6,7 @@ use guestmem::GuestMemory;
 impl Vp {
     fn flush_translations(&mut self) {
         self.cache.flush();
-        self.mmu.wide_regions.set(0);
+        self.mmu.wide_regions.set(Default::default());
     }
 
     pub(super) fn sys(&mut self, w: u32, ram: &GuestMemory) -> Result<()> {
@@ -34,9 +34,12 @@ impl Vp {
                 // VAE1, VAAE1, VALE1 and VAALE1 (local or IS). Other
                 // encodings, including ASID and range TLBI, stay global.
                 let va = self.read(w & 31) << 12;
-                if reg & !0x4c0 == 0xd5088320 && self.mmu.narrow_tlbi(va) {
+                let by_va = reg & !0x4c0 == 0xd5088320;
+                if by_va && self.mmu.narrow_tlbi(va) {
+                    self.cache.events.tlbi_va += 1;
                     self.cache.invalidate_va(va);
                 } else {
+                    self.cache.events.tlbi_wide += u64::from(by_va && self.mmu.sctlr & 1 != 0);
                     self.cache.events.tlbi_full += 1;
                     self.flush_translations();
                 }
@@ -129,6 +132,7 @@ impl Vp {
                 Reg::TTBR0_EL1 | Reg::TTBR1_EL1 => {
                     let ttbr = &mut self.mmu.ttbr[usize::from(reg == Reg::TTBR1_EL1)];
                     if *ttbr != value {
+                        self.cache.events.asid_only += u64::from((*ttbr ^ value) << 16 == 0);
                         *ttbr = value;
                         self.cache.events.ttbr += 1;
                         self.flush_translations();

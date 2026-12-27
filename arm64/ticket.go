@@ -37,6 +37,7 @@ const (
 // personalized tickets only live for this attempt.
 type firmwareNonces struct {
 	ap, sep []byte
+	epoch   uint32
 }
 
 // Apple Root CA: https://www.apple.com/appleca/AppleIncRootCertificate.cer
@@ -181,8 +182,8 @@ func (session *restoreSession) ticketRequest(recovery bool) (dict, error) {
 	return data, nil
 }
 
-// Install boots prefix the USB stream with the SHA-384 digest of the system
-// IM4M used for RootTicket and boot objects, then the little-endian domain.
+// Install boots prefix the USB stream with the system IM4M's SHA-384 digest,
+// followed by the security domain and AVPBooter's chip epoch as little-endian uint32s.
 func (session *restoreSession) bootIdentity() ([]byte, error) {
 	if session.media == nil {
 		return nil, nil
@@ -193,14 +194,23 @@ func (session *restoreSession) bootIdentity() ([]byte, error) {
 		return nil, err
 	}
 
+	if session.nonces.epoch == 0 || session.nonces.epoch > 255 {
+		return nil, errors.New("invalid VMApple chip epoch")
+	}
+
 	ticket, err := session.ticket(false)
 	if err != nil {
 		return nil, err
 	}
 
+	header := make([]byte, sha512.Size384, sha512.Size384+8)
 	hash := sha512.Sum384(ticket)
+	copy(header, hash[:])
 
-	return binary.LittleEndian.AppendUint32(hash[:], domain), nil
+	header = binary.LittleEndian.AppendUint32(header, domain)
+	header = binary.LittleEndian.AppendUint32(header, session.nonces.epoch)
+
+	return header, nil
 }
 
 func (session *restoreSession) ticket(recovery bool) ([]byte, error) {
@@ -266,6 +276,15 @@ func parseFirmwareNonces(descriptor string) (firmwareNonces, error) {
 		var dst *[]byte
 
 		switch key {
+		case "SCEP":
+			epoch, err := strconv.ParseUint(text, 16, 8)
+			if err != nil || len(text) != 2 || epoch == 0 || values.epoch != 0 {
+				return firmwareNonces{}, errors.New("invalid or duplicate DFU chip epoch")
+			}
+
+			values.epoch = uint32(epoch)
+
+			continue
 		case "NONC":
 			dst = &values.ap
 		case "SNON":
@@ -280,6 +299,10 @@ func parseFirmwareNonces(descriptor string) (firmwareNonces, error) {
 		}
 
 		*dst = data
+	}
+
+	if values.epoch == 0 {
+		return firmwareNonces{}, errors.New("missing DFU chip epoch")
 	}
 
 	if len(values.ap) != 32 || len(values.sep) != 20 {

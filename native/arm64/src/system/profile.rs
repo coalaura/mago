@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 8192;
 const TOP_COUNT: usize = 5;
+const TOP_PATHS: usize = 8;
 const RANKED_WIDTH: usize = "0xffffffffffffffff x8192, ".len();
+const PATH_WIDTH: usize = "0xffffffff untranslated/memory with reservation x8192 1000000ns, ".len();
+
+type AssistPath = (u32, &'static str, &'static str);
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -20,6 +24,19 @@ struct Sample {
     // Total and pre-JIT wall time, on the same warm dispatch.
     timing: Option<(Duration, Duration)>,
     assist_time: Duration,
+    path: &'static str,
+    outcome: &'static str,
+}
+
+// Snapshot counters only for sampled assists. A memory opcode alone cannot
+// distinguish device access from a translation refill or a guest fault.
+pub(super) struct AssistTiming {
+    start: Instant,
+    index: usize,
+    refills: [u64; 2],
+    faults: u64,
+    mmio: u64,
+    invalidations: u64,
 }
 
 pub(super) struct Profile {
@@ -95,7 +112,7 @@ impl Profile {
         vp: &mut Vp,
         stop: &Stop,
         start: Option<(Instant, u64)>,
-    ) -> Option<(Instant, usize)> {
+    ) -> Option<AssistTiming> {
         let interval = start.map(|(start, compiled)| (start, compiled, Instant::now()));
         if vp.entries.is_multiple_of(4096) && self.since.elapsed().as_secs() >= 15 {
             self.report(vp);
@@ -137,13 +154,42 @@ impl Profile {
             instructions,
             timing,
             assist_time: Duration::ZERO,
+            path: if vp.cache.guarded {
+                "guard"
+            } else {
+                "untranslated"
+            },
+            outcome: "other",
         })?;
 
-        assist.map(|_| (Instant::now(), index))
+        assist.map(|(_, word)| {
+            self.samples[index].outcome = assist_kind(word, vp);
+            AssistTiming {
+                index,
+                refills: vp.cache.refills,
+                faults: vp.faults,
+                mmio: vp.mmio,
+                invalidations: vp.invalidations,
+                start: Instant::now(),
+            }
+        })
     }
 
-    pub(super) fn finish_assist(&mut self, (start, index): (Instant, usize)) {
-        self.samples[index].assist_time = start.elapsed();
+    pub(super) fn finish_assist(&mut self, timing: AssistTiming, vp: &Vp) {
+        let elapsed = timing.start.elapsed();
+        let sample = &mut self.samples[timing.index];
+        sample.assist_time = elapsed;
+        sample.outcome = if vp.faults != timing.faults {
+            "fault"
+        } else if vp.mmio != timing.mmio {
+            "MMIO"
+        } else if vp.invalidations != timing.invalidations {
+            "code invalidated"
+        } else if vp.cache.refills != timing.refills {
+            "TLB refill"
+        } else {
+            sample.outcome
+        };
     }
 
     fn random(&mut self) -> u64 {
@@ -238,6 +284,14 @@ impl Profile {
                 events.tlbi_full - self.events.tlbi_full,
                 events.reclaim - self.events.reclaim,
             );
+            eprintln!(
+                "ARM64 | successful fetch walks {}, additional page relinks {}, ASID-only TTBR changes {}, wide VA fallbacks {}, branch source faults {}",
+                events.fetch_walks - self.events.fetch_walks,
+                events.page_relinks - self.events.page_relinks,
+                events.asid_only - self.events.asid_only,
+                events.tlbi_wide - self.events.tlbi_wide,
+                events.branch_faults - self.events.branch_faults,
+            );
             self.events = events;
             self.relinks = cache.relinks;
             self.collisions = cache.collisions;
@@ -267,6 +321,7 @@ impl Profile {
         let mut dispatch_times = Vec::with_capacity(self.samples.len());
         let mut assist_times = Vec::with_capacity(self.samples.len());
         let mut simd_cost = HashMap::new();
+        let mut paths = HashMap::new();
         let mut host = HashMap::new();
         let mut lookup = Duration::ZERO;
         let mut execution = Duration::ZERO;
@@ -290,6 +345,10 @@ impl Profile {
             if let Some((_, word)) = sample.assist {
                 let elapsed = sample.assist_time.as_nanos() as u64;
                 *cost.entry(u64::from(word)).or_default() += elapsed;
+                let key = (word, sample.path, sample.outcome);
+                let (ns, count) = paths.entry(key).or_insert((0u64, 0u64));
+                *ns += elapsed;
+                *count += 1;
                 if super::uses_fp(word) {
                     *simd_cost.entry(u64::from(word)).or_default() += elapsed;
                 }
@@ -331,6 +390,12 @@ impl Profile {
             "ARM64 | sampled assist opcodes by total host ns [{}]",
             ranked(cost)
         );
+        if !paths.is_empty() {
+            eprintln!(
+                "ARM64 | sampled assist paths by host ns [{}]",
+                ranked_paths(paths)
+            );
+        }
         if !simd_cost.is_empty() {
             eprintln!(
                 "ARM64 | sampled SIMD assists by total host ns [{}]",
@@ -344,6 +409,22 @@ impl Profile {
         self.counts = vp.breakdown;
         self.samples.clear();
         self.seen = 0;
+    }
+}
+
+fn assist_kind(word: u32, vp: &Vp) -> &'static str {
+    if super::uses_fp(word) && !vp.frame.fp_enabled {
+        "FP disabled"
+    } else if super::pauth::matches(word) {
+        "pointer auth"
+    } else if super::atomic::is_atomic(word) {
+        "atomic"
+    } else if word & 0x0a000000 != 0x08000000 {
+        "other"
+    } else if vp.frame.exclusive_size != 0 {
+        "memory with reservation"
+    } else {
+        "memory"
     }
 }
 
@@ -418,9 +499,46 @@ fn ranked(counts: HashMap<u64, u64>) -> String {
     result
 }
 
+fn ranked_paths(paths: HashMap<AssistPath, (u64, u64)>) -> String {
+    let mut rows: Vec<_> = paths.into_iter().collect();
+    rows.sort_unstable_by_key(|&(key, (ns, _))| (Reverse(ns), key));
+
+    let mut result = String::with_capacity(rows.len().min(TOP_PATHS) * PATH_WIDTH);
+    for ((word, path, outcome), (ns, count)) in rows.into_iter().take(TOP_PATHS) {
+        if !result.is_empty() {
+            result.push_str(", ");
+        }
+        write!(result, "{word:#010x} {path}/{outcome} x{count} {ns}ns").unwrap();
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_assists_separate_guards_from_device_and_refill_outcomes() {
+        use crate::system::BASE;
+        let mut vp = Vp::for_test(BASE, 0);
+        let mut profile = Profile::new();
+        vp.cache.guarded = true;
+        vp.frame.remaining = 1;
+        for outcome in ["MMIO", "TLB refill", "fault"] {
+            vp.entries = profile.next;
+            let start = profile.begin(&mut vp);
+            let stop = Stop::Assist(0x790002d3);
+            let timing = profile.observe(BASE, &mut vp, &stop, start).unwrap();
+            match outcome {
+                "MMIO" => vp.mmio += 1,
+                "TLB refill" => vp.cache.refills[1] += 1,
+                _ => vp.faults += 1,
+            }
+            profile.finish_assist(timing, &vp);
+            let sample = profile.samples.last().unwrap();
+            assert_eq!((sample.path, sample.outcome), ("guard", outcome));
+        }
+    }
 
     #[test]
     fn ranking_is_bounded_and_stable() {

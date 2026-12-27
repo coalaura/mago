@@ -336,16 +336,28 @@ func TestRestoreProbePipe(t *testing.T) {
 }
 
 func TestDFUTicket(t *testing.T) {
-	descriptor := " NONC:" + strings.Repeat("AB", 32) + " SNON:" + strings.Repeat("cd", 20) + " DCC:0:0:0"
+	nonceFields := " NONC:" + strings.Repeat("AB", 32) + " SNON:" + strings.Repeat("cd", 20) + " DCC:0:0:0"
+	descriptor := "SCEP:0A" + nonceFields
 
 	nonces, err := parseFirmwareNonces(descriptor)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	if nonces.epoch != 10 {
+		t.Fatalf("got DFU chip epoch %d, want 10", nonces.epoch)
+	}
+
 	invalid := []string{
 		"",
+		nonceFields,
+		descriptor + " SCEP:01",
+		"SCEP:00" + nonceFields,
+		"SCEP:A" + nonceFields,
+		"SCEP:100" + nonceFields,
+		"SCEP:xy" + nonceFields,
 		descriptor + descriptor,
+		descriptor + nonceFields,
 		strings.Replace(descriptor, "AB", "pq", 1),
 		strings.Replace(descriptor, "cd", "", 1),
 	}
@@ -397,7 +409,7 @@ func TestDFUTicket(t *testing.T) {
 }
 
 func TestBootSecurityDomain(t *testing.T) {
-	nonces := firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20)}
+	nonces := firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20), epoch: 2}
 	session, _ := testSigningSession(t, nonces)
 	session.systemTicket = []byte("cached IM4M")
 	session.media.erase["ApSecurityDomain"] = "0x12345678"
@@ -407,7 +419,10 @@ func TestBootSecurityDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(header) != sha512.Size384+4 || binary.LittleEndian.Uint32(header[sha512.Size384:]) != 0x12345678 {
+	hash := sha512.Sum384(session.systemTicket)
+	expected := append(hash[:], 0x78, 0x56, 0x34, 0x12, 2, 0, 0, 0)
+
+	if !bytes.Equal(header, expected) {
 		t.Fatalf("wrong boot identity: %x", header)
 	}
 
@@ -469,12 +484,12 @@ func TestRestoreBootManifest(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	})
 
-	nonces := firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20)}
+	nonces := firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20), epoch: 2}
 	session, _ := testSigningSession(t, nonces)
 	session.signing = &http.Client{Transport: transport}
 
 	hash := sha512.Sum384(tickets[0])
-	expected := append(hash[:], 1, 0, 0, 0)
+	expected := append(hash[:], 1, 0, 0, 0, 2, 0, 0, 0)
 
 	header, err = session.bootIdentity()
 	if err != nil || calls != 1 || !bytes.Equal(header, expected) {
