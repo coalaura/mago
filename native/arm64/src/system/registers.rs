@@ -23,6 +23,7 @@ impl Vp {
                 self.exclusive = None;
                 self.invalidations += u64::from(self.cache.written(pa));
                 ram.write_at(offset, &[0; 64])?;
+                self.cache.fill(self.mmu.board, va & !63, pa, Access::Write);
             }
             0xd5088000..=0xd5088fff if !self.user() => self.cache.flush(), // TLBI, one VP
             0xd5087800 | 0xd5087820 | 0xd5087840 | 0xd5087860 if !self.user() => {
@@ -91,6 +92,12 @@ impl Vp {
         );
 
         if write {
+            if matches!(reg, Reg::SCTLR | Reg::TCR_EL1)
+                || matches!(raw, 0xc108..=0xc10b | 0xc110..=0xc113)
+            {
+                self.cache.invalidate_pointers();
+            }
+
             match reg {
                 Reg::SCTLR => {
                     self.mmu.sctlr = value;
@@ -98,6 +105,7 @@ impl Vp {
                 }
                 Reg::TCR_EL1 => {
                     self.mmu.tcr = value;
+                    self.cache.set_extensions(value);
                     self.cache.flush();
                 }
                 Reg::TTBR0_EL1 | Reg::TTBR1_EL1 => {

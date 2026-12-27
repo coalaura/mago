@@ -1,11 +1,13 @@
 //! Modern VirtIO PCI transport on the VMApple root complex. Bus 0 only,
 //! one 64-bit BAR per endpoint, wired INTx, no host PCI access.
 use super::{
+    IoProfile,
     block::Disk,
     queue::{Dma, MAX_QUEUE, Queue},
 };
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use virt_support_gic::Distributor;
 
 pub(super) const ECAM: u64 = 0x4000_0000;
@@ -97,6 +99,15 @@ impl Bus {
             .context("missing boot disk")
     }
 
+    pub fn profile(&self) -> IoProfile {
+        let [aux, root, usb] = &self.functions;
+        IoProfile {
+            usb_time: usb.service_time,
+            disk_time: root.service_time + aux.service_time,
+            root_bytes: root.disk.as_ref().map_or(0, |disk| disk.written_bytes),
+        }
+    }
+
     pub fn flush(&self) -> Result<()> {
         for dev in &self.functions {
             if let Some(disk) = &dev.disk {
@@ -169,6 +180,7 @@ struct Function {
     disk: Option<Disk>,
     verbose: bool,
     usb: super::usb::Usb,
+    service_time: Duration,
 }
 
 impl Function {
@@ -188,6 +200,7 @@ impl Function {
             disk,
             verbose,
             usb: Default::default(),
+            service_time: Duration::ZERO,
         }
     }
 
@@ -370,6 +383,8 @@ impl Function {
     }
 
     fn service(&mut self, dma: &mut Dma<'_>) -> Result<()> {
+        let start = self.verbose.then(Instant::now);
+
         if let Some(disk) = &mut self.disk {
             self.pending |= self.queues[0].drain(dma, |dma, c| disk.request(dma, c).map(Some))?;
         } else {
@@ -385,6 +400,11 @@ impl Function {
                 Ok(Some(c.write(dma, &req)?))
             })?;
         }
+
+        if let Some(start) = start {
+            self.service_time += start.elapsed();
+        }
+
         Ok(())
     }
 }

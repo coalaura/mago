@@ -1,0 +1,308 @@
+//! Exact results of completed pointer instructions, private to this VP.
+//! Misses, including changes to just the authentication bits, go through
+//! the original instruction handler. Nothing here derives a new signature.
+
+use super::{Cache, Tables};
+use crate::emit::Allocation;
+use crate::jit::Frame;
+use crate::system::pauth;
+use anyhow::Result;
+use iced_x86::code_asm::*;
+use std::mem::offset_of;
+
+const SLOTS: usize = 16384;
+// The low three bits identify the operation, bit 3 selects EL0 or EL1.
+const GENERATION: u64 = 16;
+const USER: u64 = 8;
+const ENTRIES: i32 = offset_of!(Tables, pointers.entries) as i32;
+const STAMP: i32 = offset_of!(Tables, pointers.stamp) as i32;
+const _: () = assert!(size_of::<Entry>().is_power_of_two() && SLOTS.is_power_of_two());
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Entry {
+    input: u64,
+    modifier: u64,
+    stamp: u64,
+    result: u64,
+}
+
+#[repr(C)]
+pub(super) struct Results {
+    stamp: u64,
+    // A sized Box has one pointer, loaded by the generated code.
+    entries: Box<[Entry; SLOTS]>,
+}
+
+impl Default for Results {
+    fn default() -> Self {
+        Self {
+            stamp: GENERATION,
+            entries: vec![Entry::default(); SLOTS]
+                .try_into()
+                .expect("one pointer entry per slot"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Op {
+    kind: u32,
+    rd: usize,
+    rn: usize,
+    pub(super) returns: bool,
+}
+
+// Kinds 0..7 encode the key and sign/authenticate operation. Returns
+// authenticate LR with SP but only update PC. Leave BR/BLR to BTI handling.
+pub(super) fn decode(w: u32) -> Option<Op> {
+    let (kind, rd, rn, returns) = match w {
+        0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {
+            ((w >> 6 & 1) | (w >> 5 & 4), 30, 31, false)
+        }
+        0xd65f0bff | 0xd65f0fff => (4 | (w >> 10 & 1), 30, 31, true),
+        _ if w & 0xffffe000 == 0xdac10000 && w & 31 != 31 => (
+            w >> 10 & 7,
+            (w & 31) as usize,
+            (w >> 5 & 31) as usize,
+            false,
+        ),
+        _ => return None,
+    };
+
+    Some(Op {
+        kind,
+        rd,
+        rn,
+        returns,
+    })
+}
+
+pub(super) fn extensions(tcr: u64) -> [[u64; 2]; 2] {
+    std::array::from_fn(|data| {
+        std::array::from_fn(|upper| pauth::extension(tcr, upper as u64, data != 0).0)
+    })
+}
+
+// XPACI, XPACD and XPACLRI restore the sign extension selected by VA[55].
+pub(super) fn strip(a: &mut CodeAssembler, regs: &Allocation, w: u32) -> Result<()> {
+    let (rd, data) = if w == 0xd50320ff {
+        (30, 0)
+    } else {
+        ((w & 31) as usize, (w >> 10 & 1) as i32)
+    };
+    if rd == 31 {
+        return Ok(());
+    }
+
+    let base = offset_of!(Tables, extensions) as i32 + data * 16;
+    regs.read(a, rax, rd)?;
+    a.mov(r10, rax)?;
+    a.shr(r10, 55u32)?;
+    a.and(r10d, 1u32)?;
+    a.mov(r11, qword_ptr(r9 + r10 * 8 + base))?;
+    a.neg(r10)?;
+    a.xor(r10, rax)?;
+    a.and(r10, r11)?;
+    a.xor(rax, r10)?;
+    regs.write(a, rd, rax)
+}
+
+impl Cache {
+    pub fn set_extensions(&mut self, tcr: u64) {
+        self.tables.extensions = extensions(tcr);
+    }
+
+    // Key, diversifier, TCR and SCTLR writes end the block. On wrap,
+    // clear all entries before reusing a generation, preserving USER.
+    pub fn invalidate_pointers(&mut self) {
+        let table = &mut self.tables.pointers;
+        table.stamp = table.stamp.wrapping_add(GENERATION);
+        if table.stamp < GENERATION {
+            table.entries.fill(Entry::default());
+            table.stamp += GENERATION;
+        }
+    }
+
+    pub fn set_pointer_mode(&mut self, user: bool) {
+        let stamp = &mut self.tables.pointers.stamp;
+        *stamp = (*stamp & !USER) | if user { USER } else { 0 };
+    }
+
+    pub fn remember_pointer(&mut self, word: u32, frame: &Frame, result: u64) {
+        let Some(op) = decode(word) else { return };
+
+        let input = frame.x[op.rd];
+        let modifier = frame.x[op.rn];
+        let hash = (input as u32 >> 2) ^ modifier as u32 ^ op.salt();
+        let table = &mut self.tables.pointers;
+
+        table.entries[hash as usize % SLOTS] = Entry {
+            input,
+            modifier,
+            stamp: table.stamp + u64::from(op.kind),
+            result,
+        };
+    }
+}
+
+impl Op {
+    fn salt(self) -> u32 {
+        self.kind * 0x9e37
+    }
+
+    pub(super) fn emit(
+        self,
+        a: &mut CodeAssembler,
+        regs: &Allocation,
+        slow: CodeLabel,
+    ) -> Result<()> {
+        regs.read(a, rax, self.rd)?;
+        regs.read(a, r11, self.rn)?;
+
+        // Mirror remember_pointer's slot selection, then check the full inputs.
+        a.mov(r10d, eax)?;
+        a.shr(r10d, 2u32)?;
+        a.xor(r10d, r11d)?;
+        a.xor(r10d, self.salt())?;
+        a.and(r10d, (SLOTS - 1) as u32)?;
+        a.shl(r10d, size_of::<Entry>().ilog2())?;
+        a.add(r10, qword_ptr(r9 + ENTRIES))?;
+
+        a.cmp(qword_ptr(r10 + offset_of!(Entry, input) as i32), rax)?;
+        a.jne(slow)?;
+        a.cmp(qword_ptr(r10 + offset_of!(Entry, modifier) as i32), r11)?;
+        a.jne(slow)?;
+        a.mov(rax, qword_ptr(r9 + STAMP))?;
+        a.add(rax, self.kind as i32)?;
+        a.cmp(qword_ptr(r10 + offset_of!(Entry, stamp) as i32), rax)?;
+        a.jne(slow)?;
+
+        a.mov(rax, qword_ptr(r10 + offset_of!(Entry, result) as i32))?;
+        if !self.returns {
+            regs.write(a, self.rd, rax)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::system::{BASE, SIZE, Vp, cache::Stop};
+    use guestmem::GuestMemory;
+
+    const BRK: u32 = 0xd4200000;
+    const SIGN: u32 = 0xd503237f;
+    const RET: u32 = 0xd65f0fff;
+
+    fn run(cpu: &mut Vp, ram: &GuestMemory, offset: u64) -> u32 {
+        cpu.frame.pc = BASE + offset;
+        let user = cpu.user();
+        let stop = cpu.cache.run(&mut cpu.frame, &cpu.mmu, ram, user, 32);
+        match stop.unwrap() {
+            Stop::Assist(word) => word,
+            _ => panic!("missing assist"),
+        }
+    }
+
+    #[test]
+    fn signed_returns_check_the_entire_input_and_preserve_lr() {
+        let ram = GuestMemory::allocate(SIZE);
+        for (index, word) in [SIGN, RET, BRK].iter().enumerate() {
+            ram.write_plain(index as u64 * 4, word).unwrap();
+        }
+
+        let mut cpu = Vp::for_test(BASE, 0);
+        cpu.mmu.sctlr = 1 << 30;
+        cpu.frame.x[30] = BASE + 8;
+        cpu.frame.x[31] = 0x1234;
+
+        assert_eq!(run(&mut cpu, &ram, 0), SIGN);
+        assert_eq!(cpu.frame.remaining, 31);
+        cpu.pauth(SIGN).unwrap();
+        let signed = cpu.frame.x[30];
+
+        assert_eq!(run(&mut cpu, &ram, 4), RET);
+        assert!(cpu.pauth(RET).unwrap());
+        assert_eq!(cpu.frame.pc, BASE + 8);
+        assert_eq!(run(&mut cpu, &ram, 8), BRK);
+
+        cpu.frame.x[30] = BASE + 8;
+        assert_eq!(run(&mut cpu, &ram, 0), BRK);
+        assert_eq!((cpu.frame.x[30], cpu.frame.remaining), (signed, 29));
+
+        cpu.frame.x[30] ^= 1 << 50;
+        assert_eq!(run(&mut cpu, &ram, 4), RET);
+        cpu.pauth(RET).unwrap();
+        let failure = cpu.frame.pc;
+        assert_ne!(failure, BASE + 8);
+
+        cpu.frame.pc = BASE + 4;
+        let stop = cpu.cache.run(&mut cpu.frame, &cpu.mmu, &ram, false, 32);
+        assert!(matches!(stop.unwrap(), Stop::Dispatch));
+        assert_eq!(cpu.frame.pc, failure);
+
+        cpu.frame.x[30] = BASE + 8;
+        cpu.frame.x[31] ^= 1 << 32;
+        assert_eq!(run(&mut cpu, &ram, 0), SIGN);
+    }
+
+    #[test]
+    fn key_control_and_privilege_changes_cannot_reuse_stale_results() {
+        let mut cpu = Vp::for_test(BASE, 0);
+        let ram = GuestMemory::allocate(SIZE);
+        let auth = 0xdac11a30u32; // AUTDA x16,x17
+        ram.write_plain(0, &auth).unwrap();
+        ram.write_plain(4, &BRK).unwrap();
+        cpu.mmu.sctlr = 1 << 27;
+
+        for reg in [0xc110, 0xc111, 0xc102, 0xc080] {
+            cpu.frame.x[16] = BASE;
+            assert_eq!(run(&mut cpu, &ram, 0), auth);
+            cpu.pauth(auth).unwrap();
+            let result = cpu.frame.x[16];
+
+            cpu.frame.x[16] = BASE;
+            assert_eq!(run(&mut cpu, &ram, 0), BRK);
+            assert_eq!(cpu.frame.x[16], result);
+
+            cpu.frame.x[0] = 0;
+            cpu.register(0xd5000000 | (reg << 5)).unwrap();
+        }
+
+        cpu.frame.x[16] = BASE;
+        assert_eq!(run(&mut cpu, &ram, 0), auth);
+        cpu.pauth(auth).unwrap();
+        cpu.frame.x[16] = BASE;
+        cpu.state(0);
+        assert_eq!(run(&mut cpu, &ram, 0), auth);
+    }
+
+    #[test]
+    fn strip_tracks_tbi_and_both_address_ranges() {
+        let mut cpu = Vp::for_test(BASE, 0);
+        let ram = GuestMemory::allocate(SIZE);
+        let cases = [(0xdac143e8, 8), (0xdac147e8, 8), (0xd50320ff, 30)];
+
+        for (index, (word, reg)) in cases.into_iter().enumerate() {
+            let offset = index as u64 * 8;
+            ram.write_plain(offset, &word).unwrap();
+            ram.write_plain(offset + 4, &BRK).unwrap();
+
+            for bits in [0, 1 << 37, 1 << 38, 3 << 37, (3 << 37) | (3 << 51)] {
+                cpu.frame.x[0] = bits | 17 | (22 << 16);
+                cpu.register(0xd5182040).unwrap();
+
+                for pointer in [0x9a8b001122334455, 0xbc11001122334455] {
+                    cpu.frame.x[reg] = pointer;
+                    cpu.pauth(word).unwrap();
+                    let expected = cpu.frame.x[reg];
+
+                    cpu.frame.x[reg] = pointer;
+                    assert_eq!(run(&mut cpu, &ram, offset), BRK);
+                    assert_eq!(cpu.frame.x[reg], expected);
+                }
+            }
+        }
+    }
+}

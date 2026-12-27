@@ -20,6 +20,7 @@ pub struct Frame {
     pub fast_memory: u64,
     pub vectors: [u128; 32],
     pub fp_enabled: bool,
+    pub zva_enabled: bool,
 }
 
 pub const QUANTUM: u64 = 32_768;
@@ -119,8 +120,18 @@ pub(crate) fn branch(
             (Some(_), 1) => a.jne(to)?,
             (Some(Alu::Sub), 2) => a.jae(to)?,
             (Some(Alu::Sub), 3) => a.jb(to)?,
+            (Some(Alu::Add | Alu::And), 2) => a.jb(to)?,
+            (Some(Alu::Add | Alu::And), 3) => a.jae(to)?,
+            (Some(_), 4) => a.js(to)?,
+            (Some(_), 5) => a.jns(to)?,
+            (Some(_), 6) => a.jo(to)?,
+            (Some(_), 7) => a.jno(to)?,
             (Some(Alu::Sub), 8) => a.ja(to)?,
             (Some(Alu::Sub), 9) => a.jbe(to)?,
+            (Some(_), 10) => a.jge(to)?,
+            (Some(_), 11) => a.jl(to)?,
+            (Some(_), 12) => a.jg(to)?,
+            (Some(_), 13) => a.jle(to)?,
             _ => {
                 condition(a, cond)?;
                 a.jnz(to)?;

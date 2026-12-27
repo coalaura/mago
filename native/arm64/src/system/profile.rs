@@ -1,11 +1,11 @@
 //! Sample dispatcher entries and interpreter exits. Direct JIT links bypass
 //! the dispatcher, so sample frequency measures events rather than CPU time.
 
-use super::{AssistCounts, Stop, Vp};
+use super::{AssistCounts, Stop, Target, Vp, apple::IoProfile};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 8192;
 const TOP_COUNT: usize = 5;
@@ -19,6 +19,9 @@ struct Sample {
 
 pub(super) struct Profile {
     since: Instant,
+    cpu: Option<Duration>,
+    translation: Duration,
+    io: IoProfile,
     instructions: u64,
     entries: u64,
     assists: u64,
@@ -33,6 +36,9 @@ impl Profile {
     pub(super) fn new() -> Self {
         Self {
             since: Instant::now(),
+            cpu: cpu_time(),
+            translation: Duration::ZERO,
+            io: IoProfile::default(),
             instructions: 0,
             entries: 0,
             assists: 0,
@@ -103,6 +109,31 @@ impl Profile {
             current.scalar - previous.scalar
         );
 
+        if let Target::Xnu(dev) = &vp.boot.target {
+            let now = cpu_time();
+            let cpu = std::fmt::from_fn(|out| match (self.cpu, now) {
+                (Some(start), Some(end)) => {
+                    let percent = end.saturating_sub(start).as_secs_f64() * 100.0 / elapsed;
+                    write!(out, "{percent:.1}%")
+                }
+                _ => out.write_str("n/a"),
+            });
+            let io = dev.io_profile();
+            let (blocks, mappings) = vp.cache.occupancy();
+
+            eprintln!(
+                "ARM64 | VP CPU {cpu}, wall ms: JIT {}, USB queue {}, disk queue {}, root writes {:.2} MiB, {blocks} blocks in {mappings} RX mappings",
+                (vp.cache.translation - self.translation).as_millis(),
+                io.usb_time.saturating_sub(self.io.usb_time).as_millis(),
+                io.disk_time.saturating_sub(self.io.disk_time).as_millis(),
+                io.root_bytes.saturating_sub(self.io.root_bytes) as f64 / 1_048_576.0,
+            );
+
+            self.cpu = now;
+            self.io = io;
+            self.translation = vp.cache.translation;
+        }
+
         let assists = self.samples.iter().filter_map(|sample| sample.assist);
         let pcs = top(self.samples.iter().map(|sample| sample.entry));
         let words = top(assists.clone().map(|(_, word)| u64::from(word)));
@@ -121,6 +152,43 @@ impl Profile {
         self.samples.clear();
         self.seen = 0;
     }
+}
+
+// VP thread time excludes scheduling delays, supervisor waits and guest WFI.
+#[cfg(windows)]
+fn cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: pseudo-handle for this thread and four separate writable FILETIMEs.
+    let success = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if success == 0 {
+        return None;
+    }
+
+    let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | time.dwLowDateTime as u64;
+    Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_time() -> Option<Duration> {
+    let stats = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stats.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn cpu_time() -> Option<Duration> {
+    None
 }
 
 fn top(values: impl Iterator<Item = u64>) -> String {

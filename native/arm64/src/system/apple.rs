@@ -38,6 +38,13 @@ const MAX_PAC_CONTEXTS: usize = 16_384;
 const REGION: &str = "D/A";
 const MODEL_NUMBER: &str = "VM0001";
 
+#[derive(Default)]
+pub(super) struct IoProfile {
+    pub(super) usb_time: Duration,
+    pub(super) disk_time: Duration,
+    pub(super) root_bytes: u64,
+}
+
 pub(super) struct Devices {
     pub board: Board,
     platform: platform::Platform,
@@ -63,6 +70,10 @@ pub(super) struct Devices {
 impl Vp {
     // VMApple CPU calls from osfmk/arm64/hv_hvc.h. Keys live for this boot.
     pub(super) fn apple_hvc(&mut self, call: u32) -> Result<()> {
+        if matches!(call, 0xc1000000 | 0xc1000002..=0xc1000005) {
+            self.cache.invalidate_pointers();
+        }
+
         let dev = self.boot.target.apple()?;
         match call {
             0xc1000000 => {
@@ -142,6 +153,14 @@ fn serial_number(id: u64) -> String {
 }
 
 impl Devices {
+    pub(super) fn io_profile(&self) -> IoProfile {
+        self.platform
+            .bus
+            .as_ref()
+            .map(pci::Bus::profile)
+            .unwrap_or_default()
+    }
+
     pub(super) fn service_restore(
         &mut self,
         ram: &GuestMemory,

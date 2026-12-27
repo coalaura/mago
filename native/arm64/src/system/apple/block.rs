@@ -25,6 +25,7 @@ pub(super) struct Disk {
     capacity: u64,
     pub reads: u64,
     pub writes: u64,
+    pub written_bytes: u64,
     pub flushes: u64,
     pub barriers: u64,
     pub unsupported: u64,
@@ -59,6 +60,7 @@ impl Disk {
             config,
             reads: 0,
             writes: 0,
+            written_bytes: 0,
             flushes: 0,
             barriers: 0,
             unsupported: 0,
@@ -75,12 +77,18 @@ impl Disk {
         );
         self.file.seek(SeekFrom::Start(offset))?;
         if write {
-            self.file.write_all(buf)?;
-            self.writes += 1;
+            self.write(buf)?;
         } else {
             self.file.read_exact(buf)?;
             self.reads += 1;
         }
+        Ok(())
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        self.file.write_all(data)?;
+        self.written_bytes += data.len() as u64;
+        self.writes += 1;
         Ok(())
     }
 
@@ -172,8 +180,7 @@ impl Disk {
             self.file.read_exact(data)?;
             self.reads += 1;
         } else {
-            self.file.write_all(payload)?;
-            self.writes += 1;
+            self.write(payload)?;
         }
         Ok(0)
     }

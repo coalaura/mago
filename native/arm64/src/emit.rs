@@ -1,7 +1,7 @@
 //! Register allocation and scalar x86-64 lowering. Use a single allocation
 //! across linked blocks so edges never require shuffling registers.
 
-use crate::decode::{Alu, Instruction, Memory, Op, Operand, ZERO};
+use crate::decode::{Alu, Instruction, Memory, Op, Operand, ZERO, zero};
 use crate::jit::Frame;
 use anyhow::Result;
 use iced_x86::code_asm::{AsmRegister64 as Reg, *};
@@ -24,6 +24,16 @@ fn slot(index: usize) -> AsmMemoryOperand {
 }
 
 impl Allocation {
+    // Every system block uses the same assignment across direct links.
+    // Keep an odd number of pushes so the private call site stays aligned.
+    pub fn system() -> Self {
+        let mut slots = [None; 32];
+        for (index, host) in [0, 1, 2, 8, 9, 30, 31].into_iter().zip(HOST) {
+            slots[index] = Some(host);
+        }
+        Self { slots }
+    }
+
     pub fn new(code: &[Instruction]) -> Self {
         let mut uses = [0; ZERO + 1];
 
@@ -139,6 +149,39 @@ impl Allocation {
                 }
             }
         }
+        Ok(())
+    }
+
+    // CCMP / CCMN either produce arithmetic flags or load the NZCV literal.
+    pub fn conditional_compare(&self, a: &mut CodeAssembler, word: u32) -> Result<()> {
+        let mut literal = a.create_label();
+        let mut done = a.create_label();
+        condition(a, word >> 12 & 15)?;
+        a.jz(literal)?;
+
+        self.read(a, rax, zero((word >> 5 & 31) as usize))?;
+        let rhs = word >> 16 & 31;
+        if word & (1 << 11) != 0 {
+            a.mov(r10d, rhs)?;
+        } else {
+            self.read(a, r10, zero(rhs as usize))?;
+        }
+
+        let subtract = word & (1 << 30) != 0;
+        let wide = word >> 31 != 0;
+        match (subtract, wide) {
+            (true, true) => a.cmp(rax, r10)?,
+            (true, false) => a.cmp(eax, r10d)?,
+            (false, true) => a.add(rax, r10)?,
+            (false, false) => a.add(eax, r10d)?,
+        }
+        save_flags(a, if subtract { Alu::Sub } else { Alu::Add })?;
+        a.jmp(done)?;
+
+        a.set_label(&mut literal)?;
+        let flags = u32::from_le_bytes(std::array::from_fn(|i| (word >> (3 - i) & 1) as u8));
+        a.mov(dword_ptr(rcx + N), flags)?;
+        a.set_label(&mut done)?;
         Ok(())
     }
 

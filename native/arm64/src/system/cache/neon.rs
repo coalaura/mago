@@ -3,7 +3,7 @@
 //! including the old destination when it is also an input.
 
 use super::lookup;
-use crate::decode::{Instruction, Memory, Op, Operand};
+use crate::decode::{Instruction, Memory, Op, Operand, zero};
 use crate::emit::Allocation;
 use crate::jit::Frame;
 use crate::system::memory::simd_memory;
@@ -28,6 +28,10 @@ pub(super) enum Vector {
     Extract(u32),
     Reverse(u32),
     Aes(u32),
+    AesRound(bool),
+    Fmov,
+    Zero,
+    ByteReduction(bool),
     Polynomial(u32),
     Schedule0,
     Schedule1,
@@ -38,9 +42,18 @@ pub(super) enum Vector {
 // exceptions and unrecognized encodings stay with the existing assists.
 pub(super) fn decode(w: u32) -> Option<Vector> {
     use Vector::*;
+
+    match w & 0xfffffc00 {
+        0x9e670000 | 0x1e270000 | 0x9e660000 | 0x1e260000 => return Some(Fmov),
+        0x6e31a800 => return Some(ByteReduction(true)),
+        0x6e30a800 => return Some(ByteReduction(false)),
+        _ => {}
+    }
+
     let imm = w >> 16 & 127;
     Some(match w & 0xffe0fc00 {
         0x4e000000 if is_x86_feature_detected!("ssse3") => Table,
+        _ if matches!(w & !31, 0x6f00e400 | 0x4f00e400) => Zero,
         0x6e201c00 => Xor,
         0x4ea01c00 => Or,
         0x4e201c00 => And,
@@ -100,6 +113,20 @@ fn slot(reg: usize) -> AsmMemoryOperand {
 impl Vector {
     pub(super) fn is_memory(&self) -> bool {
         matches!(self, Self::Memory(..))
+    }
+
+    // Fuse AESE/AESD only with the matching in-place MixColumns instruction.
+    pub(super) fn fused(&self, word: u32, next: &Self, next_word: u32) -> Option<Self> {
+        let (&Self::Aes(first @ 0..=1), &Self::Aes(second)) = (self, next) else {
+            return None;
+        };
+
+        let dest = word & 31;
+        if second != first + 2 || next_word & 31 != dest || next_word >> 5 & 31 != dest {
+            return None;
+        }
+
+        Some(Self::AesRound(first == 1))
     }
 
     pub(super) fn emit(
@@ -213,6 +240,53 @@ impl Vector {
                 a.psllw(xmm1, 8u32)?;
                 a.por(xmm0, xmm1)?;
             }
+            Zero => a.pxor(xmm0, xmm0)?,
+            Fmov => {
+                let wide = w >> 31 != 0;
+                if w & (1 << 16) == 0 {
+                    let offset = (offset_of!(Frame, vectors) + 16 * rn) as i32;
+                    if wide {
+                        a.mov(rax, qword_ptr(rcx + offset))?;
+                    } else {
+                        a.mov(eax, dword_ptr(rcx + offset))?;
+                    }
+                    return regs.write(a, zero(rd), rax);
+                }
+
+                regs.read(a, rax, zero(rn))?;
+                if wide {
+                    a.movq(xmm0, rax)?;
+                } else {
+                    a.movd(xmm0, eax)?;
+                }
+            }
+            ByteReduction(min) => {
+                a.movdqa(xmm0, n)?;
+                for shift in [8u32, 4, 2, 1] {
+                    a.movdqa(xmm1, xmm0)?;
+                    a.psrldq(xmm1, shift)?;
+                    if min {
+                        a.pminub(xmm0, xmm1)?;
+                    } else {
+                        a.pmaxub(xmm0, xmm1)?;
+                    }
+                }
+                a.movd(eax, xmm0)?;
+                a.movzx(eax, al)?;
+                a.movd(xmm0, eax)?;
+            }
+            AesRound(decrypt) => {
+                // Both Arm operations overwrite the same vector and cannot
+                // fault between them. The Arm key XOR precedes the round.
+                a.movdqa(xmm0, n)?;
+                a.pxor(xmm0, d)?;
+                a.pxor(xmm1, xmm1)?;
+                if decrypt {
+                    a.aesdec(xmm0, xmm1)?;
+                } else {
+                    a.aesenc(xmm0, xmm1)?;
+                }
+            }
             Aes(op) => {
                 // Arm adds the key first. Match aes_round in the interpreter.
                 a.movdqa(xmm0, n)?;
@@ -299,7 +373,8 @@ mod tests {
         vp.frame.fp_enabled = true;
         let mut words: Vec<u32> = vec![
             0x6e221c20, 0x4ea21c20, 0x4e221c20, 0x4e621c20, 0x4e200820, 0x6e200820, 0x6e020020,
-            0x6e024020, 0x6e027820,
+            0x6e024020, 0x6e027820, 0x6e31a820, 0x6e30a820, 0x6f00e400, 0x4f00e400, 0x9e670020,
+            0x1e270020, 0x9e660020, 0x1e260020,
         ];
         for i in 0..4 {
             words.extend([0x4e228420 | (i << 22), 0x6e228420 | (i << 22)]);
@@ -333,12 +408,15 @@ mod tests {
                         seed ^= seed << 47;
                         seed
                     });
+                    reference.frame.x = std::array::from_fn(|i| values[i] as u64);
+                    vp.frame.x = reference.frame.x;
                     reference.frame.vectors = values;
                     reference.simd(w).unwrap();
                     vp.frame.vectors = values;
                     vp.frame.pc = BASE + pc;
                     assert_eq!(run(&mut vp, &ram), BRK, "{w:#010x}");
                     assert_eq!(vp.frame.vectors, reference.frame.vectors, "{w:#010x}");
+                    assert_eq!(vp.frame.x, reference.frame.x, "{w:#010x}");
                 }
                 pc += 8;
             }
@@ -401,5 +479,44 @@ mod tests {
         let mut result = [0; 32];
         ram.read_at(PAGE + 144, &mut result).unwrap();
         assert_eq!(result, data[16..48]);
+    }
+
+    #[test]
+    fn in_place_aes_pairs_observe_both_entry_points_and_fuel() {
+        if !is_x86_feature_detected!("aes") {
+            return;
+        }
+
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let mut reference = Vp::for_test(BASE, 0);
+        let pairs = [[0x4e284820u32, 0x4e286800], [0x4e285820, 0x4e287800]];
+
+        for (index, pair) in pairs.into_iter().enumerate() {
+            let offset = index as u64 * 16;
+            for (slot, word) in pair.into_iter().chain([BRK]).enumerate() {
+                ram.write_plain(offset + slot as u64 * 4, &word).unwrap();
+            }
+
+            vp.frame.fp_enabled = false;
+            vp.frame.pc = BASE + offset;
+            assert_eq!(run(&mut vp, &ram), pair[0]);
+            assert_eq!(vp.frame.remaining, 47);
+
+            vp.frame.fp_enabled = true;
+            for start in 0..pair.len() {
+                vp.frame.pc = BASE + offset + 4 * start as u64;
+                vp.frame.vectors[0] = 0x1234567887654321fedcba9801234567;
+                vp.frame.vectors[1] = 0xfedcba98087654321234567889012345;
+                reference.frame.vectors = vp.frame.vectors;
+                for &word in &pair[start..] {
+                    reference.simd(word).unwrap();
+                }
+
+                assert_eq!(run(&mut vp, &ram), BRK);
+                assert_eq!(vp.frame.remaining, 45 + start as u64);
+                assert_eq!(vp.frame.vectors, reference.frame.vectors);
+            }
+        }
     }
 }

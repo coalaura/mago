@@ -150,7 +150,7 @@ impl Instruction {
     }
 }
 
-fn zero(reg: usize) -> usize {
+pub(crate) fn zero(reg: usize) -> usize {
     if reg == SP { ZERO } else { reg }
 }
 

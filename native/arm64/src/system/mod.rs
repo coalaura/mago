@@ -368,6 +368,7 @@ impl Vp {
 
         self.pstate = value & (0x3cf | PAN | UAO | DIT | BTYPE);
         if changed & 12 != 0 {
+            self.cache.set_pointer_mode(self.user());
             self.frame.fp_enabled = self.fp_enabled();
         }
         self.mmu.pan = self.pstate & PAN != 0;

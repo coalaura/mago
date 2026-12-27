@@ -128,6 +128,14 @@ impl Memo {
     }
 }
 
+pub(super) fn extension(tcr: u64, upper: u64, data: bool) -> (u64, u64) {
+    let tbi = tcr >> (37 + upper) & 1 != 0 && (data || tcr >> (51 + upper) & 1 == 0);
+    let width = (tcr >> (16 * upper) & 63).clamp(16, 39);
+    let high = if tbi { 56 } else { 64 };
+    let mask = (u64::MAX << (64 - width)) & (u64::MAX >> (64 - high));
+    (mask, high)
+}
+
 impl Vp {
     pub(super) fn authenticated_base(&mut self, address: u64, key_b: bool) -> u64 {
         self.pointer(address, 0, 2 + usize::from(key_b), Action::Authenticate)
@@ -139,13 +147,9 @@ impl Vp {
             return p;
         }
         let upper = (p >> 55) & 1;
-        let tcr = self.mmu.tcr;
-        let tbi = tcr >> (37 + upper) & 1 != 0 && (key >= 2 || tcr >> (51 + upper) & 1 == 0);
-        let width = (tcr >> (16 * upper) & 63).clamp(16, 39);
-        let high = if tbi { 56 } else { 64 };
-        let extension = (!0u64 << (64 - width)) & (u64::MAX >> (64 - high));
+        let (extension, high) = extension(self.mmu.tcr, upper, key >= 2);
         let mask = extension & !(1 << 55);
-        let sign = if matches!(action, Action::Sign) && !tbi {
+        let sign = if matches!(action, Action::Sign) && high == 64 {
             p >> 63
         } else {
             upper
@@ -211,6 +215,7 @@ impl Vp {
             _ if w & 0xfffffbff == 0xd65f0bff => {
                 self.frame.pc =
                     self.pointer(self.read(30), sp, (w >> 10 & 1) as usize, Authenticate);
+                self.cache.remember_pointer(w, &self.frame, self.frame.pc);
                 return Ok(true);
             }
             _ if w & 0xfedff800 == 0xd61f0800 => {
@@ -239,6 +244,7 @@ impl Vp {
             _ => bail!("unsupported pointer authentication instruction {w:#010x}"),
         };
         let value = self.pointer(self.read(reg), modifier, key as usize, op);
+        self.cache.remember_pointer(w, &self.frame, value);
         self.write(reg, value);
         Ok(false)
     }

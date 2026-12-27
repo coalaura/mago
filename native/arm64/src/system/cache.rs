@@ -2,31 +2,38 @@
 //! Only private, tagged slots can link blocks. The dispatcher owns every
 //! executable mapping and unlinks it before eviction.
 mod neon;
+mod pointer;
 
 use super::{Access, Board, Fault, Mmu, PAGE};
-use crate::decode::{Instruction, Op, Test, decode};
+use crate::decode::{Instruction, Op, Test, decode, zero};
 use crate::emit::Allocation;
 use crate::jit::{Frame, branch, executable};
 use anyhow::{Result, ensure};
 use guestmem::GuestMemory;
 use iced_x86::code_asm::*;
 use memmap2::Mmap;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::mem::offset_of;
 use std::time::{Duration, Instant};
 
 const LINES: usize = 256;
 const LINKS: usize = 16384;
+const SPILL: usize = 1024;
 const RETURNS: usize = 512;
+const PACK: usize = 8;
 const LIMIT: usize = 65536;
 const SPARSE_LIMIT: usize = 1024;
+const _: () = assert!(LINKS.is_multiple_of(SPILL) && SPILL.is_power_of_two());
 const _: () = assert!(LINKS.is_multiple_of(RETURNS));
 const PC: i32 = offset_of!(Frame, pc) as i32;
 const INSTRUCTION: i32 = offset_of!(Frame, instruction) as i32;
 const LEFT: i32 = offset_of!(Frame, remaining) as i32;
 const FP_ENABLED: i32 = offset_of!(Frame, fp_enabled) as i32;
+const ZVA_ENABLED: i32 = offset_of!(Frame, zva_enabled) as i32;
 const SLOW: u32 = 1;
 const MISS: u32 = 2;
+
+type Trampoline = extern "win64" fn(*mut Frame, *mut u8, u64, *const Tables, *const u8) -> u32;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -43,8 +50,13 @@ const EMPTY: Slot = Slot {
 
 #[repr(C)]
 struct Tables {
-    load: [Slot; LINES],
-    store: [Slot; LINES],
+    // Each primary bank is followed immediately by its second way.
+    load: [[Slot; LINES]; 2],
+    store: [[Slot; LINES]; 2],
+    fetch: [Slot; LINES],
+    spill: [Slot; SPILL],
+    pointers: pointer::Results,
+    extensions: [[u64; 2]; 2],
     links: [Slot; LINKS],
     returns: [Slot; RETURNS],
 }
@@ -53,8 +65,103 @@ struct Tables {
 // lifetime but need distinct code because branches and ADR depend on PC.
 #[derive(Default)]
 struct CodePage {
-    blocks: HashMap<u64, Mmap>,
+    blocks: HashMap<u64, (usize, usize)>,
+    mappings: Vec<Mmap>,
+    pending: [u64; PACK - 1],
     last_used: u64,
+}
+
+impl CodePage {
+    fn lookup(&self, pc: u64) -> Option<*const u8> {
+        let &(index, offset) = self.blocks.get(&pc)?;
+        Some(self.mappings[index].as_ptr().wrapping_add(offset))
+    }
+
+    // All branches within a block are relative and all inter-block jumps
+    // use Tables. Repack only on the dispatcher stack, before retiring any
+    // mapping. No executable page is ever made writable again.
+    fn publish(&mut self, pc: u64, bytes: &[u8], tables: &mut Tables) -> Result<*const u8> {
+        // Blocks are only evicted as a page. The incomplete group always
+        // occupies the tail of mappings, one mapping per pending PC.
+        let count = self.blocks.len() % PACK;
+        if count < self.pending.len() {
+            let map = executable(bytes)?;
+            let code = map.as_ptr();
+            self.blocks.insert(pc, (self.mappings.len(), 0));
+            self.mappings.push(map);
+            self.pending[count] = pc;
+            return Ok(code);
+        }
+
+        let first = self.mappings.len() - count;
+        let pending = &self.mappings[first..];
+        let offset: usize = pending
+            .iter()
+            .map(|block| block.len().next_multiple_of(16))
+            .sum();
+        let mut packed = Vec::with_capacity(offset + bytes.len());
+        let mut offsets = [0; PACK - 1];
+        for (block, start) in pending.iter().zip(&mut offsets) {
+            *start = packed.len();
+            packed.extend_from_slice(block);
+            packed.resize(packed.len().next_multiple_of(16), 0xcc);
+        }
+        packed.extend_from_slice(bytes);
+
+        let map = executable(&packed)?;
+        let base = map.as_ptr();
+        for (index, &tag) in self.pending.iter().enumerate() {
+            let old = pending[index].as_ptr();
+            let new = base.wrapping_add(offsets[index]);
+            tables.relocate(tag, old, new);
+            self.blocks.insert(tag, (first, offsets[index]));
+        }
+
+        self.mappings.truncate(first);
+        self.mappings.push(map);
+        self.blocks.insert(pc, (first, offset));
+        Ok(base.wrapping_add(offset))
+    }
+}
+
+impl Tables {
+    fn edges(&mut self, index: usize) -> [&mut Slot; 3] {
+        [
+            &mut self.links[index % LINKS],
+            &mut self.spill[index % SPILL],
+            &mut self.returns[index % RETURNS],
+        ]
+    }
+
+    fn unlink(&mut self, index: usize) {
+        for slot in self.edges(index) {
+            *slot = EMPTY;
+        }
+    }
+
+    fn relocate(&mut self, pc: u64, old: *const u8, new: *const u8) {
+        for slot in self.edges(pc as usize / 4) {
+            if slot.tag == pc && slot.value == old as u64 {
+                slot.value = new as u64;
+            }
+        }
+    }
+
+    // Cache translations only. Code lifetimes still follow physical pages.
+    fn fetch(&mut self, mmu: &Mmu, ram: &GuestMemory, pc: u64, user: bool) -> Result<u64, Fault> {
+        let slot = &mut self.fetch[(pc / PAGE) as usize % LINES];
+        let tag = pc & !(PAGE - 1);
+        if slot.tag == tag {
+            return Ok(slot.value | (pc & (PAGE - 1)));
+        }
+
+        let pa = mmu.walk(ram, pc, user, Access::Fetch)?;
+        *slot = Slot {
+            tag,
+            value: pa & !(PAGE - 1),
+        };
+        Ok(pa)
+    }
 }
 
 #[derive(Default)]
@@ -65,14 +172,19 @@ pub struct Cache {
     pub translation: Duration,
     pub evicted: usize,
     tables: Box<Tables>,
+    trampoline: Option<Mmap>,
     touched: Vec<usize>,
 }
 
 impl Default for Tables {
     fn default() -> Self {
         Self {
-            load: [EMPTY; LINES],
-            store: [EMPTY; LINES],
+            load: [[EMPTY; LINES]; 2],
+            store: [[EMPTY; LINES]; 2],
+            fetch: [EMPTY; LINES],
+            spill: [EMPTY; SPILL],
+            pointers: pointer::Results::default(),
+            extensions: pointer::extensions(0),
             links: [EMPTY; LINKS],
             returns: [EMPTY; RETURNS],
         }
@@ -88,25 +200,35 @@ pub enum Stop {
 enum Lowered {
     Scalar(Instruction),
     Vector(neon::Vector),
+    Pointer(pointer::Op),
+    ZeroLine,
+    ConditionalCompare,
+    Strip,
 }
 
 impl Cache {
+    pub fn occupancy(&self) -> (usize, usize) {
+        let mappings = self.pages.values().map(|page| page.mappings.len()).sum();
+        (self.resident, mappings)
+    }
+
     // One active address space. Switching TTBRs, ASIDs, exception levels or
     // invalidating translations drops all shortcuts, but retains compiled
     // code keyed by both the virtual PC (ADR/branches) and physical bytes.
     pub fn flush(&mut self) {
-        self.tables.load.fill(EMPTY);
-        self.tables.store.fill(EMPTY);
+        self.tables.load.fill([EMPTY; LINES]);
+        self.tables.fetch.fill(EMPTY);
+        self.clear_stores();
 
         // Short kernel entries often touch very few slots. Avoid writing
-        // 264 KiB on every privilege change. Dense tables clear in bulk.
+        // every link on privilege changes. Dense tables clear in bulk.
         if self.touched.len() == SPARSE_LIMIT {
             self.tables.links.fill(EMPTY);
+            self.tables.spill.fill(EMPTY);
             self.tables.returns.fill(EMPTY);
         } else {
             for &index in &self.touched {
-                self.tables.links[index] = EMPTY;
-                self.tables.returns[index % RETURNS] = EMPTY;
+                self.tables.unlink(index);
             }
         }
         self.touched.clear();
@@ -114,18 +236,24 @@ impl Cache {
 
     fn link(&mut self, slot: Slot) {
         let index = slot.tag as usize / 4 % LINKS;
+        let old = self.tables.links[index];
 
         // A collided slot is already tracked. Page invalidation can add
         // duplicates, but the list is bounded and clearing twice is safe.
-        if self.touched.len() < SPARSE_LIMIT && self.tables.links[index].tag == EMPTY.tag {
-            self.touched.push(index);
+        if old.tag == EMPTY.tag {
+            if self.touched.len() < SPARSE_LIMIT {
+                self.touched.push(index);
+            }
+        } else if old.tag != slot.tag {
+            self.tables.spill[index % SPILL] = old;
         }
+
         self.tables.links[index] = slot;
         self.tables.returns[index % RETURNS] = slot;
     }
 
     pub fn clear_stores(&mut self) {
-        self.tables.store.fill(EMPTY);
+        self.tables.store.fill([EMPTY; LINES]);
     }
 
     pub fn written(&mut self, pa: u64) -> bool {
@@ -137,9 +265,7 @@ impl Cache {
         // Unlink all aliases before the mappings drop. Keep unrelated links
         // and data translations warm across self-modifying code and DMA.
         for &pc in code.blocks.keys() {
-            let index = pc as usize / 4;
-            self.tables.links[index % LINKS] = EMPTY;
-            self.tables.returns[index % RETURNS] = EMPTY;
+            self.tables.unlink(pc as usize / 4);
         }
         self.resident -= code.blocks.len();
         true
@@ -176,8 +302,13 @@ impl Cache {
             Access::Write if !self.pages.contains_key(&(pa / PAGE)) => &mut self.tables.store,
             _ => return,
         };
-        table[(va / PAGE) as usize % LINES] = Slot {
-            tag: va & !(PAGE - 1),
+        let index = (va / PAGE) as usize % LINES;
+        let tag = va & !(PAGE - 1);
+        if table[0][index].tag != tag {
+            table[1][index] = table[0][index];
+        }
+        table[0][index] = Slot {
+            tag,
             value: offset.wrapping_sub(va),
         };
     }
@@ -190,6 +321,7 @@ impl Cache {
         user: bool,
         fuel: u64,
     ) -> Result<Stop> {
+        frame.zva_enabled = !user || mmu.sctlr & (1 << 14) != 0;
         let pc = frame.pc;
         ensure!(pc & 3 == 0, "unaligned PC {pc:#x}");
         let index = pc as usize / 4;
@@ -198,7 +330,12 @@ impl Cache {
             return self.enter(frame, ram, mmu.board, fuel, slot.value as *const u8);
         }
 
-        let pa = match mmu.walk(ram, pc, user, Access::Fetch) {
+        let alternate = self.tables.spill[index % SPILL];
+        if alternate.tag == pc {
+            return self.enter(frame, ram, mmu.board, fuel, alternate.value as *const u8);
+        }
+
+        let pa = match self.tables.fetch(mmu, ram, pc, user) {
             Ok(pa) => pa,
             Err(fault) => return Ok(Stop::Fault(fault)),
         };
@@ -220,24 +357,22 @@ impl Cache {
 
         let code_page = self.pages.entry(page).or_insert_with(|| {
             // A writable alias might predate the first fetch on this page.
-            self.tables.store.fill(EMPTY);
+            self.tables.store.fill([EMPTY; LINES]);
             CodePage::default()
         });
         code_page.last_used = self.compiled;
 
-        let block = match code_page.blocks.entry(pc) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let start = Instant::now();
-                let block = compile(ram, pc, offset, mmu.board.apple)?;
-                self.translation += start.elapsed();
-                self.compiled += 1;
-                self.resident += 1;
-                entry.insert(block)
-            }
+        let code = if let Some(code) = code_page.lookup(pc) {
+            code
+        } else {
+            let start = Instant::now();
+            let bytes = compile(ram, pc, offset, mmu.board.apple)?;
+            let code = code_page.publish(pc, &bytes, &mut self.tables)?;
+            self.translation += start.elapsed();
+            self.compiled += 1;
+            self.resident += 1;
+            code
         };
-
-        let code = block.as_ptr();
         let slot = Slot {
             tag: pc,
             value: code as u64,
@@ -247,7 +382,7 @@ impl Cache {
     }
 
     fn enter(
-        &self,
+        &mut self,
         frame: &mut Frame,
         ram: &GuestMemory,
         board: Board,
@@ -258,13 +393,18 @@ impl Cache {
             .full_mapping()
             .ok_or_else(|| anyhow::anyhow!("no direct RAM mapping"))?;
         ensure!(size == board.allocation(), "invalid RAM mapping");
+
+        let entry = match &self.trampoline {
+            Some(mapping) => mapping,
+            None => self.trampoline.insert(trampoline()?),
+        };
+
         // SAFETY: the VP owns this cache, so no slot can be invalidated while
         // generated code runs. Only validated, page-local RAM accesses use
         // base directly. All other transfers exit before architectural effects.
         let reason = unsafe {
-            let enter: extern "win64" fn(*mut Frame, *mut u8, u64, *const Tables) -> u32 =
-                std::mem::transmute(code);
-            enter(frame, base, fuel, self.tables.as_ref())
+            let enter: Trampoline = std::mem::transmute(entry.as_ptr());
+            enter(frame, base, fuel, self.tables.as_ref(), code)
         };
         Ok(if reason == SLOW {
             Stop::Assist(frame.instruction)
@@ -272,6 +412,20 @@ impl Cache {
             Stop::Dispatch
         })
     }
+}
+
+// Win64 places the fifth argument above the return address and four home
+// slots. Only this trampoline has an external ABI. Linked blocks share the
+// register allocation and never call out or touch the stack.
+fn trampoline() -> Result<Mmap> {
+    let mut a = CodeAssembler::new(64)?;
+    let regs = Allocation::system();
+    a.mov(rax, qword_ptr(rsp + 40))?;
+    regs.enter(&mut a)?;
+    a.call(rax)?;
+    regs.leave(&mut a)?;
+    a.ret()?;
+    executable(&a.assemble(0)?)
 }
 
 // RAX holds the virtual address. A tag covers one 4 KiB slice, including
@@ -291,8 +445,13 @@ fn lookup(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> Res
     a.mov(r10d, eax)?;
     a.shr(r10d, 8u32)?;
     a.and(r10d, ((LINES - 1) * 16) as u32)?;
+    let mut hit = a.create_label();
+    a.cmp(qword_ptr(r9 + r10 + base), r11)?;
+    a.je(hit)?;
+    a.add(r10d, (LINES * 16) as u32)?;
     a.cmp(qword_ptr(r9 + r10 + base), r11)?;
     a.jne(slow)?;
+    a.set_label(&mut hit)?;
     a.add(rax, qword_ptr(r9 + r10 + base + 8))?;
     Ok(())
 }
@@ -305,75 +464,137 @@ fn exit(a: &mut CodeAssembler, reason: u32) -> Result<()> {
     Ok(())
 }
 
+fn jump_if_linked(a: &mut CodeAssembler, slot: AsmMemoryOperand, miss: CodeLabel) -> Result<()> {
+    a.cmp(slot, rax)?;
+    a.jne(miss)?;
+    a.jmp(slot + offset_of!(Slot, value) as i32)?;
+    Ok(())
+}
+
 // Direct edges select a fixed slot. Indirect jumps and returns check the
 // complete guest PC before jumping through a private host pointer.
 fn chain(a: &mut CodeAssembler, direct: Option<u64>, ret: bool, miss: CodeLabel) -> Result<()> {
-    let base = if ret {
-        offset_of!(Tables, returns)
-    } else {
-        offset_of!(Tables, links)
-    } as i32;
+    let links = offset_of!(Tables, links) as i32;
+    let spill = offset_of!(Tables, spill) as i32;
+    let mut check_spill = a.create_label();
+
     if let Some(pc) = direct {
-        let offset = base + (pc as usize / 4 % LINKS * 16) as i32;
+        let index = pc as usize / 4;
+        let primary = links + (index % LINKS * size_of::<Slot>()) as i32;
+        let alternate = spill + (index % SPILL * size_of::<Slot>()) as i32;
         a.mov(rax, pc)?;
-        a.cmp(qword_ptr(r9 + offset), rax)?;
-        a.jne(miss)?;
-        a.jmp(qword_ptr(r9 + offset + 8))?;
-    } else {
-        a.test(eax, 3u32)?;
-        a.jnz(miss)?;
+        jump_if_linked(a, qword_ptr(r9 + primary), check_spill)?;
+        a.set_label(&mut check_spill)?;
+        return jump_if_linked(a, qword_ptr(r9 + alternate), miss);
+    }
+
+    a.test(eax, 3u32)?;
+    a.jnz(miss)?;
+    if ret {
+        let returns = offset_of!(Tables, returns) as i32;
+        let mut check_links = a.create_label();
         a.mov(r10d, eax)?;
-        let slots = if ret { RETURNS } else { LINKS };
-        a.and(r10d, ((slots - 1) * 4) as u32)?;
-        a.cmp(qword_ptr(r9 + r10 * 4 + base), rax)?;
-        a.jne(miss)?;
-        a.jmp(qword_ptr(r9 + r10 * 4 + base + 8))?;
+        a.and(r10d, ((RETURNS - 1) * 4) as u32)?;
+        jump_if_linked(a, qword_ptr(r9 + r10 * 4 + returns), check_links)?;
+        a.set_label(&mut check_links)?;
+    }
+
+    a.mov(r10d, eax)?;
+    a.and(r10d, ((LINKS - 1) * 4) as u32)?;
+    jump_if_linked(a, qword_ptr(r9 + r10 * 4 + links), check_spill)?;
+    a.set_label(&mut check_spill)?;
+    a.and(r10d, ((SPILL - 1) * 4) as u32)?;
+    jump_if_linked(a, qword_ptr(r9 + r10 * 4 + spill), miss)
+}
+
+fn zero_line(a: &mut CodeAssembler, regs: &Allocation, raw: u32, fault: CodeLabel) -> Result<()> {
+    a.cmp(byte_ptr(rcx + ZVA_ENABLED), 0)?;
+    a.je(fault)?;
+    regs.read(a, rax, zero((raw & 31) as usize))?;
+    a.and(rax, -64i32)?;
+    lookup(a, 64, false, fault)?;
+
+    a.pxor(xmm0, xmm0)?;
+    for offset in [0i32, 16, 32, 48] {
+        a.movdqu(xmmword_ptr(rdx + rax + offset), xmm0)?;
     }
     Ok(())
 }
 
-fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap> {
+fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
+    // BTI needs both the source and destination mappings of BR/BLR.
+    // Leave RET and the Linux profile's indirect links in generated code.
+    if bti && raw & 0xffdffc1f == 0xd61f0000 {
+        return None;
+    }
+
+    if raw & 0x3fe00410 == 0x3a400000 {
+        return Some(Lowered::ConditionalCompare);
+    }
+    if raw & 0xfffffbe0 == 0xdac143e0 || raw == 0xd50320ff {
+        return Some(Lowered::Strip);
+    }
+    if raw & !31 == 0xd50b7420 {
+        return Some(Lowered::ZeroLine);
+    }
+    if let Some(op) = pointer::decode(raw) {
+        return Some(Lowered::Pointer(op));
+    }
+    if let Some(vector) = neon::decode(raw) {
+        return Some(Lowered::Vector(vector));
+    }
+
+    let inst = decode(raw, pc).ok()?;
+    match inst.op {
+        Op::Hypercall | Op::Break => None,
+        _ => Some(Lowered::Scalar(inst)),
+    }
+}
+
+fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Vec<u8>> {
     let limit = ((PAGE - offset % PAGE) / 4).min(48);
     let mut code = Vec::with_capacity(limit as usize);
     let mut slow_paths = 0;
     let mut first_vector = None;
     let mut assist = None;
+    let mut terminated = false;
 
     for i in 0..limit {
         let pc = start.wrapping_add(i * 4);
         let raw = ram.read_plain::<u32>(offset + i * 4)?;
-        // BTI needs both the source and destination mappings of BR/BLR.
-        // Leave RET and the Linux profile's indirect links in generated code.
-        if bti && raw & 0xffdffc1f == 0xd61f0000 {
+        let Some(op) = lower(raw, pc, bti) else {
             assist = Some(raw);
             break;
-        }
-        if let Some(vector) = neon::decode(raw) {
-            if first_vector.is_none() || vector.is_memory() {
+        };
+
+        match &op {
+            Lowered::Scalar(inst) => match inst.op {
+                Op::Memory(_) => slow_paths += 1,
+                Op::Branch { .. } | Op::Indirect { .. } => terminated = true,
+                _ => {}
+            },
+            Lowered::Pointer(pointer) => {
                 slow_paths += 1;
+                terminated = pointer.returns;
             }
-            first_vector.get_or_insert(code.len());
-            code.push((Lowered::Vector(vector), raw));
-            continue;
-        }
-        match decode(raw, pc) {
-            Ok(inst) if !matches!(inst.op, Op::Hypercall | Op::Break) => {
-                code.push((Lowered::Scalar(inst), raw));
-                match inst.op {
-                    Op::Memory(_) => slow_paths += 1,
-                    Op::Branch { .. } | Op::Indirect { .. } => break,
-                    _ => {}
+            Lowered::Vector(vector) => {
+                if first_vector.is_none() || vector.is_memory() {
+                    slow_paths += 1;
                 }
+                first_vector.get_or_insert(code.len());
             }
-            _ => {
-                assist = Some(raw);
-                break;
-            }
+            Lowered::ZeroLine => slow_paths += 1,
+            Lowered::ConditionalCompare | Lowered::Strip => {}
+        }
+
+        code.push((op, raw));
+        if terminated {
+            break;
         }
     }
 
     // Linked blocks share a register layout, regardless of compilation order.
-    let regs = Allocation::new(&[]);
+    let regs = Allocation::system();
     let mut a = CodeAssembler::new(64)?;
     let mut miss = a.create_label();
     let mut suspend = a.create_label();
@@ -384,23 +605,63 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
     a.sub(r8, cost)?;
     a.js(suspend)?;
 
-    let mut terminated = false;
+    let mut flags = None;
     let next = start.wrapping_add(code.len() as u64 * 4);
-    for (i, (op, raw)) in code.into_iter().enumerate() {
+    let mut ops = code.into_iter().enumerate().peekable();
+    while let Some((i, (op, raw))) = ops.next() {
         let pc = start.wrapping_add(4 * i as u64);
+        let mut slow_path = |a: &mut CodeAssembler| {
+            let fault = a.create_label();
+            slow.push((fault, pc, raw, cost - i as i32 - 1));
+            fault
+        };
+
+        // SETcc and MOV in the scalar emitter preserve arithmetic flags.
+        // Consume them only on the immediately following condition branch.
+        let previous = flags.take();
         let inst = match op {
             Lowered::Scalar(inst) => inst,
-            Lowered::Vector(vector) => {
+            Lowered::Pointer(op) => {
+                let fault = slow_path(&mut a);
+                op.emit(&mut a, &regs, fault)?;
+                if op.returns {
+                    chain(&mut a, None, true, miss)?;
+                }
+                continue;
+            }
+            Lowered::ConditionalCompare => {
+                regs.conditional_compare(&mut a, raw)?;
+                continue;
+            }
+            Lowered::Strip => {
+                pointer::strip(&mut a, &regs, raw)?;
+                continue;
+            }
+            Lowered::ZeroLine => {
+                let fault = slow_path(&mut a);
+                zero_line(&mut a, &regs, raw, fault)?;
+                continue;
+            }
+            Lowered::Vector(mut vector) => {
                 // CPACR changes and exception returns terminate blocks. Check
                 // once, at the first vector PC, even on a linked entry.
-                let fault = a.create_label();
                 let check_fp = first_vector == Some(i);
+                let fault = if check_fp || vector.is_memory() {
+                    slow_path(&mut a)
+                } else {
+                    a.create_label()
+                };
                 if check_fp {
                     a.cmp(byte_ptr(rcx + FP_ENABLED), 0)?;
                     a.je(fault)?;
                 }
-                if check_fp || vector.is_memory() {
-                    slow.push((fault, pc, raw, cost - i as i32 - 1));
+
+                // Fuse after charging fuel so both instructions keep their PCs and cost.
+                if let Some((_, (Lowered::Vector(next), word))) = ops.peek()
+                    && let Some(fused) = vector.fused(raw, next, *word)
+                {
+                    vector = fused;
+                    ops.next();
                 }
                 vector.emit(&mut a, &regs, raw, fault)?;
                 continue;
@@ -408,8 +669,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
         };
         match inst.op {
             Op::Memory(mem) => {
-                let fault = a.create_label();
-                slow.push((fault, pc, raw, cost - i as i32 - 1));
+                let fault = slow_path(&mut a);
                 regs.address(&mut a, inst, mem)?;
                 lookup(&mut a, mem.bytes(), mem.load, fault)?;
                 regs.transfer(&mut a, inst, mem)?;
@@ -421,12 +681,11 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
                 }
                 if !matches!(test, Test::Always) {
                     let mut taken = a.create_label();
-                    branch(&mut a, &regs, inst, test, None, taken)?;
+                    branch(&mut a, &regs, inst, test, previous, taken)?;
                     chain(&mut a, Some(pc.wrapping_add(4)), false, miss)?;
                     a.set_label(&mut taken)?;
                 }
                 chain(&mut a, Some(target), false, miss)?;
-                terminated = true;
             }
             Op::Indirect { link } => {
                 regs.read(&mut a, rax, inst.rn)?;
@@ -435,9 +694,13 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
                     regs.write(&mut a, 30, r10)?;
                 }
                 chain(&mut a, None, !link && inst.rn == 30, miss)?;
-                terminated = true;
             }
-            _ => regs.scalar(&mut a, inst)?,
+            _ => {
+                if let Op::Binary(alu, _, true) = inst.op {
+                    flags = Some(alu);
+                }
+                regs.scalar(&mut a, inst)?;
+            }
         }
     }
 
@@ -462,7 +725,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool) -> Result<Mmap
     a.mov(rax, start)?;
     a.set_label(&mut miss)?;
     exit(&mut a, MISS)?;
-    executable(&a.assemble(0)?)
+    Ok(a.assemble(0)?)
 }
 
 #[cfg(test)]
@@ -482,7 +745,7 @@ mod tests {
             ..Default::default()
         };
         cache.fill(Board::default(), 0, BASE, Access::Write);
-        assert_eq!(cache.tables.store[0].tag, 0);
+        assert_eq!(cache.tables.store[0][0].tag, 0);
         ram.write_plain(0, &0xd2800020u32).unwrap(); // mov x0,#1
         ram.write_plain(4, &BRK).unwrap();
         assert!(matches!(
@@ -490,9 +753,9 @@ mod tests {
             Stop::Assist(BRK)
         ));
         assert_eq!(f.x[0], 1);
-        assert_eq!(cache.tables.store[0].tag, EMPTY.tag);
+        assert_eq!(cache.tables.store[0][0].tag, EMPTY.tag);
         cache.fill(Board::default(), 0, BASE, Access::Write);
-        assert_eq!(cache.tables.store[0].tag, EMPTY.tag);
+        assert_eq!(cache.tables.store[0][0].tag, EMPTY.tag);
         assert!(cache.written(BASE));
         ram.write_plain(0, &0xd2800040u32).unwrap(); // mov x0,#2
         f.pc = BASE;
@@ -563,10 +826,149 @@ mod tests {
             cache.flush();
             assert!(cache.touched.is_empty());
 
-            let slots = cache.tables.links.iter().chain(&cache.tables.returns);
+            let slots = cache
+                .tables
+                .links
+                .iter()
+                .chain(&cache.tables.returns)
+                .chain(&cache.tables.spill);
             for slot in slots {
                 assert_eq!(slot.tag, EMPTY.tag);
                 assert_eq!(slot.value, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_code_relocates_live_edges_and_unlinks_before_drop() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cache = Cache::default();
+        let mmu = Mmu::default();
+        let mut frame = Frame::default();
+        let collision = LINKS as u64 * 4;
+        ram.write_plain(collision, &BRK).unwrap();
+
+        for index in 0..PACK * 2 {
+            let offset = index as u64 * 8;
+            let mov = 0xd2800000u32 | ((index as u32 + 1) << 5);
+            ram.write_plain(offset, &mov).unwrap();
+            ram.write_plain(offset + 4, &BRK).unwrap();
+            frame.pc = BASE + offset;
+            cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+
+            if index == 0 {
+                frame.pc = BASE + collision;
+                cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+            }
+        }
+
+        assert_eq!(cache.occupancy(), (PACK * 2 + 1, 3));
+        for index in 0..PACK as u64 * 2 {
+            frame.pc = BASE + index * 8;
+            frame.x[0] = 0;
+            let stop = cache.run(&mut frame, &mmu, &ram, false, 8).unwrap();
+            assert!(matches!(stop, Stop::Assist(BRK)));
+            assert_eq!(frame.x[0], index + 1);
+        }
+
+        assert!(cache.written(BASE));
+        assert_eq!(cache.occupancy(), (1, 1));
+        assert_eq!(cache.tables.spill[0].tag, EMPTY.tag);
+        let returns = &cache.tables.returns;
+        assert!(returns.iter().all(|slot| slot.tag == EMPTY.tag));
+    }
+
+    #[test]
+    fn zero_line_respects_permissions_alias_revocation_and_fuel() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cache = Cache::default();
+        let mut frame = Frame::default();
+        let mut mmu = Mmu::default();
+        let va = BASE + PAGE;
+        let zero = 0xd50b7423u32;
+        ram.write_plain(0, &zero).unwrap();
+        ram.write_plain(4, &BRK).unwrap();
+        ram.write_at(PAGE, &[0xff; 128]).unwrap();
+        frame.x[3] = va + 63;
+        frame.pc = BASE;
+        cache.run(&mut frame, &mmu, &ram, true, 4).unwrap();
+
+        let fill = |cache: &mut Cache| {
+            let collision = va + PAGE * LINES as u64;
+            cache.fill(Board::default(), va, va, Access::Write);
+            cache.fill(Board::default(), collision, collision, Access::Write);
+        };
+        let mut run = |cache: &mut Cache, mmu: &Mmu| {
+            frame.pc = BASE;
+            let Stop::Assist(word) = cache.run(&mut frame, mmu, &ram, true, 4).unwrap() else {
+                panic!("expected an instruction assist")
+            };
+            (word, frame.remaining)
+        };
+
+        fill(&mut cache);
+        assert_eq!(run(&mut cache, &mmu), (zero, 3));
+        assert_eq!(ram.read_plain::<u64>(PAGE).unwrap(), u64::MAX);
+
+        mmu.sctlr = 1 << 14;
+        assert_eq!(run(&mut cache, &mmu), (BRK, 2));
+        let mut data = [0; 128];
+        ram.read_at(PAGE, &mut data).unwrap();
+        assert_eq!(data[..64], [0; 64]);
+        assert_eq!(data[64..], [255; 64]);
+
+        cache.clear_stores();
+        assert_eq!(run(&mut cache, &mmu), (zero, 3));
+        fill(&mut cache);
+        cache.flush();
+        assert_eq!(run(&mut cache, &mmu), (zero, 3));
+
+        fill(&mut cache);
+        ram.write_plain(PAGE, &BRK).unwrap();
+        let mut other = Frame {
+            pc: va,
+            ..Default::default()
+        };
+        cache.run(&mut other, &mmu, &ram, true, 4).unwrap();
+        assert_eq!(run(&mut cache, &mmu), (zero, 3));
+        assert_eq!(ram.read_plain::<u32>(PAGE).unwrap(), BRK);
+    }
+
+    #[test]
+    fn conditional_compares_match_scalar_for_all_conditions() {
+        use crate::system::Vp;
+
+        let ram = GuestMemory::allocate(SIZE);
+        let mut reference = Vp::for_test(BASE, 0);
+        let mut frame = Frame::default();
+        let mut cache = Cache::default();
+        let mmu = Mmu::default();
+        let mut offset = 0;
+
+        for top in [0x3a400000u32, 0x7a400000, 0xba400000, 0xfa400000] {
+            for mode in [0, 0x800] {
+                for cond in 0..16 {
+                    let word = top | mode | (cond << 12) | (9 << 16) | (8 << 5) | 10;
+                    ram.write_plain(offset, &word).unwrap();
+                    ram.write_plain(offset + 4, &BRK).unwrap();
+
+                    for mask in 0..16 {
+                        frame.nzcv = std::array::from_fn(|i| (mask >> i & 1) as u8);
+                        frame.x[8] = [0, u64::MAX, 0x7fff_ffff, 0x8000_0000_0000_0000][mask % 4];
+                        frame.x[9] = [1, u64::MAX, 0x8000_0000, i64::MAX as u64][mask / 4];
+                        reference.frame.x = frame.x;
+                        reference.frame.nzcv = frame.nzcv;
+                        reference.scalar(word).unwrap();
+
+                        frame.pc = BASE + offset;
+                        let stop = cache.run(&mut frame, &mmu, &ram, false, 4).unwrap();
+                        assert!(matches!(stop, Stop::Assist(BRK)));
+                        assert_eq!(frame.nzcv, reference.frame.nzcv, "{word:#010x}");
+                        assert_eq!(frame.x, reference.frame.x);
+                    }
+
+                    offset += 8;
+                }
             }
         }
     }
