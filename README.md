@@ -259,4 +259,4 @@ For a benchmark with one warmup and three CSV samples, run `mago run tahoe --sou
 
 ## License
 
-Licensed under the [Mozilla Public License 2.0](LICENSE). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for bundled third-party components and licenses.
+Licensed under the [GPLv3](LICENSE). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for bundled third-party components and licenses.
