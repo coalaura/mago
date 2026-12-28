@@ -328,6 +328,7 @@ func TestARM64BootCLI(t *testing.T) {
 
 	invalid := []string{
 		"--boot=",
+		"--repair-boot",
 		"--firmware installed",
 		boot + " --restore apple",
 		"--install --accept-license " + boot,
@@ -347,6 +348,11 @@ func TestARM64BootCLI(t *testing.T) {
 	err := cliRun(strings.Fields("mago arm64 "+boot), run)
 	if err != nil || parsed.boot != name || parsed.restore != "" || parsed.install {
 		t.Fatalf("boot options: %+v %v", parsed, err)
+	}
+
+	err = cliRun([]string{"mago", "arm64", "--boot", name, "--repair-boot"}, run)
+	if err != nil || parsed.boot != name || !parsed.repairBoot || parsed.install {
+		t.Fatalf("repair options: %+v %v", parsed, err)
 	}
 
 	err = cliRun([]string{"mago", "arm64", "--boot", name, "--firmware", "new ROM.bin"}, run)

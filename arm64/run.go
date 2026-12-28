@@ -17,11 +17,11 @@ import (
 )
 
 type Options struct {
-	Firmware, Restore, Boot string
-	Kernel, Initrd          string
-	Install, Watch          bool
-	Iterations              int
-	Version                 string
+	Firmware, Restore, Boot    string
+	Kernel, Initrd             string
+	Install, Watch, RepairBoot bool
+	Iterations                 int
+	Version                    string
 }
 
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
@@ -42,7 +42,7 @@ func Run(ctx context.Context, opts Options) error {
 
 		defer machine.Close()
 
-		return bootRestoredMachine(ctx, self, machine.dir, opts.Firmware)
+		return bootRestoredMachine(ctx, self, machine.dir, opts, nil)
 	}
 
 	var (
@@ -126,6 +126,7 @@ func Run(ctx context.Context, opts Options) error {
 				return fmt.Errorf("VMApple DFU: %w", err)
 			}
 
+			session.newBootNonce()
 			mode = "install"
 			diskDir = machine.dir
 			message = "Starting macOS 27 restore on OpenVMM (experimental, 1 CPU, 4 GiB)"
@@ -204,7 +205,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 
 		if err == nil && opts.Install {
-			err = bootRestoredMachine(ctx, self, diskDir, "")
+			err = bootRestoredMachine(ctx, self, diskDir, opts, session)
 		}
 	} else {
 		cmd.Stdout = os.Stdout
@@ -297,13 +298,20 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 
 // Enter the ROM in a new OpenVMM process, retaining the machine lock
 // across both stages. No restore media is passed to the second process.
-func bootRestoredMachine(ctx context.Context, self, dir, firmware string) error {
+func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fresh *restoreSession) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 
-	rom, err := diskFirmware(ctx, dir, firmware)
+	rom, err := diskFirmware(ctx, dir, opts.Firmware)
 	if err != nil {
 		return err
+	}
+
+	if opts.RepairBoot || fresh != nil {
+		err = prepareBootSlot(ctx, self, dir, rom, opts.Version, fresh)
+		if err != nil {
+			return fmt.Errorf("preparing boot slot for %s: %w", filepath.Base(dir), err)
+		}
 	}
 
 	if ui.Verbose {
@@ -314,7 +322,7 @@ func bootRestoredMachine(ctx context.Context, self, dir, firmware string) error 
 	if !ui.Quiet {
 		ui.Log.Subf("Cold boot of %s using %s\n", filepath.Base(dir), filepath.Base(rom))
 
-		if firmware == "" {
+		if opts.Firmware == "" {
 			ui.Log.Subf("To retry without restoring, run %s -v arm64 --boot %s\n", filepath.Base(self), filepath.Base(dir))
 		}
 

@@ -23,6 +23,7 @@ type options struct {
 	args                                                             []string
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
+	repairBoot                                                       bool
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
 	timeout                                                          time.Duration
@@ -272,6 +273,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	add("arm64", "Test ARM64 translation, VMApple firmware, Linux and XNU (experimental)", &cli.StringFlag{
 		Name:  "boot",
 		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
+	}, &cli.BoolFlag{
+		Name:  "repair-boot",
+		Usage: "With --boot, request a new Apple ticket for a missing boot nonce and back up AUX before repair",
 	}, &cli.StringFlag{
 		Name:  "restore",
 		Usage: "Boot macOS 27.3.1 restore services (apple or local " + arm64.IPSWBuild + " IPSW). Probe only by default",
@@ -315,6 +319,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			firmware:   cmd.String("firmware"),
 			restore:    cmd.String("restore"),
 			boot:       cmd.String("boot"),
+			repairBoot: cmd.Bool("repair-boot"),
 			install:    cmd.Bool("install"),
 			license:    cmd.Bool("accept-license"),
 			kernel:     cmd.String("kernel"),
@@ -336,6 +341,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
 
 		switch {
+		case opts.repairBoot && !bootSet:
+			return options{}, errors.New("--repair-boot requires --boot")
 		case bootSet && strings.TrimSpace(opts.boot) == "":
 			return options{}, errors.New("--boot requires an installation name")
 		case bootSet && bootConflict:
@@ -531,6 +538,7 @@ func execute(ctx context.Context, opts options) error {
 			Firmware:   opts.firmware,
 			Restore:    opts.restore,
 			Boot:       opts.boot,
+			RepairBoot: opts.repairBoot,
 			Install:    opts.install,
 			Watch:      opts.mode == "watch",
 			Kernel:     opts.kernel,

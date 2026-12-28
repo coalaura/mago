@@ -28,6 +28,7 @@ pub(super) use xnu::{RestoreWatch, booted, waiting_for_host};
 pub use xnu::{cold_boot, xnu};
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(super) const LLB_ENTRY: u64 = 0x7004_8000;
 const RAM: usize = 4 << 30;
 const AUX_SIZE: u64 = 32 << 20;
 const ROOT_SIZE: u64 = 64 << 30;
@@ -41,6 +42,12 @@ const MAX_REQUEST: usize = 8 << 20;
 const MAX_PAC_CONTEXTS: usize = 16_384;
 const REGION: &str = "D/A";
 const MODEL_NUMBER: &str = "VM0001";
+
+enum Probe {
+    Storage,
+    Dfu,
+    Llb,
+}
 
 #[derive(Default)]
 pub(super) struct IoProfile {
@@ -128,6 +135,7 @@ pub(super) struct Devices {
     contexts: BTreeMap<(u32, u64), [u64; 4]>,
     user_keys: Option<[u64; 4]>,
     borrowed_keys: Option<[u64; 4]>,
+    pub(super) verify_llb: bool,
     usb_probe: bool,
     dfu: Option<dfu::Dfu>,
 }
@@ -310,6 +318,7 @@ impl Devices {
             contexts: BTreeMap::new(),
             user_keys: None,
             borrowed_keys: None,
+            verify_llb: false,
             usb_probe: false,
             dfu: None,
         }
@@ -392,7 +401,7 @@ impl Devices {
     }
 
     pub fn complete(&self) -> bool {
-        !self.test && self.probed()
+        !self.test && !self.verify_llb && self.probed()
     }
 
     pub fn summary(&self) {
@@ -702,14 +711,20 @@ pub(super) fn installed_userspace(output: &str) -> bool {
 }
 
 pub fn firmware(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
-    run_firmware(path, dir, verbose, false)
+    run_firmware(path, dir, verbose, Probe::Storage)
 }
 
 pub fn dfu(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
-    run_firmware(path, dir, verbose, true)
+    run_firmware(path, dir, verbose, Probe::Dfu)
 }
 
-fn run_firmware(path: &Path, dir: &Path, verbose: bool, read_nonces: bool) -> Result<()> {
+// Run the unmodified ROM against a staged, read-only AUX before committing
+// a new personalization. No root disk, VM keys or real NVRAM are required.
+pub fn verify_llb(path: &Path, dir: &Path, verbose: bool) -> Result<()> {
+    run_firmware(path, dir, verbose, Probe::Llb)
+}
+
+fn run_firmware(path: &Path, dir: &Path, verbose: bool, probe: Probe) -> Result<()> {
     let mut rom = Vec::new();
     File::open(path)
         .with_context(|| path.display().to_string())?
@@ -717,10 +732,11 @@ fn run_firmware(path: &Path, dir: &Path, verbose: bool, read_nonces: bool) -> Re
         .read_to_end(&mut rom)?;
     let identity = read_identity(dir)?;
     let mut devices = Devices::new(RAM, identity, verbose);
+    devices.verify_llb = matches!(probe, Probe::Llb);
 
     for (index, (name, size)) in DISKS.into_iter().enumerate() {
         let path = dir.join(name);
-        if index == 0 && !path.try_exists()? {
+        if index == 0 && (devices.verify_llb || !path.try_exists()?) {
             continue;
         }
 
@@ -741,7 +757,7 @@ fn run_firmware(path: &Path, dir: &Path, verbose: bool, read_nonces: bool) -> Re
         );
     }
 
-    if read_nonces {
+    if matches!(probe, Probe::Dfu) {
         let usb = dfu::Dfu::default();
         let descriptor = usb.descriptor.clone();
         devices.dfu = Some(usb);
@@ -751,7 +767,10 @@ fn run_firmware(path: &Path, dir: &Path, verbose: bool, read_nonces: bool) -> Re
     }
 
     devices.start(&rom)?;
-    println!("VMApple firmware probe passed | boot storage read, USB restore probe reached");
+    if matches!(probe, Probe::Storage) {
+        println!("VMApple firmware probe passed | boot storage read, USB restore probe reached");
+    }
+
     Ok(())
 }
 

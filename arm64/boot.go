@@ -177,7 +177,9 @@ func inspectBootSlots(aux io.ReaderAt, ecid uint64) error {
 func bootPayload(data []byte, ecid uint64) (string, error) {
 	var ticket []byte
 
-	parts := make([]string, 0, len(bootComponents)+1)
+	nonceState := "unknown"
+
+	parts := make([]string, 0, len(bootComponents)+2)
 
 	for index, component := range bootComponents {
 		var (
@@ -204,6 +206,7 @@ func bootPayload(data []byte, ecid uint64) (string, error) {
 
 		if index == 0 {
 			ticket = manifest.Bytes
+			nonceState = bootNonceSummary(data[:len(data)-len(rest)], ticket)
 		} else if !bytes.Equal(ticket, manifest.Bytes) {
 			return "", errors.New("LLB and logo have different tickets")
 		}
@@ -213,8 +216,29 @@ func bootPayload(data []byte, ecid uint64) (string, error) {
 		data = rest
 	}
 
-	parts = append(parts, ticketIdentitySummary(ticket, ecid))
+	parts = append(parts, ticketIdentitySummary(ticket, ecid), "LLB nonce="+nonceState)
 	return strings.Join(parts, ", "), nil
+}
+
+func bootNonceSummary(data, ticket []byte) string {
+	image, err := parseBootImage(data)
+	if err != nil {
+		return "unknown"
+	}
+
+	hash, ok := ticketNonce(ticket)
+	if !ok {
+		return "unknown"
+	}
+
+	switch {
+	case hash == bootNonceHash(image.nonce):
+		return "match"
+	case image.nonce == [8]byte{}:
+		return "zero/mismatch (retry with --repair-boot)"
+	default:
+		return "mismatch"
+	}
 }
 
 func reportBootVariables(dir, phase string) {

@@ -50,6 +50,11 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
             Path::new(&dir),
             verbose,
         )),
+        (Some("verify-llb"), Some(path), Some(dir), None) => Some(mago_arm64::verify_llb(
+            Path::new(&path),
+            Path::new(&dir),
+            verbose,
+        )),
         (Some("dfu"), Some(path), Some(dir), None) => {
             Some(mago_arm64::dfu(Path::new(&path), Path::new(&dir), verbose))
         }

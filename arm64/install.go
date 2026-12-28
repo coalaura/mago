@@ -53,6 +53,7 @@ type restoreSession struct {
 	ctx                          context.Context
 	ecid                         uint64
 	nonces                       firmwareNonces
+	bootNonce                    [8]byte
 	signing                      *http.Client
 	version                      string
 	systemTicket, recoveryTicket []byte

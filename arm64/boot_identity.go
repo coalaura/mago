@@ -24,19 +24,19 @@ type manifestIdentityField struct {
 	value uint64
 }
 
-func ticketIdentitySummary(ticket []byte, ecid uint64) string {
+func ticketIdentity(ticket []byte, ecid uint64) (string, bool) {
 	var manifest manifestBody
 
 	rest, err := asn1.Unmarshal(ticket, &manifest)
 	if err != nil || len(rest) != 0 || manifest.Magic != "IM4M" {
-		return "unrecognized IM4M"
+		return "unrecognized IM4M", false
 	}
 
 	body, _ := manifestField(manifest.Body, "MANB")
 
 	properties, ok := manifestField(body, "MANP")
 	if !ok {
-		return "missing IM4M identity"
+		return "missing IM4M identity", false
 	}
 
 	expected := [...]manifestIdentityField{
@@ -45,6 +45,7 @@ func ticketIdentitySummary(ticket []byte, ecid uint64) string {
 		{name: "BORD", value: 0x20},
 		{name: "SDOM", value: 1},
 	}
+	matches := true
 	fields := make([]string, 0, len(expected))
 
 	for _, field := range expected {
@@ -62,15 +63,22 @@ func ticketIdentitySummary(ticket []byte, ecid uint64) string {
 			}
 		}
 
+		matches = matches && state == "match"
 		fields = append(fields, fmt.Sprintf("%s=%s", field.name, state))
 	}
 
-	return strings.Join(fields, " ")
+	return strings.Join(fields, " "), matches
+}
+
+func ticketIdentitySummary(ticket []byte, ecid uint64) string {
+	summary, _ := ticketIdentity(ticket, ecid)
+
+	return summary
 }
 
 // Read just the named, private four-character tags inside the signed
 // manifest body. Don't search certificates, signatures or opaque payloads.
-// This is diagnostic only. The firmware remains responsible for trust.
+// The firmware remains responsible for authenticating these properties.
 func manifestField(set asn1.RawValue, name string) (asn1.RawValue, bool) {
 	var empty asn1.RawValue
 

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
 
-pub use apple::{cold_boot, dfu, firmware, xnu};
+pub use apple::{cold_boot, dfu, firmware, verify_llb, xnu};
 pub use console::Console;
 
 const BASE: u64 = 0x4000_0000;
@@ -307,7 +307,7 @@ impl Vp {
                 }
             }
             ensure!(
-                dev.probed(),
+                dev.probed() && (!dev.verify_llb || self.frame.pc == apple::LLB_ENTRY),
                 "firmware exited before completing the storage probe"
             );
         }
@@ -631,6 +631,17 @@ impl Vp {
 
         loop {
             if let Target::Apple(dev) = &self.boot.target {
+                // 26C91 queries USB on both the successful and failure paths.
+                // For a staged LLB, require the actual ROM handoff instead.
+                if dev.verify_llb && dev.board.ram(self.frame.pc, 4).is_some() {
+                    ensure!(
+                        self.frame.pc == apple::LLB_ENTRY && dev.probed(),
+                        "unexpected VMApple firmware handoff at {:#x}",
+                        self.frame.pc
+                    );
+                    return Ok(());
+                }
+
                 if dev.complete() {
                     if self.boot.verbose {
                         let granule = match self.mmu.tcr >> 14 & 3 {
