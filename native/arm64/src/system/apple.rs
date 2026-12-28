@@ -32,6 +32,10 @@ const RAM: usize = 4 << 30;
 const AUX_SIZE: u64 = 32 << 20;
 const ROOT_SIZE: u64 = 64 << 30;
 const DISKS: [(&str, u64); 2] = [("root.img", ROOT_SIZE), ("aux.img", AUX_SIZE)];
+const BDIF_USB_INDEX: usize = 16;
+const BDIF_USB_STATUS: u64 = BDIF + ((BDIF_USB_INDEX as u64) << 16);
+const BDIF_READ: u32 = 0x30001;
+const BDIF_WRITE: u32 = 0x10001;
 const SECTOR_SIZE: u64 = 512;
 const MAX_REQUEST: usize = 8 << 20;
 const MAX_PAC_CONTEXTS: usize = 16_384;
@@ -44,6 +48,34 @@ pub(super) struct IoProfile {
     pub(super) usb_time: Duration,
     pub(super) disk_time: Duration,
     pub(super) root_bytes: u64,
+}
+
+// Counts firmware BDIF traffic only.
+#[derive(Default)]
+struct BootTrace {
+    reads: [u64; DISKS.len()],
+    writes: [u64; DISKS.len()],
+    usb_queries: u64,
+    pc: u64,
+}
+
+impl BootTrace {
+    fn summary(&self) -> String {
+        format!(
+            "BDIF AUX reads={} writes={}, root reads={} writes={}, USB status queries={}",
+            self.reads[1], self.writes[1], self.reads[0], self.writes[0], self.usb_queries
+        )
+    }
+
+    fn transfer(&mut self, index: usize, write: bool) -> u64 {
+        let number = self.reads.iter().sum::<u64>() + self.writes.iter().sum::<u64>() + 1;
+        if write {
+            self.writes[index] += 1;
+        } else {
+            self.reads[index] += 1;
+        }
+        number
+    }
 }
 
 pub(super) struct Devices {
@@ -59,6 +91,7 @@ pub(super) struct Devices {
     pub(super) user_calls: u64,
     pub(super) config_read: bool,
     reads: u64,
+    trace: BootTrace,
     pub(super) test: bool,
     pac_ids: [u64; 2],
     contexts: BTreeMap<(u32, u64), [u64; 4]>,
@@ -193,7 +226,7 @@ impl Devices {
             .poll_restore(&mut dma, dist)
     }
 
-    pub(super) fn finish_restore(&self) -> Result<()> {
+    pub(super) fn finish_storage(&self) -> Result<()> {
         let bus = self.platform.bus.as_ref();
         if self.disk_boot {
             return bus.context("missing boot storage")?.flush();
@@ -239,6 +272,7 @@ impl Devices {
             user_calls: 0,
             config_read: false,
             reads: 0,
+            trace: BootTrace::default(),
             test: false,
             pac_ids: [0; 2],
             contexts: BTreeMap::new(),
@@ -338,6 +372,35 @@ impl Devices {
         }
     }
 
+    pub(super) fn boot_summary(&self) -> String {
+        self.trace.summary()
+    }
+
+    // Snapshot the call site while the USB status load is still pending.
+    // Avoid tracing every dispatch after XNU starts.
+    pub(super) fn boot_access(
+        &mut self,
+        pc: u64,
+        lr: u64,
+        pa: u64,
+        load: bool,
+        history: &[u64; 16],
+        entries: u64,
+    ) {
+        if !self.disk_boot {
+            return;
+        }
+        self.trace.pc = pc;
+        if self.verbose && load && pa == BDIF_USB_STATUS && self.trace.usb_queries == 0 {
+            let mut recent = *history;
+            recent.rotate_left(entries as usize % history.len());
+            eprintln!(
+                "VMApple | before USB status read PC={pc:#x} LR={lr:#x}, {}, dispatch PCs {recent:x?}",
+                self.trace.summary()
+            );
+        }
+    }
+
     pub fn access(
         &mut self,
         ram: &GuestMemory,
@@ -352,26 +415,30 @@ impl Devices {
         );
         let index = ((pa - BDIF) >> 16) as usize;
         let reg = pa & 0xffff;
-        if index == 16
+        if index == BDIF_USB_INDEX
             && let Some(usb) = &mut self.dfu
         {
             return usb.access(self.board, ram, cache, reg, bytes, load);
         }
-        // An empty AUX disk leads AVPBooter to enumerate USB restore media.
-        if index == 16 && reg == 0 && load {
-            ensure!(
-                !self.disk_boot,
-                "VMApple cold boot fell back to USB restore after {} boot reads",
-                self.reads
-            );
-            self.usb_probe = self.config_read && self.reads > 0;
-            if self.verbose {
-                eprintln!("VMApple | USB status read at {pa:#x}");
+        if index == BDIF_USB_INDEX && reg == 0 && load {
+            if self.disk_boot {
+                // The firmware can probe for USB even when booting from disk.
+                self.trace.usb_queries += 1;
+                if self.verbose && self.trace.usb_queries == 1 {
+                    eprintln!("VMApple | BDIF USB disconnected, continuing firmware execution");
+                }
+            } else {
+                self.usb_probe = self.config_read && self.reads > 0;
+                if self.verbose {
+                    eprintln!("VMApple | USB status read at {pa:#x}");
+                }
             }
             bytes.fill(0);
             return Ok(());
         }
-        ensure!(index < DISKS.len(), "unknown VMApple boot device at {pa:#x}");
+        if index >= DISKS.len() {
+            bail!("unknown VMApple boot device at {pa:#x}");
+        }
         if load {
             let value: u64 = match reg {
                 0 | 0x10 | 0x400 => 1,
@@ -430,7 +497,7 @@ impl Devices {
         );
         let device = if index == 0 { "root" } else { "AUX" };
         let status_byte = match flags {
-            0x30001 => {
+            BDIF_READ => {
                 self.buffer.resize(len, 0);
                 if self.disk_boot {
                     self.boot_io(index, offset, false)?;
@@ -445,7 +512,10 @@ impl Devices {
                     cache.written(page * PAGE);
                 }
                 ram.write_at(target, &self.buffer)?;
-                if self.verbose && (self.reads < 2 || self.reads.is_multiple_of(1024)) {
+                if !self.disk_boot
+                    && self.verbose
+                    && (self.reads < 2 || self.reads.is_multiple_of(1024))
+                {
                     eprintln!(
                         "VMApple | {device} read offset={offset:#x} bytes={len} DMA={data:#x}"
                     );
@@ -453,15 +523,26 @@ impl Devices {
                 self.reads += 1;
                 0u8
             }
-            0x10001 if self.disk_boot => {
+            BDIF_WRITE if self.disk_boot => {
                 self.buffer.resize(len, 0);
                 ram.read_at(target, &mut self.buffer)?;
                 self.boot_io(index, offset, true)?;
                 0
             }
-            0x10001 => 1, // Disks are read-only during the probe.
+            BDIF_WRITE => 1, // Disks are read-only during the probe.
             _ => bail!("unknown BDIF operation {flags:#x}"),
         };
+        if self.disk_boot {
+            let write = flags == BDIF_WRITE;
+            let number = self.trace.transfer(index, write);
+            if self.verbose {
+                let operation = if write { "write" } else { "read" };
+                eprintln!(
+                    "VMApple | BDIF #{number} {device} {operation} offset={offset:#x} bytes={len} DMA={data:#x} PC={:#x}",
+                    self.trace.pc
+                );
+            }
+        }
         cache.written(result);
         ram.write_plain(status, &status_byte)?;
         Ok(())
@@ -474,6 +555,14 @@ impl Devices {
             .context("missing boot storage")?
             .boot_disk(index)?
             .boot_io(offset, &mut self.buffer, write)
+            .with_context(|| {
+                format!(
+                    "BDIF {} {} at {offset:#x}, {} bytes",
+                    DISKS[index].0,
+                    if write { "write" } else { "read" },
+                    self.buffer.len()
+                )
+            })
     }
 }
 
@@ -608,6 +697,32 @@ mod tests {
         vp.frame.x[1] = 0;
         vp.apple_hvc(0xc1000005).unwrap();
         assert_eq!(vp.boot.target.apple().unwrap().diversifier(false), None);
+    }
+
+    #[test]
+    fn disk_boot_observes_disconnected_usb_without_completing_a_probe() {
+        let mut dev = Devices::new(1 << 20, 7, false);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        let mut cache = Cache::default();
+        let mut word = [0xff; 4];
+        dev.disk_boot = true;
+        dev.reads = 36;
+        dev.config_read = true;
+        for queries in 1..=2 {
+            dev.access(&ram, &mut cache, BDIF_USB_STATUS, &mut word, true)
+                .unwrap();
+            assert_eq!(word, [0; 4]);
+            assert_eq!(dev.trace.usb_queries, queries);
+            assert!(!dev.complete());
+        }
+        assert!(
+            dev.access(&ram, &mut cache, BDIF_USB_STATUS, &mut word, false)
+                .is_err()
+        );
+        dev.disk_boot = false;
+        dev.access(&ram, &mut cache, BDIF_USB_STATUS, &mut word, true)
+            .unwrap();
+        assert!(dev.complete());
     }
 
     #[test]

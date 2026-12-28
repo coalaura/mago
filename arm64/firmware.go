@@ -41,6 +41,21 @@ func firmwareDir() string {
 }
 
 func prepareFirmware(ctx context.Context, source string) (string, error) {
+	path, err := firmwarePath(ctx, source)
+	if err != nil {
+		return "", err
+	}
+
+	err = initFirmwareState(firmwareDir())
+	if err != nil {
+		return "", err
+	}
+
+	return path, nil
+}
+
+// Disk boots resolve the ROM without initializing probe state.
+func firmwarePath(ctx context.Context, source string) (string, error) {
 	if source == "apple" {
 		path, err := cachedFirmware(ctx)
 		if err != nil {
@@ -57,11 +72,6 @@ func prepareFirmware(ctx context.Context, source string) (string, error) {
 
 	if !info.Mode().IsRegular() || info.Size() < 4 || info.Size() > 1<<20 || info.Size()%4 != 0 {
 		return "", errors.New("expected a raw ARM64 firmware image (4 bytes to 1 MiB, word aligned)")
-	}
-
-	err = initFirmwareState(firmwareDir())
-	if err != nil {
-		return "", err
 	}
 
 	return source, nil

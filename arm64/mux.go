@@ -410,8 +410,20 @@ func (mux *restoreMux) validAck(ack uint32) bool {
 	return int32(ack-mux.acknowledged) >= 0 && int32(mux.sent-ack) >= 0
 }
 
+// Do not confirm disk writes while a split plist is still arriving, even
+// if the guest acknowledged every byte of the final response.
+func (mux *restoreMux) finalAcknowledged(session *restoreSession) bool {
+	restoreFinished := session.finished && session.fileData == nil && len(session.services) == 0
+
+	return mux.controlChannel() && restoreFinished && mux.streamDrained()
+}
+
+func (mux *restoreMux) streamDrained() bool {
+	return mux.connected && len(mux.incoming) == 0 && len(mux.outgoing) == 0 && mux.sent == mux.acknowledged
+}
+
 func (mux *restoreMux) drained() bool {
-	if !mux.connected || len(mux.outgoing) != 0 || mux.sent != mux.acknowledged || len(mux.incoming) != 0 {
+	if !mux.streamDrained() {
 		return false
 	}
 
@@ -427,16 +439,18 @@ func (mux *restoreMux) drained() bool {
 func (mux *restoreMux) reset(flags byte, seq, ack uint32, data []byte, session *restoreSession) error {
 	previous := mux.acknowledged
 	validFlags := flags == muxRST || flags == muxRST|muxACK
-	valid := mux.connected && validFlags && seq == mux.received && mux.validAck(ack)
 
-	if valid && !mux.controlChannel() {
+	valid := mux.connected && validFlags && seq == mux.received && mux.validAck(ack)
+	bareReset := len(data) == 0
+
+	if valid && (!mux.controlChannel() || session.finished && bareReset) {
 		mux.acknowledge(ack, session)
 	}
 
 	// A refused connection or flow-control failure is never an orderly close.
 	reason := resetReason(data)
 	failed := reason == "connection refused" || reason == "overflow" || reason == "amnesia"
-	orderly := valid && mux.drained() && !failed
+	orderly := valid && !failed && (mux.drained() || bareReset && mux.finalAcknowledged(session))
 
 	if !orderly || ui.Verbose {
 		local, remote := mux.ports()
@@ -552,7 +566,9 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 	}
 
 	if flags&muxFIN != 0 {
-		if !mux.drained() || seq+uint32(len(data)) != mux.received {
+		drained := mux.drained() || mux.finalAcknowledged(session)
+
+		if !drained || seq+uint32(len(data)) != mux.received {
 			return nil, errors.New("premature restore disconnect")
 		}
 
@@ -814,10 +830,11 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 
 			// Do not release the engine until the guest has acknowledged
 			// the final response (including ReceivedFinalStatusMsg).
-			if session.finished && session.fileData == nil && len(control.outgoing) == 0 && control.acknowledged == control.sent {
+			if control.finalAcknowledged(session) {
 				end := byte(endSession)
 
 				if session.started {
+					ui.Debug("VMApple | final restore response acknowledged, %d trailing messages", session.trailingMessages)
 					end = confirmWrites
 				}
 

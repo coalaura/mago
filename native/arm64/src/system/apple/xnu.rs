@@ -625,6 +625,13 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
     File::open(rom)?
         .take(super::ROM_SIZE as u64 + 1)
         .read_to_end(&mut bytes)?;
+    if verbose {
+        eprintln!(
+            "VMApple | cold boot reset PC={:#x}, ROM={} bytes, starting disk firmware",
+            super::RESET,
+            bytes.len()
+        );
+    }
     let ram = dev.memory(&bytes)?;
     super::super::boot(
         ram,

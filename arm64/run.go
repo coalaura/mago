@@ -42,7 +42,7 @@ func Run(ctx context.Context, opts Options) error {
 
 		defer machine.Close()
 
-		return bootRestoredMachine(ctx, self, machine.dir)
+		return bootRestoredMachine(ctx, self, machine.dir, opts.Firmware)
 	}
 
 	var (
@@ -204,7 +204,7 @@ func Run(ctx context.Context, opts Options) error {
 		}
 
 		if err == nil && opts.Install {
-			err = bootRestoredMachine(ctx, self, diskDir)
+			err = bootRestoredMachine(ctx, self, diskDir, "")
 		}
 	} else {
 		cmd.Stdout = os.Stdout
@@ -297,20 +297,31 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 
 // Enter the ROM in a new OpenVMM process, retaining the machine lock
 // across both stages. No restore media is passed to the second process.
-func bootRestoredMachine(ctx context.Context, self, dir string) error {
+func bootRestoredMachine(ctx context.Context, self, dir, firmware string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 
-	if !ui.Quiet {
-		ui.Log.Subf("To retry this boot without restoring, run %s -v arm64 --boot %s\n", filepath.Base(self), filepath.Base(dir))
+	if firmware == "" {
+		firmware = "apple"
 	}
 
-	rom, err := cachedFirmware(ctx)
+	rom, err := firmwarePath(ctx, firmware)
 	if err != nil {
 		return err
 	}
 
+	if ui.Verbose {
+		inspectBoot(dir, rom)
+		defer reportBootVariables(dir, "after")
+	}
+
 	if !ui.Quiet {
+		ui.Log.Subf("Cold boot of %s using %s\n", filepath.Base(dir), filepath.Base(rom))
+
+		if firmware == "apple" {
+			ui.Log.Subf("To retry without restoring, run %s -v arm64 --boot %s\n", filepath.Base(self), filepath.Base(dir))
+		}
+
 		ui.Log.Stepln("Attempting a cold boot from the restored disks (serial console)")
 	}
 

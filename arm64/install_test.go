@@ -328,6 +328,131 @@ func TestRestoreTransportCompletion(t *testing.T) {
 	if err != nil || len(batch) != 1 || !bytes.Contains(batch[0], []byte("ReceivedFinalStatusMsg")) || !session.finished || mux.sent == mux.acknowledged {
 		t.Fatal("missing final status handshake")
 	}
+
+	if mux.finalAcknowledged(&session) {
+		t.Fatal("released disks before final ACK")
+	}
+
+	checkpoint := dict{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "cleanup_send_final_status", "CHECKPOINT_COMPLETE": true, "CHECKPOINT_RESULT": uint64(0)}
+	tail := frame(checkpoint)
+
+	_, err = mux.accept(deviceTCP(muxACK, mux.received, mux.sent, tail[:3]), &session)
+	if err != nil || mux.finalAcknowledged(&session) {
+		t.Fatalf("split final checkpoint: %v", err)
+	}
+
+	_, err = mux.accept(deviceTCP(muxFIN|muxACK, mux.received, mux.sent, tail[3:]), &session)
+	if err != nil || !mux.finalAcknowledged(&session) || session.trailingMessages != 1 {
+		t.Fatalf("final FIN: %v", err)
+	}
+
+	finalFlags := [...]byte{muxACK, muxRST, muxRST | muxACK}
+
+	for _, flags := range finalFlags {
+		session := restoreSession{started: true}
+		control := restoreMux{connected: true}
+		payload := append(frame(status), tail...)
+		payload = append(payload, frame(dict{"MsgType": "ProgressMsg", "Progress": uint64(100)})...)
+		payload = append(payload, frame(status)...)
+
+		packets, err := control.accept(deviceTCP(muxACK, 0, 0, payload), &session)
+		if err != nil || len(packets) != 1 || bytes.Count(packets[0], []byte("ReceivedFinalStatusMsg")) != 1 || control.finalAcknowledged(&session) {
+			t.Fatalf("coalesced drain: %v", err)
+		}
+
+		_, err = control.accept(deviceTCP(flags, control.received, control.sent, nil), &session)
+		if err != nil || !control.finalAcknowledged(&session) || session.trailingMessages != 3 {
+			t.Fatalf("final ACK %#x: %v", flags, err)
+		}
+	}
+}
+
+func TestLateRestoreFailures(t *testing.T) {
+	invalidMessages := []dict{
+		{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "cleanup_send_final_status", "CHECKPOINT_COMPLETE": true, "CHECKPOINT_RESULT": int64(-1)},
+		{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "cleanup", "CHECKPOINT_COMPLETE": true, "CHECKPOINT_RESULT": "0"},
+		{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "cleanup", "CHECKPOINT_COMPLETE": true, "CHECKPOINT_ERROR": "failed"},
+		{"MsgType": "DataRequestMsg"},
+		{"MsgType": "AsyncDataRequestMsg"},
+		{"MsgType": "StatusMsg", "Status": uint64(9)},
+		{"MsgType": "StatusMsg"},
+		{"MsgType": "ProgressMsg", "Progress": uint64(101)},
+		{"MsgType": "AsyncWait", "AMRError": uint64(5)},
+		{"MsgType": "Other"},
+	}
+
+	for _, message := range invalidMessages {
+		session := restoreSession{started: true, finished: true}
+
+		_, err := session.handle(message)
+		if err == nil {
+			t.Fatalf("accepted late message %v", message)
+		}
+	}
+
+	closeFlags := [...]byte{muxACK | muxFIN, muxRST}
+
+	for _, flags := range closeFlags {
+		session := restoreSession{started: true, finished: true}
+		mux := restoreMux{connected: true, sent: 12}
+
+		_, err := mux.accept(deviceTCP(flags, 0, 11, nil), &session)
+		if err == nil {
+			t.Fatalf("premature close %#x", flags)
+		}
+	}
+}
+
+func TestFinalRestorePipe(t *testing.T) {
+	// Start at the end of an install. Split the cleanup plist across the
+	// packet acknowledging ReceivedFinalStatusMsg and the following packet.
+	var (
+		request  bytes.Buffer
+		response bytes.Buffer
+	)
+
+	write := func(frame []byte) {
+		request.Write(binary.BigEndian.AppendUint32(nil, uint32(len(frame))))
+		request.Write(frame)
+	}
+
+	write(nil)
+	write(deviceTCP(muxACK|muxSYN, 0, 1, nil))
+
+	var replies restoreMux
+
+	err := replies.enqueue(dict{"Request": "QueryType", "Label": "mago"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	status := restoreFrame(t, dict{"MsgType": "StatusMsg", "Status": uint64(0)})
+	write(deviceTCP(muxACK, 1, 1+uint32(len(replies.outgoing)), status))
+
+	err = replies.enqueue(dict{"MsgType": "ReceivedFinalStatusMsg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seq := 1 + uint32(len(status))
+	ack := 1 + uint32(len(replies.outgoing))
+	tail := restoreFrame(t, dict{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "cleanup_send_final_status"})
+	write(deviceTCP(muxACK, seq, ack, tail[:3]))
+	write(deviceTCP(muxACK, seq+3, ack, tail[3:]))
+
+	session := restoreSession{started: true}
+
+	err = serveRestore(&request, &response, &session)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := response.Bytes()
+	confirmed := len(out) != 0 && out[len(out)-1] == confirmWrites
+
+	if request.Len() != 0 || session.trailingMessages != 1 || !confirmed || bytes.Count(out, []byte("ReceivedFinalStatusMsg")) != 1 {
+		t.Fatal("expected a single acknowledged final response followed by disk confirmation")
+	}
 }
 
 func TestRestoreProbePipe(t *testing.T) {

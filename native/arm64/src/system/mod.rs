@@ -310,7 +310,7 @@ impl Vp {
             );
         }
         if let Target::Xnu(dev) = &self.boot.target {
-            dev.finish_restore()?;
+            dev.finish_storage()?;
             if dev.disk_boot {
                 ensure!(
                     dev.config_read && apple::installed_userspace(&serial),
@@ -559,6 +559,25 @@ impl Vp {
         if let Target::Apple(dev) = &self.boot.target {
             dev.summary();
         }
+        if let Target::Xnu(dev) = &self.boot.target
+            && dev.disk_boot
+        {
+            if self.boot.verbose {
+                eprintln!(
+                    "VMApple | cold boot stopped at PC={:#x} after {} instructions, {}",
+                    self.frame.pc,
+                    self.instructions,
+                    dev.boot_summary()
+                );
+            }
+            // On a normal power-off report() flushes both disks. A guest
+            // reset or fault must also persist firmware writes such as NVRAM.
+            if let Err(cause) = &result
+                && let Err(flush) = dev.finish_storage()
+            {
+                bail!("cold boot failed ({cause:#}), flushing disks also failed: {flush:#}");
+            }
+        }
         result.with_context(|| {
             let location = format!(
                 "PC={:#018x} EL{} ESR={:#x} FAR={:#x} after {} instructions",
@@ -591,6 +610,8 @@ impl Vp {
         let mut profile = (self.boot.verbose && matches!(self.boot.target, Target::Xnu(_)))
             .then(profile::Profile::new);
         let mut irq_poll = 0;
+        let mut trace_first_ram_dispatch =
+            self.boot.verbose && matches!(&self.boot.target, Target::Xnu(dev) if dev.disk_boot);
 
         loop {
             if let Target::Apple(dev) = &self.boot.target {
@@ -618,8 +639,20 @@ impl Vp {
             // The supervisor bounds both XNU probes and cold boots. Installs
             // have an inactivity watchdog covering execution and WFI alike.
             if let Target::Xnu(dev) = &mut self.boot.target {
-                if !dev.disk_boot
-                    && self.entries.is_multiple_of(256)
+                if dev.disk_boot {
+                    // This marks execution in RAM without identifying the image.
+                    if trace_first_ram_dispatch && dev.board.ram(self.frame.pc, 4).is_some() {
+                        trace_first_ram_dispatch = false;
+                        let prior = self.entries.wrapping_sub(1) as usize % self.history.len();
+                        eprintln!(
+                            "VMApple | first dispatch in RAM range PC={:#x} previous={:#x} after {} instructions, {}",
+                            self.frame.pc,
+                            self.history[prior],
+                            self.instructions,
+                            dev.boot_summary()
+                        );
+                    }
+                } else if self.entries.is_multiple_of(256)
                     && dev.restore_waiting.load(Ordering::Relaxed)
                 {
                     // Posting the first USB read can complete guest descriptors
@@ -785,7 +818,17 @@ impl Vp {
                 call @ (0xc1000000..=0xc1000006 | 0xc10000f0) if self.mmu.board.apple => {
                     self.apple_hvc(call)?;
                 }
-                0x84000009 => bail!("guest requested a reset"),
+                0x84000009 => {
+                    if let Target::Xnu(dev) = &self.boot.target
+                        && dev.disk_boot
+                    {
+                        bail!(
+                            "firmware or guest requested PSCI SYSTEM_RESET ({})",
+                            dev.boot_summary()
+                        );
+                    }
+                    bail!("guest requested a reset")
+                }
                 0x84000000 => self.frame.x[0] = 0x10000,
                 0x8400000a => {
                     self.frame.x[0] = match self.frame.x[1] as u32 {

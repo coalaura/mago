@@ -28,6 +28,8 @@ const (
 	manifestSHA    = "c041140b13e70c8619aa6cddd5ec73adc9bcae198af2b1c9c48527b915fe2182"
 )
 
+const maxTrailingRestoreMessages = 64
+
 type dict = map[string]any
 
 type buildManifest struct {
@@ -57,6 +59,7 @@ type restoreSession struct {
 	serial                       string
 	media                        *restoreMedia
 	started, finished            bool
+	trailingMessages             int
 	monitor                      *restoreMonitor
 	lastOperation, lastPercent   uint64
 	lastCheckpoint               string
@@ -158,16 +161,67 @@ func (session *restoreSession) start(response dict) (dict, error) {
 	}, nil
 }
 
+// restored can report cleanup while ReceivedFinalStatusMsg is in flight.
+func (session *restoreSession) handleTrailingMessage(kind string, message dict) error {
+	session.trailingMessages++
+
+	if !session.started || session.trailingMessages > maxTrailingRestoreMessages {
+		return fmt.Errorf("unexpected %.80q after restore completion (message %d)", kind, session.trailingMessages)
+	}
+
+	ui.Debug("VMApple | draining final restore status, message %d %.80q", session.trailingMessages, kind)
+
+	statusKeys := [...]string{"AMRError", "Error", "Status", "CHECKPOINT_RESULT"}
+
+	for _, key := range statusKeys {
+		if value, ok := message[key]; ok && !zeroStatus(value) {
+			return fmt.Errorf("restore failed after final status (%.80q, %s=%.100v)", kind, key, value)
+		}
+	}
+
+	switch kind {
+	case "CheckpointMsg":
+		name, _ := message["CHECKPOINT_NAME"].(string)
+		rawComplete, hasComplete := message["CHECKPOINT_COMPLETE"]
+		complete, validComplete := rawComplete.(bool)
+
+		if name == "" || hasComplete && !validComplete {
+			return errors.New("invalid checkpoint after final restore status")
+		}
+
+		if detail, exists := message["CHECKPOINT_ERROR"]; exists && detail != "" {
+			return fmt.Errorf("late restore checkpoint %.100q failed: %.240v", name, detail)
+		}
+
+		ui.Debug("VMApple | final checkpoint %.100q complete=%t", name, complete)
+	case "ProgressMsg":
+		if percent, ok := message["Progress"].(uint64); !ok || percent > 100 {
+			return errors.New("invalid progress after final restore status")
+		}
+	case "PreviousRestoreLogMsg", "AsyncWait":
+		// Informational only. No new work or response after StatusMsg.
+	case "StatusMsg":
+		// An identical success does not generate a second acknowledgement.
+		if !zeroStatus(message["Status"]) {
+			return errors.New("missing status in repeated final restore message")
+		}
+	default:
+		return fmt.Errorf("unexpected message %.80q after final restore status", kind)
+	}
+
+	return nil
+}
+
 func (session *restoreSession) handle(message dict) (dict, error) {
+	kind, _ := message["MsgType"].(string)
+
 	if session.finished {
-		return nil, errors.New("unexpected message after restore completion")
+		return nil, session.handleTrailingMessage(kind, message)
 	}
 
 	if !session.started {
 		return session.start(message)
 	}
-
-	kind, _ := message["MsgType"].(string)
 
 	switch kind {
 	case "ProgressMsg":
@@ -252,6 +306,8 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 		}
 
 		session.finished = true
+
+		ui.Debug("VMApple | accepted final restore status, awaiting acknowledgement")
 
 		return dict{"MsgType": "ReceivedFinalStatusMsg"}, nil
 	case "AsyncWait":

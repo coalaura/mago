@@ -286,7 +286,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Show the guest boot framebuffer in a view-only window",
 	}, &cli.StringFlag{
 		Name:  "firmware",
-		Usage: "Probe the VMApple boot ROM (apple or a local raw image path)",
+		Usage: "Select the VMApple boot ROM (apple or local raw image). Probe unless used with --boot",
 	}, &cli.StringFlag{
 		Name:  "kernel",
 		Usage: "Boot an uncompressed ARM64 Linux Image",
@@ -333,13 +333,13 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		initrdSet := cmd.IsSet("initrd")
 		bootSet := cmd.IsSet("boot")
 		restoreOptions := opts.install || opts.license || opts.mode == "watch"
-		bootConflict := restoreSet || firmwareSet || kernelSet || initrdSet || bench || restoreOptions
+		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
 
 		switch {
 		case bootSet && strings.TrimSpace(opts.boot) == "":
 			return options{}, errors.New("--boot requires an installation name")
 		case bootSet && bootConflict:
-			return options{}, errors.New("--boot cannot be combined with restore, firmware, Linux, watch or benchmark options")
+			return options{}, errors.New("--boot cannot be combined with restore, Linux, watch or benchmark options")
 		case !restoreSet && restoreOptions:
 			return options{}, errors.New("--install, --accept-license and --watch require --restore")
 		case opts.install && !opts.license:

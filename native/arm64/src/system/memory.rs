@@ -383,10 +383,16 @@ impl Vp {
                 self.platform_access(ram, pa, bytes, transfer.load)?;
             } else if map.bdif(pa, len) {
                 self.record_mmio(pa);
-                self.boot
-                    .target
-                    .apple()?
-                    .access(ram, &mut self.cache, pa, bytes, transfer.load)?;
+                let dev = self.boot.target.apple()?;
+                dev.boot_access(
+                    self.frame.pc,
+                    self.frame.x[30],
+                    pa,
+                    transfer.load,
+                    &self.history,
+                    self.entries,
+                );
+                dev.access(ram, &mut self.cache, pa, bytes, transfer.load)?;
                 self.frame.exclusive_size = 0;
             } else {
                 self.device_access(io, poll, pa, bytes, transfer.load)?;
