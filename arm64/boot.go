@@ -251,16 +251,36 @@ func reportBootVariables(dir, phase string) {
 
 	defer aux.Close()
 
-	bank := make([]byte, bootBankSize)
+	banks := make([]byte, chrpBankCount*chrpSize)
 
-	_, err = aux.ReadAt(bank, bootBankOffset)
+	_, err = aux.ReadAt(banks, bootBankOffset)
 	if err != nil {
 		ui.Debug("VMApple | reading NVRAM: %v", err)
 
 		return
 	}
 
-	ui.Debug("VMApple | NVRAM %s boot: %s", phase, bootVariables(bank))
+	if string(banks[:4]) == "3VVN" {
+		ui.Debug("VMApple | NVV3 %s boot: %s", phase, bootVariables(banks[:bootBankSize]))
+
+		return
+	}
+
+	for index := range chrpBankCount {
+		bank := banks[index*chrpSize : (index+1)*chrpSize]
+		if len(bytes.Trim(bank, "\x00")) == 0 {
+			continue
+		}
+
+		info, err := parseCHRP(bank)
+		if err != nil {
+			ui.Debug("VMApple | CHRP bank %d %s boot: %v", index, phase, err)
+
+			continue
+		}
+
+		ui.Debug("VMApple | CHRP bank %d %s boot: %s", index, phase, info)
+	}
 }
 
 // XNU IONVRAMV3Handler uses packed 24-byte store and 36-byte variable

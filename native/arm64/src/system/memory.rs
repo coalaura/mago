@@ -12,7 +12,7 @@ struct Transfer {
     signed: bool,
     wide: bool,
     pair: Option<usize>,
-    writeback: i32,
+    writeback: i64,
     exclusive: bool,
 }
 
@@ -21,7 +21,21 @@ fn authenticated_load(w: u32) -> bool {
 }
 
 pub(super) fn replicate(w: u32) -> bool {
-    w & 0xbffff000 == 0x0d40c000 // LD1R
+    // Only LD1R has a single destination and can use the JIT broadcast.
+    broadcast(w) && single_register_count(w) == 1
+}
+
+fn single_register_count(w: u32) -> usize {
+    // The low opcode bit and R encode the register count minus one.
+    1 + (((w >> 12) & 2) | ((w >> 21) & 1)) as usize
+}
+
+fn broadcast(w: u32) -> bool {
+    w & 0xbf40d000 == 0x0d40c000 && valid_offset(w)
+}
+
+fn valid_offset(w: u32) -> bool {
+    w & (1 << 23) != 0 || w & 0x1f0000 == 0
 }
 
 fn multiple(w: u32) -> bool {
@@ -47,10 +61,10 @@ fn structure(w: u32) -> Result<(usize, usize, usize)> {
     Ok((len * regs, regs, width))
 }
 
-// LD1/ST1 single element, base register without writeback. Q:S:size
+// LD1..4 and ST1..4 single-element forms. Q:S:size
 // gives the byte offset, except bit 10 selects D rather than S.
 fn single_lane(w: u32) -> Option<(usize, usize)> {
-    if w & 0xbfbf2000 != 0x0d000000 {
+    if w & 0xbf000000 != 0x0d000000 || !valid_offset(w) {
         return None;
     }
     let offset = (((w >> 30 & 1) << 3) | (w >> 10 & 7)) as usize;
@@ -116,32 +130,35 @@ impl Vp {
                 exclusive: false,
             }));
         }
-        let structure_transfer = |len, writeback| Transfer {
+        let structure_transfer = |len: usize| Transfer {
             va: base,
             len,
             load: w & (1 << 22) != 0,
             signed: false,
             wide: false,
             pair: None,
-            writeback,
+            // Capture Xm before any destination changes. Rm=31 means
+            // increment by the number of bytes actually transferred.
+            writeback: match (w & (1 << 23) != 0, (w >> 16 & 31) as usize) {
+                (false, _) => 0,
+                (true, 31) => len as i64,
+                (true, rm) => self.frame.x[rm] as i64,
+            },
             exclusive: false,
         };
-        if replicate(w) {
-            return Ok(Some(structure_transfer(1 << (w >> 10 & 3), 0)));
+        if broadcast(w) {
+            let len = single_register_count(w) << (w >> 10 & 3);
+            return Ok(Some(structure_transfer(len)));
         }
-        if let Some((len, _)) = single_lane(w) {
-            return Ok(Some(structure_transfer(len, 0)));
+
+        if let Some((width, _)) = single_lane(w) {
+            return Ok(Some(structure_transfer(width * single_register_count(w))));
         }
+
         if multiple(w) {
             let (len, _, _) = structure(w)?;
-            let writeback = if w & (1 << 23) != 0 {
-                ensure!(w >> 16 & 31 == 31, "unsupported register increment");
-                len as i32
-            } else {
-                ensure!(w >> 16 & 31 == 0, "invalid structure offset");
-                0
-            };
-            return Ok(Some(structure_transfer(len, writeback)));
+            ensure!(valid_offset(w), "invalid structure offset");
+            return Ok(Some(structure_transfer(len)));
         }
 
         if w & 0x3b000000 == 0x18000000 {
@@ -232,7 +249,7 @@ impl Vp {
             signed: mem.signed,
             wide,
             pair: mem.pair,
-            writeback: mem.writeback,
+            writeback: i64::from(mem.writeback),
             exclusive: false,
         }))
     }
@@ -327,7 +344,7 @@ impl Vp {
 
         let vector = w & (1 << 26) != 0;
         let lane = single_lane(w);
-        let offset = lane.map_or(0, |(_, offset)| offset);
+        let single = lane.is_some() || broadcast(w);
         let mut buf = [0u8; 64];
         let regs = [Some(w & 31), transfer.pair.map(|reg| (reg as u32).min(31))];
         let multi = multiple(w);
@@ -336,10 +353,12 @@ impl Vp {
 
             if multi {
                 self.structure_transfer(w, &mut buf, false)?;
+            } else if single {
+                self.element_transfer(w, &mut buf[..count], lane, false);
             } else {
                 for (dst, reg) in buf.chunks_mut(transfer.len).zip(regs.into_iter().flatten()) {
                     let value = if vector {
-                        self.frame.vectors[reg as usize] >> (offset * 8)
+                        self.frame.vectors[reg as usize]
                     } else {
                         u128::from(self.read(reg))
                     };
@@ -397,22 +416,13 @@ impl Vp {
 
         if multi && transfer.load {
             self.structure_transfer(w, &mut buf, true)?;
+        } else if single && transfer.load {
+            self.element_transfer(w, &mut buf[..count], lane, true);
         } else if transfer.load {
             for (src, reg) in buf.chunks(transfer.len).zip(regs.into_iter().flatten()) {
                 if vector {
-                    let mut value = if lane.is_some() {
-                        self.frame.vectors[reg as usize].to_le_bytes()
-                    } else {
-                        [0; 16]
-                    };
-                    if replicate(w) {
-                        let size = if w & (1 << 30) != 0 { 16 } else { 8 };
-                        for dst in value[..size].chunks_exact_mut(transfer.len) {
-                            dst.copy_from_slice(src);
-                        }
-                    } else {
-                        value[offset..offset + transfer.len].copy_from_slice(src);
-                    }
+                    let mut value = [0; 16];
+                    value[..transfer.len].copy_from_slice(src);
                     self.frame.vectors[reg as usize] = u128::from_le_bytes(value);
                     continue;
                 }
@@ -440,10 +450,45 @@ impl Vp {
             self.frame.x[(w >> 5 & 31) as usize] = transfer.va;
         } else if transfer.writeback != 0 {
             let base = &mut self.frame.x[(w >> 5 & 31) as usize];
-            *base = base.wrapping_add_signed(transfer.writeback as i64);
+            *base = base.wrapping_add_signed(transfer.writeback);
         }
 
         Ok(true)
+    }
+
+    fn element_transfer(
+        &mut self,
+        w: u32,
+        buf: &mut [u8],
+        lane: Option<(usize, usize)>,
+        load: bool,
+    ) {
+        let width = buf.len() / single_register_count(w);
+
+        for (index, element) in buf.chunks_exact_mut(width).enumerate() {
+            let reg = &mut self.frame.vectors[(w as usize + index) & 31];
+
+            if let Some((_, offset)) = lane {
+                let mut bytes = reg.to_le_bytes();
+                let lane_bytes = &mut bytes[offset..offset + width];
+
+                if load {
+                    lane_bytes.copy_from_slice(element);
+                    *reg = u128::from_le_bytes(bytes);
+                } else {
+                    element.copy_from_slice(lane_bytes);
+                }
+            } else {
+                let mut bytes = [0; 16];
+                let size = if w & (1 << 30) != 0 { 16 } else { 8 };
+
+                for lane_bytes in bytes[..size].chunks_exact_mut(width) {
+                    lane_bytes.copy_from_slice(element);
+                }
+
+                *reg = u128::from_le_bytes(bytes);
+            }
+        }
     }
 
     fn structure_transfer(&mut self, w: u32, buf: &mut [u8], load: bool) -> Result<()> {
@@ -521,7 +566,103 @@ impl Vp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::BASE;
+    use crate::system::{BASE, SIZE};
+
+    struct NoDevices;
+
+    impl CpuIo for NoDevices {
+        fn is_mmio(&self, _: u64) -> bool {
+            false
+        }
+
+        fn acknowledge_pic_interrupt(&self) -> Option<u8> {
+            unreachable!()
+        }
+
+        fn handle_eoi(&self, _: u32) {
+            unreachable!()
+        }
+
+        async fn read_mmio(&self, _: VpIndex, _: u64, _: &mut [u8]) {
+            unreachable!()
+        }
+
+        async fn write_mmio(&self, _: VpIndex, _: u64, _: &[u8]) {
+            unreachable!()
+        }
+
+        async fn read_io(&self, _: VpIndex, _: u16, _: &mut [u8]) {
+            unreachable!()
+        }
+
+        async fn write_io(&self, _: VpIndex, _: u16, _: &[u8]) {
+            unreachable!()
+        }
+
+        fn fatal_error(&self, _: Box<dyn std::error::Error + Send + Sync>) -> virt::VpHaltReason {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn post_index_structure_memory() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let start = BASE + PAGE - 1;
+        let bytes = std::array::from_fn::<_, 32, _>(|index| index as u8 + 1);
+        ram.write_at(PAGE - 1, &bytes).unwrap();
+        vp.frame.x[4] = 1 << 35;
+        vp.frame.x[5] = u64::MAX;
+
+        for (word, regs, width, size, increment) in [
+            (0x4ddfc022, 1, 1, 16, 1),
+            (0x0dffc43f, 2, 2, 8, 4),
+            (0x4dc4e83e, 3, 4, 16, 1 << 35),
+            (0x4dffec21, 4, 8, 16, 32),
+        ] {
+            vp.frame.x[1] = start;
+            vp.frame.vectors.fill(u128::MAX);
+            assert!(vp.memory(word, &ram, &NoDevices, &mut || {}).unwrap());
+            assert_eq!(vp.frame.x[1], start + increment);
+
+            for index in 0..regs {
+                let vector = vp.frame.vectors[(word as usize + index) & 31].to_le_bytes();
+                let element = &bytes[index * width..][..width];
+                assert_eq!(vector[..size], element.repeat(size / width));
+                assert!(vector[size..].iter().all(|&byte| byte == 0));
+            }
+        }
+
+        vp.frame.x[1] = start;
+        vp.frame.vectors.fill(u128::MAX);
+        assert!(vp.memory(0x4ddf783e, &ram, &NoDevices, &mut || {}).unwrap());
+        assert_eq!(vp.frame.x[1], start + 6);
+
+        for index in 0..3 {
+            let vector = vp.frame.vectors[(30 + index) & 31].to_le_bytes();
+            assert_eq!(vector[..14], [255; 14]);
+            assert_eq!(vector[14..], bytes[2 * index..][..2]);
+        }
+
+        assert!(vp.memory(0x4d85783e, &ram, &NoDevices, &mut || {}).unwrap());
+        assert_eq!(vp.frame.x[1], start + 5);
+        let mut copy = [0; 6];
+        ram.read_at(PAGE + 5, &mut copy).unwrap();
+        assert_eq!(copy, bytes[..6]);
+
+        vp.frame.x[2] = 1 << 36;
+        assert!(vp.memory(0x4cc27021, &ram, &NoDevices, &mut || {}).unwrap());
+        assert_eq!(vp.frame.x[1], start + 5 + (1 << 36));
+
+        // Unmapped second page must leave the entire destination and base alone.
+        vp.vbar = BASE + 0x8000;
+        vp.frame.x[1] = BASE + SIZE as u64 - 1;
+        let before = vp.frame.x[1];
+        vp.frame.vectors[2] = 0x1234;
+        assert!(!vp.memory(0x0dc3c422, &ram, &NoDevices, &mut || {}).unwrap());
+        assert_eq!(vp.frame.x[1], before);
+        assert_eq!(vp.frame.vectors[2], 0x1234);
+    }
 
     #[test]
     fn authenticated_load_signed_offsets_and_overlap() {

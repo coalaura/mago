@@ -23,7 +23,8 @@ type options struct {
 	args                                                             []string
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
-	repairBoot                                                       bool
+	repairBoot, inspectISC                                           bool
+	nvramFrom                                                        string
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
 	timeout                                                          time.Duration
@@ -274,6 +275,12 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "boot",
 		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
 	}, &cli.BoolFlag{
+		Name:  "inspect-isc",
+		Usage: "With --boot, inspect iSCPreboot read-only and exit without starting firmware",
+	}, &cli.StringFlag{
+		Name:  "nvram-from",
+		Usage: "With --boot, migrate original aux-before-boot-*.img NVRAM once (preview only with --inspect-isc)",
+	}, &cli.BoolFlag{
 		Name:  "repair-boot",
 		Usage: "With --boot, request a new Apple ticket for a missing boot nonce and back up AUX before repair",
 	}, &cli.StringFlag{
@@ -320,6 +327,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			restore:    cmd.String("restore"),
 			boot:       cmd.String("boot"),
 			repairBoot: cmd.Bool("repair-boot"),
+			inspectISC: cmd.Bool("inspect-isc"),
+			nvramFrom:  cmd.String("nvram-from"),
 			install:    cmd.Bool("install"),
 			license:    cmd.Bool("accept-license"),
 			kernel:     cmd.String("kernel"),
@@ -341,6 +350,14 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
 
 		switch {
+		case (opts.inspectISC || cmd.IsSet("nvram-from")) && !bootSet:
+			return options{}, errors.New("--inspect-isc and --nvram-from require --boot")
+		case cmd.IsSet("nvram-from") && strings.TrimSpace(opts.nvramFrom) == "":
+			return options{}, errors.New("--nvram-from requires a backup filename")
+		case opts.inspectISC && (opts.repairBoot || firmwareSet):
+			return options{}, errors.New("--inspect-isc cannot launch firmware or repair boots")
+		case opts.repairBoot && opts.nvramFrom != "":
+			return options{}, errors.New("use a repaired AUX before --nvram-from")
 		case opts.repairBoot && !bootSet:
 			return options{}, errors.New("--repair-boot requires --boot")
 		case bootSet && strings.TrimSpace(opts.boot) == "":
@@ -529,7 +546,7 @@ func execute(ctx context.Context, opts options) error {
 		return newMachine(opts).client(ctx)
 	}
 
-	if !nativeAvailable {
+	if !nativeAvailable && (opts.action != "arm64" || !opts.inspectISC) {
 		return errors.New("this development build has no embedded OpenVMM, run the native build first")
 	}
 
@@ -539,6 +556,8 @@ func execute(ctx context.Context, opts options) error {
 			Restore:    opts.restore,
 			Boot:       opts.boot,
 			RepairBoot: opts.repairBoot,
+			InspectISC: opts.inspectISC,
+			NVRAMFrom:  opts.nvramFrom,
 			Install:    opts.install,
 			Watch:      opts.mode == "watch",
 			Kernel:     opts.kernel,

@@ -17,6 +17,11 @@ import (
 
 const repairROMSize = 335_096
 
+type auxChange struct {
+	offset int
+	data   []byte
+}
+
 // Direct restore doesn't inherit the DFU ROM's private generator. Use our own
 // generator for the system ticket and its on-disk IM4R.
 func (session *restoreSession) newBootNonce() {
@@ -55,20 +60,9 @@ func prepareBootSlot(ctx context.Context, self, dir, rom, version string, fresh 
 		return err
 	}
 
-	firmware, err := os.Open(rom)
+	raw, err := verifyBootROM(rom)
 	if err != nil {
 		return err
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(firmware, 1<<20))
-	firmware.Close()
-
-	if err != nil {
-		return err
-	}
-
-	if len(raw) != repairROMSize || romSeal(raw) != installedSeal {
-		return errors.New("repair requires the verified " + IPSWBuild + " AVPBooter")
 	}
 
 	ticket := slot.images[0].Manifest.Bytes
@@ -127,6 +121,26 @@ func prepareBootSlot(ctx context.Context, self, dir, rom, version string, fresh 
 	ui.Debug("VMApple | staged LLB accepted by AVPBooter, first RAM dispatch PC=0x70048000")
 
 	return commitBootSlot(file, original, staged[bootHeaderArea:])
+}
+
+func verifyBootROM(rom string) ([]byte, error) {
+	firmware, err := os.Open(rom)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(firmware, 1<<20))
+	firmware.Close()
+
+	if err != nil {
+		return nil, err
+	}
+
+	if len(raw) != repairROMSize || romSeal(raw) != installedSeal {
+		return nil, errors.New("boot preparation requires the verified " + IPSWBuild + " AVPBooter")
+	}
+
+	return raw, nil
 }
 
 // Only an explicit repair of an existing machine can request a new ticket.
@@ -210,7 +224,20 @@ func probeBootSlot(ctx context.Context, self string, raw []byte, ecid uint64, da
 // The supervisor holds the machine lock. Back up AUX and keep its file identity
 // by updating only the boot slot in place.
 func commitBootSlot(file *os.File, original, payload []byte) error {
-	backup, err := os.CreateTemp(filepath.Dir(file.Name()), "aux-before-boot-*.img")
+	changes := []auxChange{{offset: bootHeaderArea, data: payload}}
+	return commitAux(file, original, "aux-before-boot-*.img", changes)
+}
+
+// Preserve the pinned file identity. Back up the entire AUX before modifying
+// any range, verify each write, and restore every attempted range on error.
+func commitAux(file *os.File, original []byte, pattern string, changes []auxChange) error {
+	for _, change := range changes {
+		if change.offset < 0 || change.offset > len(original)-len(change.data) {
+			return errors.New("invalid AUX range")
+		}
+	}
+
+	backup, err := os.CreateTemp(filepath.Dir(file.Name()), pattern)
 	if err != nil {
 		return err
 	}
@@ -239,8 +266,8 @@ func commitBootSlot(file *os.File, original, payload []byte) error {
 		return errors.New("AUX changed during boot preparation")
 	}
 
-	write := func(data []byte) error {
-		_, err := file.WriteAt(data, bootHeaderArea)
+	write := func(offset int, data []byte) error {
+		_, err := file.WriteAt(data, int64(offset))
 		if err != nil {
 			return err
 		}
@@ -250,9 +277,9 @@ func commitBootSlot(file *os.File, original, payload []byte) error {
 			return err
 		}
 
-		check := buf[bootHeaderArea : bootHeaderArea+len(data)]
+		check := buf[offset : offset+len(data)]
 
-		_, err = file.ReadAt(check, bootHeaderArea)
+		_, err = file.ReadAt(check, int64(offset))
 		if err != nil {
 			return err
 		}
@@ -264,10 +291,17 @@ func commitBootSlot(file *os.File, original, payload []byte) error {
 		return nil
 	}
 
-	err = write(payload)
-	if err != nil {
-		rollback := write(original[bootHeaderArea : bootHeaderArea+len(payload)])
-		return fmt.Errorf("writing AUX (backup %s): %w", backup.Name(), errors.Join(err, rollback))
+	for index, change := range changes {
+		err = write(change.offset, change.data)
+		if err != nil {
+			for previous := index; previous >= 0; previous-- {
+				attempted := changes[previous]
+				rollbackErr := write(attempted.offset, original[attempted.offset:attempted.offset+len(attempted.data)])
+				err = errors.Join(err, rollbackErr)
+			}
+
+			return fmt.Errorf("writing AUX (backup %s): %w", backup.Name(), err)
+		}
 	}
 
 	return nil

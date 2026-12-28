@@ -935,6 +935,20 @@ impl Vector {
                     _ => a.mov(rax, qword_ptr(rdx + rax))?,
                 }
                 duplicate(a, size, short_result(w))?;
+
+                if w & (1 << 23) != 0 {
+                    let offset_reg = (w >> 16 & 31) as usize;
+                    regs.read(a, rax, rn)?;
+
+                    if offset_reg == 31 {
+                        a.add(rax, size as i32)?;
+                    } else {
+                        regs.read(a, r10, offset_reg)?;
+                        a.add(rax, r10)?;
+                    }
+
+                    regs.write(a, rn, rax)?;
+                }
             }
             Fmov => {
                 let wide = w >> 31 != 0;
@@ -1200,6 +1214,40 @@ mod tests {
             0x0e080c20, 0x4e030c20, 0x0f07a420, 0x6f40a420,
         ] {
             assert!(super::decode(op).is_none());
+        }
+    }
+
+    #[test]
+    fn post_index_ld1r_commits_only_on_hit() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.frame.fp_enabled = true;
+        ram.write_at(2 * PAGE - 2, &[1, 2]).unwrap();
+        vp.cache
+            .fill(Board::default(), BASE + PAGE, BASE + PAGE, Access::Read);
+
+        for (pc, word, len, increment, expected) in [
+            (0, 0x4ddfc022u32, 1, 1, u128::from_le_bytes([2; 16])),
+            (8, 0x0dc3c422, 2, 1 << 35, 0x0201_0201_0201_0201),
+        ] {
+            ram.write_plain(pc, &word).unwrap();
+            ram.write_plain(pc + 4, &BRK).unwrap();
+
+            let start = BASE + 2 * PAGE - len;
+            vp.frame.x[1] = start;
+            vp.frame.x[3] = 1 << 35;
+            vp.frame.pc = BASE + pc;
+            vp.frame.vectors[2] = u128::MAX;
+            assert_eq!(run(&mut vp, &ram), BRK);
+            assert_eq!(vp.frame.x[1], start + increment);
+            assert_eq!(vp.frame.vectors[2], expected);
+
+            vp.frame.pc = BASE + pc;
+            vp.frame.x[1] = start + 1;
+            vp.frame.vectors[2] = 42;
+            assert_eq!(run(&mut vp, &ram), word);
+            assert_eq!(vp.frame.x[1], start + 1);
+            assert_eq!(vp.frame.vectors[2], 42);
         }
     }
 

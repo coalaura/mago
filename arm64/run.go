@@ -2,6 +2,7 @@ package arm64
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,11 +18,12 @@ import (
 )
 
 type Options struct {
-	Firmware, Restore, Boot    string
-	Kernel, Initrd             string
-	Install, Watch, RepairBoot bool
-	Iterations                 int
-	Version                    string
+	Firmware, Restore, Boot                string
+	Kernel, Initrd                         string
+	Install, Watch, RepairBoot, InspectISC bool
+	NVRAMFrom                              string
+	Iterations                             int
+	Version                                string
 }
 
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
@@ -41,6 +43,15 @@ func Run(ctx context.Context, opts Options) error {
 		}
 
 		defer machine.Close()
+
+		if opts.InspectISC {
+			info, previewErr := prepareNVRAM(machine.dir, opts.NVRAMFrom, true)
+			if previewErr != nil {
+				fmt.Printf("NVRAM preview failed: %v\n", previewErr)
+			}
+
+			return errors.Join(previewErr, inspectISC(machine.dir, volumeGroup(info.volume), os.Stdout))
+		}
 
 		return bootRestoredMachine(ctx, self, machine.dir, opts, nil)
 	}
@@ -307,10 +318,24 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 		return err
 	}
 
+	if opts.NVRAMFrom != "" {
+		_, err = verifyBootROM(rom)
+		if err != nil {
+			return err
+		}
+	}
+
 	if opts.RepairBoot || fresh != nil {
 		err = prepareBootSlot(ctx, self, dir, rom, opts.Version, fresh)
 		if err != nil {
 			return fmt.Errorf("preparing boot slot for %s: %w", filepath.Base(dir), err)
+		}
+	}
+
+	if opts.NVRAMFrom != "" || fresh != nil || opts.RepairBoot {
+		_, err = prepareNVRAM(dir, opts.NVRAMFrom, false)
+		if err != nil {
+			return fmt.Errorf("preparing NVRAM: %w", err)
 		}
 	}
 
