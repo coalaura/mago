@@ -87,6 +87,20 @@ func TestRestoreProtocol(t *testing.T) {
 		t.Fatal("missing ASR capabilities")
 	}
 
+	_, hasRestorePolicy := dataTypes["RestoreLocalPolicy"]
+	if hasRestorePolicy {
+		t.Fatal("advertised unsupported RestoreLocalPolicy")
+	}
+
+	if dataTypes["RecoveryOSLocalPolicy"] != false {
+		t.Fatal("missing required RecoveryOSLocalPolicy capability")
+	}
+
+	_, err = session.handle(dict{"MsgType": "DataRequestMsg", "DataType": "RestoreLocalPolicy"})
+	if err == nil || !strings.Contains(err.Error(), `unsupported restore request "RestoreLocalPolicy"`) || session.finished {
+		t.Fatalf("unexpected RestoreLocalPolicy result: err=%v, finished=%t", err, session.finished)
+	}
+
 	types := opts["SupportedMessageTypes"].(dict)
 
 	required := [...]string{"MsgType", "ProvisioningInfo", "ProvisioningAck", "BBUpdateStatusMsg", "ProvisioningStatusMsg", "ReceivedFinalStatusMsg"}

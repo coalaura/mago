@@ -1,4 +1,4 @@
-use super::{Access, DIT, HZ, PAN, UAO, Vp};
+use super::{Access, DIT, HZ, PAN, SSBS, UAO, Vp};
 use aarch64defs::{SystemReg as Reg, SystemRegEncoding};
 use anyhow::{Result, bail, ensure};
 use guestmem::GuestMemory;
@@ -70,31 +70,75 @@ impl Vp {
         Ok(())
     }
 
+    fn pstate_immediate(&mut self, w: u32) -> Result<()> {
+        // FlagM and FlagM2 share this encoding space with MSR (immediate).
+        let [_, z, c, v] = self.frame.nzcv;
+        match w {
+            0xd500401f => self.frame.nzcv[2] ^= 1, // CFINV
+            0xd500403f => self.frame.nzcv = [1 ^ (c | z), z & c, c | z, (1 ^ c) & z], // XAFLAG
+            0xd500405f => self.frame.nzcv = [0, z | v, c & (1 ^ v), 0], // AXFLAG
+            _ => return self.write_pstate_field(w),
+        }
+
+        Ok(())
+    }
+
+    fn write_pstate_field(&mut self, w: u32) -> Result<()> {
+        let immediate = u64::from(w >> 8 & 15);
+        // Match both op1 and op2 so unsupported fields cannot alias valid writes.
+        let field = match w & !0xf00 {
+            // Guest-visible state only. The JIT provides no host timing or
+            // speculation guarantees.
+            0xd503405f => {
+                if self.user()
+                    && let Some(trace) = &mut self.userspace_trace
+                {
+                    trace.record_dit_write(self.frame.pc, immediate & 1);
+                }
+
+                DIT
+            }
+            0xd503403f => SSBS,
+            0xd500407f => UAO,
+            0xd500409f => PAN,
+            0xd50040bf => 1, // SPSel
+            0xd50340df | 0xd50340ff => {
+                ensure!(
+                    !self.user() || self.mmu.sctlr & (1 << 9) != 0,
+                    "privileged DAIF write"
+                );
+
+                let mask = immediate << 6;
+                if w & 0x20 == 0 {
+                    self.pstate |= mask;
+                } else {
+                    self.pstate &= !mask;
+                }
+
+                return Ok(());
+            }
+            _ => bail!("unsupported PSTATE write {w:#010x}"),
+        };
+        ensure!(
+            !self.user() || matches!(field, DIT | SSBS),
+            "privileged PSTATE write"
+        );
+
+        let value = if immediate & 1 != 0 { field } else { 0 };
+        self.state((self.pstate & !field) | value | self.nzcv());
+
+        Ok(())
+    }
+
     pub(super) fn register(&mut self, w: u32) -> Result<()> {
+        if w & 0xfff8f01f == 0xd500401f {
+            return self.pstate_immediate(w);
+        }
+
         let value = self.read(w & 31);
         let write = w & (1 << 21) == 0;
         let raw = (w >> 5) & 0xffff;
         let reg = Reg(SystemRegEncoding::from(w & 0x1fffe0));
-
-        if w & !0x100 == 0xd500409f {
-            ensure!(!self.user(), "privileged PAN write");
-            self.state((self.pstate & !PAN) | (u64::from(w >> 8 & 1) << 22) | self.nzcv());
-            return Ok(());
-        }
-        if w & 0xfff8f01f == 0xd500401f {
-            ensure!(
-                !self.user() || (self.mmu.sctlr & 512 != 0 && w >> 5 & 7 >= 6),
-                "privileged PSTATE write"
-            );
-            let mask = u64::from(w >> 8 & 15) << 6;
-            match w >> 5 & 7 {
-                6 => self.pstate |= mask,
-                7 => self.pstate &= !mask,
-                5 => self.state((self.pstate & !1) | ((mask >> 6) & 1) | self.nzcv()),
-                _ => bail!("unsupported PSTATE write"),
-            }
-            return Ok(());
-        }
 
         let user_timer = match raw {
             0xdf10..=0xdf12 => 1 << 9,
@@ -107,7 +151,7 @@ impl Vp {
             || self.regs.get(&0xc708).copied().unwrap_or_default() & user_timer != 0
             || matches!(
                 raw,
-                0xda10 | 0xda15 | 0xde82 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
+                0xda10 | 0xda15 | 0xda16 | 0xde82 | 0xdf00..=0xdf02 | 0xd801 | 0xd807
             );
         ensure!(
             !self.user() || user_accessible,
@@ -182,6 +226,7 @@ impl Vp {
                     0xc213 => self.state((self.pstate & !PAN) | (value & PAN) | self.nzcv()),
                     0xc214 => self.state((self.pstate & !UAO) | (value & UAO) | self.nzcv()),
                     0xda15 => self.state((self.pstate & !DIT) | (value & DIT) | self.nzcv()),
+                    0xda16 => self.state((self.pstate & !SSBS) | (value & SSBS) | self.nzcv()),
                     0xda10 => self.state(self.pstate | value & 0xf0000000),
                     0xda11 => self.pstate = (self.pstate & !0x3c0) | (value & 0x3c0),
                     0xdf10..=0xdf12 | 0xdf18..=0xdf1a => {
@@ -260,6 +305,7 @@ impl Vp {
                     0xc213 => self.pstate & PAN,
                     0xc214 => self.pstate & UAO,
                     0xda15 => self.pstate & DIT,
+                    0xda16 => self.pstate & SSBS,
                     0xda10 => self.nzcv(),
                     0xda11 => self.pstate & 0x3c0,
                     0xc001 => 0x80000000,
@@ -317,7 +363,7 @@ fn stored(raw: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::system::{BASE, FIQ, GICD, GICR, IRQ, Vp};
+    use crate::system::{BASE, DIT, FIQ, GICD, GICR, IRQ, PAN, SCTLR_DSSBS, SSBS, UAO, Vp};
 
     const ISR: u32 = 0xd538c109; // MRS X9, ISR_EL1
 
@@ -331,6 +377,87 @@ mod tests {
         assert_eq!((isar >> 12) & 15, 2); // SHA256 + SHA512
         assert_eq!((isar >> 20) & 15, 2); // LSE
         assert_eq!((isar >> 32) & 15, 1); // SHA3
+    }
+
+    #[test]
+    fn user_dit_and_ssbs_round_trip_through_exception() {
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.state(0xa0000000);
+        vp.register(0xd503415f).unwrap(); // MSR DIT, #1
+        vp.register(0xd503413f).unwrap(); // MSR SSBS, #1
+        vp.register(0xd53b42a0).unwrap();
+        vp.register(0xd53b42c1).unwrap();
+        assert_eq!(&vp.frame.x[..2], &[DIT, SSBS]);
+
+        vp.exception(false, 0x56000080, BASE + 4);
+        assert_eq!(vp.spsr, 0xa0000000 | DIT | SSBS);
+        assert_eq!(vp.pstate & (DIT | SSBS), DIT);
+        vp.state(vp.spsr);
+        assert_eq!(vp.pstate, DIT | SSBS);
+
+        vp.register(0xd503405f).unwrap();
+        vp.register(0xd503403f).unwrap();
+        assert_eq!(vp.pstate, 0);
+        vp.register(0xd51b42a0).unwrap();
+        vp.register(0xd51b42c1).unwrap();
+        assert_eq!(vp.pstate, DIT | SSBS);
+        vp.register(0xd51b42df).unwrap(); // MSR SSBS, XZR
+        assert_eq!(vp.nzcv(), 0xa0000000);
+
+        vp.mmu.sctlr |= SCTLR_DSSBS;
+        vp.exception(true, 0, BASE);
+        assert_eq!(vp.pstate & SSBS, SSBS);
+        assert_eq!(vp.spsr & SSBS, 0);
+    }
+
+    #[test]
+    fn pstate_privileges_and_reserved_encodings() {
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.frame.x[31] = 123;
+        vp.register(0xd50040bf).unwrap();
+        assert_eq!(vp.frame.x[31], 0);
+        vp.register(0xd50041bf).unwrap();
+        assert_eq!(vp.frame.x[31], 123);
+
+        vp.register(0xd500417f).unwrap();
+        vp.register(0xd500419f).unwrap();
+        assert_eq!(vp.pstate & (PAN | UAO), PAN | UAO);
+        assert!(vp.mmu.pan);
+
+        vp.state(0);
+        for word in [0xd50041bf, 0xd500417f, 0xd500419f, 0xd5034fdf, 0xd5034fff] {
+            assert!(vp.register(word).is_err());
+            assert_eq!(vp.pstate, 0);
+        }
+
+        vp.mmu.sctlr |= 1 << 9; // UMA
+        vp.register(0xd5034fdf).unwrap();
+        assert_eq!(vp.pstate, 0x3c0);
+        vp.register(0xd50343ff).unwrap();
+        assert_eq!(vp.pstate, 0x300);
+
+        for word in [0xd5014fff, 0xd5004fdf, 0xd50341bf, 0xd503419f] {
+            assert!(vp.register(word).is_err());
+            assert_eq!(vp.pstate, 0x300);
+        }
+    }
+
+    #[test]
+    fn flag_conversions_preserve_comparison_results() {
+        let mut vp = Vp::for_test(BASE, 0);
+
+        // Less, equal, greater, unordered.
+        for (arm, external) in [(8, 0), (6, 6), (2, 2), (3, 4)] {
+            vp.state(DIT | (arm << 28));
+            vp.register(0xd500405f).unwrap();
+            assert_eq!(vp.nzcv(), external << 28);
+            vp.register(0xd500403f).unwrap();
+            assert_eq!(vp.nzcv(), arm << 28);
+            vp.register(0xd500401f).unwrap();
+            assert_eq!(vp.nzcv(), (arm ^ 2) << 28);
+            assert_eq!(vp.pstate, DIT);
+            assert!(vp.register(0xd500411f).is_err());
+        }
     }
 
     fn timer_vp() -> Vp {

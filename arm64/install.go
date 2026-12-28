@@ -93,6 +93,7 @@ func (session *restoreSession) start(response dict) (dict, error) {
 	}
 
 	info := session.media.erase["Info"].(dict)
+	dataTypes := restoreDataTypes()
 
 	// Protocol 15 marks optional types with true. Required types must
 	// also be present, including the status and provisioning vocabulary.
@@ -117,7 +118,7 @@ func (session *restoreSession) start(response dict) (dict, error) {
 		"AllowUntetheredRestore":       false,
 		"AutoBootDelay":                uint64(0),
 		"SkipPreflightPersonalization": false,
-		"SupportedDataTypes":           restoreDataTypes(),
+		"SupportedDataTypes":           dataTypes,
 		// Protocol 15 negotiates async services separately, including types
 		// for hardware absent from VirtualMac.
 		"SupportedAsyncDataTypes": dict{
@@ -146,6 +147,11 @@ func (session *restoreSession) start(response dict) (dict, error) {
 
 	ui.Debug("VMApple | StartRestore offering AsyncDataRequestMsg and AsyncWait (%s)", opts["SystemImageFormat"])
 	ui.Debug("VMApple | SupportedAsyncDataTypes=%v", opts["SupportedAsyncDataTypes"])
+
+	// A data type is supported if its key is present, even when its value is false.
+	_, hasRestorePolicy := dataTypes["RestoreLocalPolicy"]
+	_, hasRecoveryPolicy := dataTypes["RecoveryOSLocalPolicy"]
+	ui.Debug("VMApple | StartRestore capabilities RestoreLocalPolicy=%t RecoveryOSLocalPolicy=%t", hasRestorePolicy, hasRecoveryPolicy)
 
 	session.started = true
 	session.monitor.advance()
@@ -267,6 +273,10 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			ui.Debug("VMApple | %s: no PurpleReverseProxy service on this transport. Guest certificate issuance may be unavailable", name)
 		}
 
+		if complete && (name == "generate_default_local_policy" || name == "macos_create_recovery_local_policy") {
+			ui.Debug("VMApple | %s checkpoint result=%d (a skipped step can also return success)", name, result)
+		}
+
 		if !complete && !ui.Quiet {
 			ui.Log.Subf("Restore checkpoint %.100q\n", name)
 		}
@@ -337,6 +347,10 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	kind, _ := message["MsgType"].(string)
 	name, _ := message["DataType"].(string)
+
+	if name == "RestoreLocalPolicy" || name == "RecoveryOSLocalPolicy" {
+		ui.Debug("VMApple | %s requested %s (checkpoint=%.100q)", kind, name, session.lastCheckpoint)
+	}
 
 	args, ok := message["Arguments"].(dict)
 	if !ok && message["Arguments"] != nil {

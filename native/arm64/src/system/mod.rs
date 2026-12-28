@@ -16,6 +16,7 @@ mod reference;
 mod registers;
 mod scalar;
 mod simd;
+mod userspace;
 
 use crate::Report;
 use crate::jit::Frame;
@@ -30,6 +31,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
+use userspace::UserspaceTrace;
 use virt::io::CpuIo;
 use virt_support_gic::{Distributor, Redistributor};
 
@@ -48,9 +50,11 @@ const HZ: u64 = 24_000_000;
 const UART_POLL_TICKS: u64 = HZ / 100;
 const EL_MASK: u64 = 3 << 2;
 const BTYPE: u64 = 3 << 10;
+const SSBS: u64 = 1 << 12;
 const PAN: u64 = 1 << 22;
 const UAO: u64 = 1 << 23;
 const DIT: u64 = 1 << 24;
+const SCTLR_DSSBS: u64 = 1 << 44;
 const FIQ: u64 = 1 << 6;
 const IRQ: u64 = 1 << 7;
 const QUANTUM: u64 = 4096;
@@ -188,6 +192,7 @@ pub struct Vp {
     entries: u64,
     assists: u64,
     breakdown: AssistCounts,
+    userspace_trace: Option<Box<UserspaceTrace>>,
     history: [u64; 16],
     faults: u64,
     irqs: u64,
@@ -226,6 +231,9 @@ impl Vp {
         };
         frame.x[0] = boot.arg;
 
+        let xnu_disk_boot = matches!(&boot.target, Target::Xnu(dev) if dev.disk_boot);
+        let trace_userspace = boot.verbose && xnu_disk_boot;
+
         Ok(Self {
             frame,
             boot,
@@ -257,6 +265,7 @@ impl Vp {
             entries: 0,
             assists: 0,
             breakdown: AssistCounts::default(),
+            userspace_trace: trace_userspace.then(Box::default),
             history: [0; 16],
             faults: 0,
             irqs: 0,
@@ -294,7 +303,12 @@ impl Vp {
             let counts = &self.breakdown;
             eprintln!(
                 "Assists | memory {}, atomics {}, SIMD {}, PAC {}, system {}, scalar {}",
-                counts.memory, counts.atomics, counts.simd, counts.auth, counts.system, counts.scalar
+                counts.memory,
+                counts.atomics,
+                counts.simd,
+                counts.auth,
+                counts.system,
+                counts.scalar
             );
         }
 
@@ -386,7 +400,7 @@ impl Vp {
             self.cache.set_pan(value & PAN != 0);
         }
 
-        self.pstate = value & (0x3cf | PAN | UAO | DIT | BTYPE);
+        self.pstate = value & (0x3cf | PAN | UAO | DIT | SSBS | BTYPE);
         if switched_el {
             self.cache.set_pointer_mode(self.user());
             self.frame.fp_enabled = self.fp_enabled();
@@ -420,7 +434,13 @@ impl Vp {
         } else {
             self.pstate & PAN
         };
-        self.state(0x3c5 | flags | pan | (self.pstate & DIT));
+        // ERET restores the previous SSBS from SPSR.
+        let ssbs = if self.mmu.sctlr & SCTLR_DSSBS != 0 {
+            SSBS
+        } else {
+            0
+        };
+        self.state(0x3c5 | flags | pan | ssbs | (self.pstate & DIT));
 
         if irq {
             self.irqs += 1;
@@ -566,6 +586,10 @@ impl Vp {
         mut poll: impl FnMut(),
     ) -> Result<()> {
         let result = self.execute(ram, io, &mut poll);
+        if let Some(trace) = &self.userspace_trace {
+            trace.finish(&self.frame, self.pstate);
+        }
+
         if let Target::Apple(dev) = &self.boot.target {
             dev.summary();
         }
@@ -711,6 +735,11 @@ impl Vp {
                         self.frame.pc, self.instructions, self.cache.compiled
                     );
                 }
+
+                if let Some(trace) = &self.userspace_trace {
+                    trace.progress();
+                }
+
                 progress = Instant::now();
             }
 
@@ -868,8 +897,18 @@ impl Vp {
             },
             0xd69f03e0 if !self.user() => {
                 ensure!(matches!(self.spsr & 31, 0 | 4 | 5), "invalid ERET mode");
+                let from_kernel = self.frame.pc >> 48 == 0xffff;
                 self.state(self.spsr);
                 self.frame.pc = self.elr;
+
+                if from_kernel
+                    && self.user()
+                    && self.frame.pc >> 48 == 0
+                    && let Some(trace) = &mut self.userspace_trace
+                {
+                    trace.enter(ram, &self.mmu, &self.frame, self.instructions);
+                }
+
                 return Ok(false);
             }
             _ if w & 0xffe0001f == 0xd4000001 => {
@@ -881,6 +920,9 @@ impl Vp {
                     && let Target::Xnu(dev) = &mut self.boot.target
                 {
                     dev.user_calls += 1;
+                    if let Some(trace) = &mut self.userspace_trace {
+                        trace.record_svc(&self.frame);
+                    }
                 }
                 if let Target::Xnu(dev) = &mut self.boot.target {
                     dev.firmware_svc(self.frame.pc, (w >> 5) as u16);
@@ -963,6 +1005,40 @@ mod tests {
             text.contains("PC=0x0000000040000000 EL1") && text.contains("instruction 0xffffffff"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn dispatches_dit_from_el0() {
+        let ram = GuestMemory::allocate(SIZE);
+        let code = [
+            0xd5184020u32, // MSR ELR_EL1, X0
+            0xd518401f,    // MSR SPSR_EL1, XZR
+            0xd69f03e0,    // ERET
+            0xd503415f,    // MSR DIT, #1
+            0xd53b42a1,    // MRS X1, DIT
+            0xd503405f,    // MSR DIT, #0
+            0xd53b42a2,    // MRS X2, DIT
+            u32::MAX,      // intentional stop
+        ];
+        for (index, word) in code.iter().enumerate() {
+            ram.write_plain(index as u64 * 4, word).unwrap();
+        }
+
+        let err = boot(
+            ram,
+            Boot {
+                target: Target::Check,
+                pc: BASE,
+                arg: BASE + 12,
+                verbose: true,
+            },
+        )
+        .err()
+        .unwrap();
+        let text = format!("{err:#}");
+
+        assert!(text.contains("PC=0x000000004000001c EL0"), "{text}");
+        assert!(text.contains("registers [4000000c, 1000000, 0,"), "{text}");
     }
 
     #[test]
