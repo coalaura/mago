@@ -148,3 +148,67 @@ func TestRestoreMachineRejectsUnownedDirectory(t *testing.T) {
 		t.Fatal("changed pre-existing directory", err)
 	}
 }
+
+func TestBootExistingInstallation(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	missing := "install-0011223344556677"
+	invalid := []string{"", "restore", "../" + missing, "install-001122334455667g", missing}
+
+	for _, name := range invalid {
+		machine, err := openInstalledMachine(name)
+		if err == nil {
+			machine.Close()
+
+			t.Fatalf("accepted %q", name)
+		}
+	}
+
+	_, err := os.Lstat(filepath.Join(firmwareDir(), missing))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("boot created a missing installation", err)
+	}
+
+	machine, err := openARMDisks(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer machine.Close()
+
+	name := filepath.Base(machine.dir)
+
+	other, err := openInstalledMachine(name)
+	if !errors.Is(err, host.ErrBusy) {
+		if other != nil {
+			other.Close()
+		}
+
+		t.Fatalf("concurrent boot: %v", err)
+	}
+
+	machine.Close()
+
+	existing, err := openInstalledMachine(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	existing.Close()
+
+	if existing.dir != machine.dir {
+		t.Fatal("boot selected another installation")
+	}
+
+	err = os.Remove(filepath.Join(machine.dir, "device.keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	existing, err = openInstalledMachine(name)
+	if err == nil {
+		existing.Close()
+
+		t.Fatal("accepted missing identity")
+	}
+}

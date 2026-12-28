@@ -230,9 +230,14 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			return nil, fmt.Errorf("restore failed at %s (status %v)", session.failure, status)
 		}
 
-		code, ok := status.(uint64)
-		if !ok || code != 0 || message["AMRError"] != nil || message["Error"] != nil {
-			return nil, fmt.Errorf("restore failed (status %v, AMRError %v)", status, message["AMRError"])
+		amr, hasAMR := message["AMRError"]
+		detail, hasError := message["Error"]
+
+		amrFailed := hasAMR && !zeroStatus(amr)
+		detailFailed := hasError && !zeroStatus(detail)
+
+		if !zeroStatus(status) || amrFailed || detailFailed {
+			return nil, fmt.Errorf("restore failed (status %v, AMRError %v, Error %.240v)", status, amr, detail)
 		}
 
 		if len(session.services) != 0 {
@@ -550,4 +555,9 @@ func restoreDataTypes() dict {
 	types["URLAsset"] = true
 
 	return types
+}
+
+// Success codes are plist integers; an absent Status is never success.
+func zeroStatus(value any) bool {
+	return value == uint64(0) || value == int64(0)
 }

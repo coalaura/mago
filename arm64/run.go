@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -16,11 +17,11 @@ import (
 )
 
 type Options struct {
-	Firmware, Restore string
-	Kernel, Initrd    string
-	Install, Watch    bool
-	Iterations        int
-	Version           string
+	Firmware, Restore, Boot string
+	Kernel, Initrd          string
+	Install, Watch          bool
+	Iterations              int
+	Version                 string
 }
 
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
@@ -32,6 +33,17 @@ func Run(ctx context.Context, opts Options) error {
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if opts.Boot != "" {
+		machine, err := openInstalledMachine(opts.Boot)
+		if err != nil {
+			return err
+		}
+
+		defer machine.Close()
+
+		return bootRestoredMachine(ctx, self, machine.dir)
+	}
 
 	var (
 		message string
@@ -288,6 +300,10 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 func bootRestoredMachine(ctx context.Context, self, dir string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
+
+	if !ui.Quiet {
+		ui.Log.Subf("To retry this boot without restoring, run %s -v arm64 --boot %s\n", filepath.Base(self), filepath.Base(dir))
+	}
 
 	rom, err := cachedFirmware(ctx)
 	if err != nil {

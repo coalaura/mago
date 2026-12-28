@@ -321,3 +321,36 @@ func TestARM64SystemCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestARM64BootCLI(t *testing.T) {
+	name := "install-0011223344556677"
+	boot := "--boot " + name
+
+	invalid := []string{
+		"--boot=",
+		boot + " --restore apple",
+		"--install --accept-license " + boot,
+		boot + " --watch",
+		boot + " --bench 5",
+	}
+
+	var parsed options
+
+	run := func(_ context.Context, opts options) error {
+		parsed = opts
+
+		return nil
+	}
+
+	err := cliRun(strings.Fields("mago arm64 "+boot), run)
+	if err != nil || parsed.boot != name || parsed.restore != "" || parsed.install {
+		t.Fatalf("boot options: %+v %v", parsed, err)
+	}
+
+	for _, args := range invalid {
+		err = cliRun(strings.Fields("mago arm64 "+args), run)
+		if err == nil {
+			t.Fatalf("accepted %q", args)
+		}
+	}
+}

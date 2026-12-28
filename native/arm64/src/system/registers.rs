@@ -139,7 +139,13 @@ impl Vp {
                         self.cache.events.asid_only += u64::from((*ttbr ^ value) << 16 == 0);
                         *ttbr = value;
                         self.cache.events.ttbr += 1;
-                        self.flush_translations();
+                        // Wide mappings in inactive data banks must still
+                        // force global invalidation on a matching VA TLBI.
+                        let start = self.boot.verbose.then(std::time::Instant::now);
+                        self.cache.switch_ttbr(self.mmu.ttbr);
+                        if let Some(start) = start {
+                            self.cache.events.flush_time += start.elapsed();
+                        }
                     } else {
                         self.cache.events.unchanged_ttbr += 1;
                     }

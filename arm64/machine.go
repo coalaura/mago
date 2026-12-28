@@ -2,11 +2,13 @@ package arm64
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/coalaura/mago/internal/host"
 )
@@ -39,11 +41,11 @@ func (machine *restoreMachine) Close() {
 	machine.files = nil
 }
 
-func (machine *restoreMachine) prepare() error {
+func (machine *restoreMachine) prepare(createMissing bool) error {
 	info, err := os.Lstat(machine.dir)
 
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case createMissing && errors.Is(err, os.ErrNotExist):
 		err = createRestoreMachine(machine.dir)
 		if err != nil {
 			return err
@@ -140,6 +142,32 @@ func openRestoreMachine() (*restoreMachine, error) {
 // Every StartRestore targets a new machine. Even if a previous attempt
 // stopped halfway, never issue a second erase against the same disks.
 func openARMDisks(install bool) (*restoreMachine, error) {
+	if install {
+		return openMachine("install-"+host.RandomHex(8), true)
+	}
+
+	return openMachine("restore", false)
+}
+
+// Accept only an installation identifier printed by --install. A boot
+// must never create a machine or fall back to the disposable probe disks.
+func openInstalledMachine(name string) (*restoreMachine, error) {
+	id, ok := strings.CutPrefix(name, "install-")
+	if !ok || len(id) != 16 {
+		return nil, errors.New("--boot requires the install-<16 hex digits> name printed by --install")
+	}
+
+	var decoded [8]byte
+
+	_, err := hex.Decode(decoded[:], []byte(id))
+	if err != nil {
+		return nil, fmt.Errorf("invalid ARM64 installation name %q", name)
+	}
+
+	return openMachine(name, false)
+}
+
+func openMachine(name string, fresh bool) (*restoreMachine, error) {
 	dir := firmwareDir()
 	parents := [...]string{".mago", dir}
 
@@ -161,15 +189,13 @@ func openARMDisks(install bool) (*restoreMachine, error) {
 	}
 
 	machine := &restoreMachine{
-		dir:   filepath.Join(dir, "restore"),
+		dir:   filepath.Join(dir, name),
 		files: make([]*os.File, 1, len(restoreDisks)+1),
 	}
 
 	machine.files[0] = guard
 
-	if install {
-		machine.dir = filepath.Join(dir, "install-"+host.RandomHex(8))
-
+	if fresh {
 		err = createRestoreMachine(machine.dir)
 		if err != nil {
 			machine.Close()
@@ -178,7 +204,7 @@ func openARMDisks(install bool) (*restoreMachine, error) {
 		}
 	}
 
-	err = machine.prepare()
+	err = machine.prepare(name == "restore")
 	if err != nil {
 		machine.Close()
 

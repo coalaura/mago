@@ -65,6 +65,10 @@ impl Vp {
             }
         }
         self.cache.remember_landing(pc, kind);
+        if !guarded && kind == 1 {
+            // An unguarded destination accepts both jump types.
+            self.cache.remember_landing(pc, 3);
+        }
         self.pstate &= !BTYPE;
         Ok(true)
     }

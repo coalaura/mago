@@ -3,6 +3,7 @@
 //! the original instruction handler. Nothing here derives a new signature.
 
 use super::{Cache, Tables};
+use crate::decode::ZERO;
 use crate::emit::Allocation;
 use crate::jit::Frame;
 use crate::system::pauth;
@@ -86,21 +87,37 @@ pub(super) struct Op {
 // Branches authenticate into the PC. Read both inputs before updating LR.
 pub(super) fn decode(w: u32) -> Option<Op> {
     let (kind, rd, rn, branch) = match w {
-        0xd503233f | 0xd503237f | 0xd50323bf | 0xd50323ff => {
-            ((w >> 6 & 1) | (w >> 5 & 4), 30, 31, None)
+        0xd503211f | 0xd503215f | 0xd503219f | 0xd50321df => {
+            ((w >> 6 & 1) | (w >> 5 & 4), 17, 16, None)
+        }
+        _ if w & 0xffffff1f == 0xd503231f => {
+            let modifier = if w & 32 != 0 { 31 } else { ZERO };
+            ((w >> 6 & 1) | (w >> 5 & 4), 30, modifier, None)
         }
         0xd65f0bff | 0xd65f0fff => (4 | (w >> 10 & 1), 30, 31, Some(Branch::Return)),
-        _ if w & 0xffdff800 == 0xd71f0800 => {
+        _ if w & 0xfedff800 == 0xd61f0800 => {
             let target = (w >> 5 & 31) as usize;
             let link = w & (1 << 21) != 0;
-            if target == 31 || (!link && !matches!(target, 16 | 17)) {
+            let zero = w & (1 << 24) == 0;
+            if target == 31 || (zero && w & 31 != 31) {
                 return None;
             }
+            let modifier = if zero { ZERO } else { (w & 31) as usize };
             let branch = if link { Branch::Call } else { Branch::Jump };
-            (4 | (w >> 10 & 1), target, (w & 31) as usize, Some(branch))
+            (4 | (w >> 10 & 1), target, modifier, Some(branch))
         }
-        _ if w & 0xffffe000 == 0xdac10000 && w & 31 != 31 => {
-            (w >> 10 & 7, (w & 31) as usize, (w >> 5 & 31) as usize, None)
+        _ if w & 0xffffc000 == 0xdac10000 && w & 31 != 31 => {
+            let rn = (w >> 5 & 31) as usize;
+            let zero = w & 8192 != 0;
+            if zero && rn != 31 {
+                return None;
+            }
+            (
+                w >> 10 & 7,
+                (w & 31) as usize,
+                if zero { ZERO } else { rn },
+                None,
+            )
         }
         _ => return None,
     };
@@ -196,7 +213,7 @@ impl Cache {
     pub fn pointer_miss(&self, word: u32, frame: &Frame) -> Option<&'static str> {
         let op = decode(word)?;
         let input = frame.x[op.rd];
-        let modifier = frame.x[op.rn];
+        let modifier = op.modifier(frame);
         let table = &self.tables.pointers;
         let entry = table.entries[op.index(input, modifier)];
         let stamp = table.stamp[op.bank()] + u64::from(op.kind);
@@ -223,7 +240,7 @@ impl Cache {
         let Some(op) = decode(word) else { return };
 
         let input = frame.x[op.rd];
-        let modifier = frame.x[op.rn];
+        let modifier = op.modifier(frame);
         let table = &mut self.tables.pointers;
 
         table.entries[op.index(input, modifier)] = Entry {
@@ -236,6 +253,10 @@ impl Cache {
 }
 
 impl Op {
+    fn modifier(self, frame: &Frame) -> u64 {
+        if self.rn == ZERO { 0 } else { frame.x[self.rn] }
+    }
+
     fn index(self, input: u64, modifier: u64) -> usize {
         // Include upper stack-offset bits: identical frames in different
         // 16 KiB stacks otherwise evict each other on every call.
@@ -332,6 +353,87 @@ mod tests {
         match stop.unwrap() {
             Stop::Assist(word) => word,
             _ => panic!("missing assist"),
+        }
+    }
+
+    #[test]
+    fn zero_modifier_and_register_hints_match_interpreter() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut cpu = Vp::for_test(BASE, 0);
+        cpu.mmu.sctlr = 3 << 30;
+        cpu.mmu.tcr = 16 | (16 << 16);
+        cpu.frame.x[31] = 1234;
+        for (i, (word, rd)) in [
+            (0xd503211fu32, 17),
+            (0xd503215f, 17),
+            (0xd503219f, 17),
+            (0xd50321df, 17),
+            (0xd503231f, 30),
+            (0xd50323df, 30),
+            (0xdac123f0, 16),
+            (0xdac137f0, 16),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pc = i as u64 * 8;
+            ram.write_plain(pc, &word).unwrap();
+            ram.write_plain(pc + 4, &BRK).unwrap();
+            cpu.frame.x[rd] = BASE + 128 + pc;
+            let before = cpu.frame.x;
+            assert_eq!(run(&mut cpu, &ram, pc), word);
+            cpu.pauth(word).unwrap();
+            let expected = cpu.frame.x;
+            cpu.frame.x = before;
+            assert_eq!(run(&mut cpu, &ram, pc), BRK);
+            assert_eq!(cpu.frame.x, expected);
+        }
+        for word in [0xd63f0910, 0xd61f0800, 0xdac12000] {
+            assert!(super::decode(word).is_none());
+        }
+    }
+
+    #[test]
+    fn authenticated_branch_requires_exact_inputs_and_compatible_landing() {
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.mmu.board.apple = true;
+        vp.mmu.sctlr = 1 << 31;
+        vp.mmu.tcr = 16 | (16 << 16);
+        let ram = GuestMemory::allocate(vp.mmu.board.allocation());
+        let target = BASE + 64;
+        ram.write_plain(64, &BRK).unwrap();
+        vp.frame.x[31] = 0x1234;
+        for (i, (word, sign, call)) in [
+            (0xd63f091fu32, 0xdac123e8, true), // BLRAAZ X8
+            (0xd71f0850, 0xdac10202, false),   // BRAA X2, X16
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pc = 8 * i as u64;
+            let rd = (word >> 5 & 31) as usize;
+            vp.frame.x[rd] = target;
+            vp.frame.x[16] = 0x77;
+            vp.pauth(sign).unwrap();
+            let signed = vp.frame.x[rd];
+            ram.write_plain(pc, &word).unwrap();
+            vp.frame.pc = BASE + pc;
+            assert!(vp.pauth(word).unwrap());
+            assert_eq!(vp.frame.pc, target);
+            vp.frame.x[30] = 42;
+            vp.cache.remember_landing(target, 1);
+            assert_eq!(run(&mut vp, &ram, pc), word);
+            assert_eq!(vp.frame.x[30], 42);
+            vp.cache.remember_landing(target, if call { 2 } else { 3 });
+            assert_eq!(run(&mut vp, &ram, 64), BRK);
+            vp.frame.x[31] += 8;
+            assert_eq!(run(&mut vp, &ram, pc), BRK);
+            assert_eq!(vp.frame.x[30], if call { BASE + pc + 4 } else { 42 });
+            vp.frame.x[rd] = signed ^ (1 << 50);
+            assert_eq!(run(&mut vp, &ram, pc), word);
+            vp.frame.x[rd] = signed;
+            vp.cache.invalidate_va(target);
+            assert_eq!(run(&mut vp, &ram, pc), word);
         }
     }
 

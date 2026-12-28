@@ -374,6 +374,18 @@ impl Allocation {
                 a.mov(rdx, r10)?;
             }
             Op::Extract { rm, amount } => {
+                if wide
+                    && rn == rm
+                    && let Some(dst) = self.slots.get(rd).copied().flatten()
+                {
+                    if rd != rn {
+                        self.read(a, dst, rn)?;
+                    }
+                    if amount != 0 {
+                        a.ror(dst, amount)?;
+                    }
+                    return Ok(());
+                }
                 self.read(a, rax, rm)?;
                 if amount != 0 {
                     let rotate = rn == rm;

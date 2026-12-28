@@ -19,13 +19,13 @@ import (
 )
 
 type options struct {
-	action, dir, mode, gpu, audio, source, output, script           string
-	args                                                            []string
-	mounts                                                          []mount
-	install, temporary, license, clt, stdin, force, json, autoLogin bool
-	cpus, memory, disk, iterations                                  int
-	user, resolution, macos, kernel, initrd, firmware, restore      string
-	timeout                                                         time.Duration
+	action, dir, mode, gpu, audio, source, output, script            string
+	args                                                             []string
+	mounts                                                           []mount
+	install, temporary, license, clt, stdin, force, json, autoLogin  bool
+	cpus, memory, disk, iterations                                   int
+	user, resolution, macos, kernel, initrd, firmware, restore, boot string
+	timeout                                                          time.Duration
 }
 
 type exitCode int
@@ -270,6 +270,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 	})
 
 	add("arm64", "Test ARM64 translation, VMApple firmware, Linux and XNU (experimental)", &cli.StringFlag{
+		Name:  "boot",
+		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
+	}, &cli.StringFlag{
 		Name:  "restore",
 		Usage: "Boot macOS 27.3.1 restore services (apple or local " + arm64.IPSWBuild + " IPSW). Probe only by default",
 	}, &cli.BoolFlag{
@@ -311,6 +314,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			action:     cmd.Name,
 			firmware:   cmd.String("firmware"),
 			restore:    cmd.String("restore"),
+			boot:       cmd.String("boot"),
 			install:    cmd.Bool("install"),
 			license:    cmd.Bool("accept-license"),
 			kernel:     cmd.String("kernel"),
@@ -327,9 +331,16 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		restoreSet := cmd.IsSet("restore")
 		kernelSet := cmd.IsSet("kernel")
 		initrdSet := cmd.IsSet("initrd")
+		bootSet := cmd.IsSet("boot")
+		restoreOptions := opts.install || opts.license || opts.mode == "watch"
+		bootConflict := restoreSet || firmwareSet || kernelSet || initrdSet || bench || restoreOptions
 
 		switch {
-		case !restoreSet && (opts.install || opts.license || opts.mode == "watch"):
+		case bootSet && strings.TrimSpace(opts.boot) == "":
+			return options{}, errors.New("--boot requires an installation name")
+		case bootSet && bootConflict:
+			return options{}, errors.New("--boot cannot be combined with restore, firmware, Linux, watch or benchmark options")
+		case !restoreSet && restoreOptions:
 			return options{}, errors.New("--install, --accept-license and --watch require --restore")
 		case opts.install && !opts.license:
 			return options{}, errors.New("--install requires --accept-license")
@@ -517,6 +528,7 @@ func execute(ctx context.Context, opts options) error {
 		return arm64.Run(ctx, arm64.Options{
 			Firmware:   opts.firmware,
 			Restore:    opts.restore,
+			Boot:       opts.boot,
 			Install:    opts.install,
 			Watch:      opts.mode == "watch",
 			Kernel:     opts.kernel,

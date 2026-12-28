@@ -6,7 +6,7 @@ mod neon;
 mod pointer;
 
 use super::{Access, Board, Fault, Mmu, PAGE};
-use crate::decode::{Instruction, Memory, Op, Operand, Test, decode, zero};
+use crate::decode::{Instruction, Memory, Op, Operand, SP, Test, decode, zero};
 use crate::emit::Allocation;
 use crate::jit::{Frame, branch, executable};
 use anyhow::{Result, ensure};
@@ -14,14 +14,23 @@ use guestmem::GuestMemory;
 use iced_x86::code_asm::*;
 use memmap2::Mmap;
 use std::collections::HashMap;
-use std::mem::offset_of;
+use std::mem::{offset_of, size_of};
 use std::time::{Duration, Instant};
 
 const LINES: usize = 256;
-const WAYS: usize = 4;
+// Keep the last victim of a four-way set live for the next probe.
+const WAYS: usize = 5;
+// Per EL, including the active context. No guest-controlled growth.
+const DATA_CONTEXTS: usize = 4;
 const DEFAULT_BLOCK: u64 = 128;
+// Unrolled vector loops can keep their pins through the back edge. Still
+// stop at a single translation slice, and honor smaller diagnostic limits.
+const VECTOR_BLOCK: u64 = 576;
+const MIN_VECTOR_INSTRUCTIONS: usize = 16;
 const MAX_SIDE_EXITS: usize = 2;
 const MIN_SPECIALIZE: usize = 48;
+const MIN_STACK_READS: usize = 3;
+const MAX_STACK_READ_SPAN: i32 = 256;
 const TABLE_LOADS: usize = 4;
 const LINKS: usize = 16384;
 const HINT_PAGES: usize = 1024;
@@ -112,12 +121,22 @@ impl PageHints {
 }
 
 #[repr(C)]
-struct Tables {
+struct DataTlb {
     // Keep the first probe contiguous. Generated code visits older ways only on a miss.
     load: [[Slot; LINES]; WAYS],
     store: [[Slot; LINES]; WAYS],
     // Diagnostic only. Remember the most recent displaced tag per set.
     displaced: [[u64; LINES]; 2],
+    ttbr: [u64; 2],
+    pan: bool,
+}
+
+#[repr(C)]
+struct Tables {
+    // The JIT follows this pointer, so switching banks never copies slots
+    // or patches published code. Execution state stays separate.
+    data: Box<DataTlb>,
+    parked: Vec<Box<DataTlb>>,
     fetch: [Slot; LINES],
     spill: [Slot; SPILL],
     pointers: pointer::Results,
@@ -125,11 +144,10 @@ struct Tables {
     links: [Slot; LINKS],
     returns: [Slot; RETURNS],
     // Successful landings by BTYPE. These hold guest PCs only, never host targets.
-    landings: [[u64; LANDINGS]; 2],
+    landings: [[u64; LANDINGS]; 3],
     resolved: Box<[CachedBlock]>,
     hints: Box<[PageHints]>,
     touched: Vec<usize>,
-    pan: bool,
     // Conservative membership filter for links and BTI landings. Hash
     // collisions only cause extra scans, never a missed invalidation.
     executable: [u64; 64],
@@ -209,6 +227,8 @@ impl CodePage {
 
 #[derive(Clone, Copy, Default)]
 pub struct Events {
+    pub context_hits: u64,
+    pub context_misses: u64,
     pub data_evictions: u64,
     pub data_revisits: u64,
     pub fetch_walks: u64,
@@ -227,8 +247,8 @@ pub struct Events {
     pub reclaim: u64,
 }
 
-impl Tables {
-    fn clear_data(&mut self) {
+impl DataTlb {
+    fn clear(&mut self) {
         self.load.fill([EMPTY; LINES]);
         self.displaced[0].fill(EMPTY.tag);
         self.clear_stores();
@@ -249,6 +269,52 @@ impl Tables {
                 *slot = EMPTY;
             }
         }
+    }
+}
+
+impl Tables {
+    // Exact match on both translation roots (including ASID), PAN and,
+    // by construction, EL. TCR/SCTLR changes discard every bank.
+    fn select_data(&mut self, ttbr: [u64; 2], pan: bool, events: &mut Events) {
+        if self.data.ttbr == ttbr && self.data.pan == pan {
+            return;
+        }
+        let next = if let Some(index) = self
+            .parked
+            .iter()
+            .position(|data| data.ttbr == ttbr && data.pan == pan)
+        {
+            events.context_hits += 1;
+            self.parked.remove(index)
+        } else {
+            events.context_misses += 1;
+            let mut next = if self.parked.len() == DATA_CONTEXTS - 1 {
+                let mut oldest = self.parked.remove(0);
+                oldest.clear();
+                oldest
+            } else {
+                Box::<DataTlb>::default()
+            };
+            next.ttbr = ttbr;
+            next.pan = pan;
+            next
+        };
+        self.parked.push(std::mem::replace(&mut self.data, next));
+    }
+
+    fn translations(&mut self) -> impl Iterator<Item = &mut DataTlb> {
+        std::iter::once(self.data.as_mut()).chain(self.parked.iter_mut().map(Box::as_mut))
+    }
+
+    fn protect_code(&mut self, offset: u64) {
+        for data in self.translations() {
+            data.protect_code(offset);
+        }
+    }
+
+    fn clear_data(&mut self) {
+        self.data.clear();
+        self.parked.clear();
     }
 
     fn clear_execution(&mut self) {
@@ -283,21 +349,23 @@ impl Tables {
     fn invalidate_va(&mut self, va: u64) {
         let matches = |tag: u64| (tag ^ va) & 0x00ff_ffff_ffff_c000 == 0;
         let first = (va / PAGE) as usize % LINES & !3;
-        for i in first..first + 4 {
-            for tags in &mut self.displaced {
-                if matches(tags[i]) {
-                    tags[i] = EMPTY.tag;
+        for data in self.translations() {
+            for index in first..first + 4 {
+                for tags in &mut data.displaced {
+                    if matches(tags[index]) {
+                        tags[index] = EMPTY.tag;
+                    }
+                }
+                for way in data.load.iter_mut().chain(&mut data.store) {
+                    if matches(way[index].tag) {
+                        way[index] = EMPTY;
+                    }
                 }
             }
-            let ways = self
-                .load
-                .iter_mut()
-                .chain(&mut self.store)
-                .map(|way| &mut way[i]);
-            for slot in ways.chain([&mut self.fetch[i]]) {
-                if matches(slot.tag) {
-                    *slot = EMPTY;
-                }
+        }
+        for slot in &mut self.fetch[first..first + 4] {
+            if matches(slot.tag) {
+                *slot = EMPTY;
             }
         }
         let (word, bit) = self.code_bit(va);
@@ -441,23 +509,33 @@ pub struct Cache {
     trampoline: Option<Mmap>,
 }
 
-impl Default for Tables {
+impl Default for DataTlb {
     fn default() -> Self {
         Self {
             load: [[EMPTY; LINES]; WAYS],
             store: [[EMPTY; LINES]; WAYS],
             displaced: [[EMPTY.tag; LINES]; 2],
+            ttbr: [0; 2],
+            pan: false,
+        }
+    }
+}
+
+impl Default for Tables {
+    fn default() -> Self {
+        Self {
+            data: Box::default(),
+            parked: Vec::new(),
             fetch: [EMPTY; LINES],
             spill: [EMPTY; SPILL],
             pointers: pointer::Results::default(),
             extensions: pointer::extensions(0),
             links: [EMPTY; LINKS],
             returns: [EMPTY; RETURNS],
-            landings: [[u64::MAX; LANDINGS]; 2],
+            landings: [[u64::MAX; LANDINGS]; 3],
             hints: vec![PageHints::default(); HINT_PAGES].into_boxed_slice(),
             resolved: vec![UNRESOLVED; LINKS].into_boxed_slice(),
             touched: Vec::new(),
-            pan: false,
             executable: [0; 64],
         }
     }
@@ -491,6 +569,10 @@ impl Cache {
         self.block_limit.unwrap_or(DEFAULT_BLOCK)
     }
 
+    pub fn vector_limit(&self) -> u64 {
+        vector_block_limit(self.block_limit())
+    }
+
     pub fn occupancy(&self) -> (usize, usize) {
         let mappings = self.pages.values().map(|page| page.mappings.len()).sum();
         (self.resident, mappings)
@@ -500,17 +582,22 @@ impl Cache {
         std::iter::once(self.tables.as_mut()).chain(self.suspended.as_deref_mut())
     }
 
-    // EL0 and EL1 never share permission checks. A change to either TTBR
-    // (including ASID), TCR or SCTLR invalidates both banks. The trampoline
-    // loads the active base on entry, so published code needs no patching.
+    // EL0 and EL1 never share permission checks or saved data contexts.
     pub fn switch_el(&mut self) {
         self.events.switches += 1;
         // A handler can change the interrupted PC's mapping. Discard every
         // way to execute without a fresh walk, including BTI landings.
         // Data stays banked and physical blocks remain eligible for relink.
         self.tables.clear_execution();
-        let suspended = self.suspended.get_or_insert_with(Box::default);
+        let suspended = self
+            .suspended
+            .get_or_insert_with(|| Box::new(Tables::default()));
         std::mem::swap(&mut self.tables, suspended);
+
+        // Select the current roots on resumption. An inactive EL need
+        // not churn through address spaces in which it never runs.
+        self.tables
+            .select_data(suspended.data.ttbr, self.tables.data.pan, &mut self.events);
 
         // PAC keys, generations and extension masks belong to the VP.
         std::mem::swap(&mut self.tables.pointers, &mut suspended.pointers);
@@ -518,11 +605,18 @@ impl Cache {
     }
 
     pub fn set_pan(&mut self, pan: bool) {
-        if self.tables.pan != pan {
+        if self.tables.data.pan != pan {
             self.events.pan += 1;
-            self.tables.pan = pan;
-            self.clear_data();
+            self.tables
+                .select_data(self.tables.data.ttbr, pan, &mut self.events);
         }
+    }
+
+    pub fn switch_ttbr(&mut self, ttbr: [u64; 2]) {
+        self.flushes += 1;
+        self.tables.clear_execution();
+        self.tables
+            .select_data(ttbr, self.tables.data.pan, &mut self.events);
     }
 
     pub fn flush(&mut self) {
@@ -588,19 +682,20 @@ impl Cache {
     }
 
     pub fn remember_landing(&mut self, pc: u64, kind: u64) {
-        if matches!(kind, 1 | 2) && pc & 3 == 0 {
+        if matches!(kind, 1..=3) && pc & 3 == 0 {
             self.tables.mark_code(pc);
             self.tables.landings[kind as usize - 1][pc as usize / 4 % LANDINGS] = pc;
         }
     }
 
+    #[cfg(test)]
     pub fn clear_data(&mut self) {
         self.tables.clear_data();
     }
 
     #[cfg(test)]
     pub fn clear_stores(&mut self) {
-        self.tables.clear_stores();
+        self.tables.data.clear_stores();
     }
 
     pub fn written(&mut self, pa: u64) -> bool {
@@ -672,8 +767,10 @@ impl Cache {
             return;
         };
         let (bank, table) = match access {
-            Access::Read => (0, &mut self.tables.load),
-            Access::Write if !self.pages.contains_key(&(pa / PAGE)) => (1, &mut self.tables.store),
+            Access::Read => (0, &mut self.tables.data.load),
+            Access::Write if !self.pages.contains_key(&(pa / PAGE)) => {
+                (1, &mut self.tables.data.store)
+            }
             _ => return,
         };
         self.refills[bank] += 1;
@@ -693,7 +790,7 @@ impl Cache {
             }
         }
 
-        let displaced = &mut self.tables.displaced[bank][index];
+        let displaced = &mut self.tables.data.displaced[bank][index];
         if *displaced == tag {
             self.events.data_revisits += 1;
             *displaced = EMPTY.tag;
@@ -888,6 +985,13 @@ fn configured_block_limit() -> u64 {
     }
 }
 
+fn vector_block_limit(limit: u64) -> u64 {
+    match limit {
+        DEFAULT_BLOCK => VECTOR_BLOCK,
+        other => other,
+    }
+}
+
 // Win64 places the fifth argument above the return address and four home
 // slots. Only this trampoline has an external ABI. Linked blocks share the
 // register allocation and never call out or touch the stack.
@@ -896,9 +1000,11 @@ fn trampoline() -> Result<Mmap> {
     let regs = Allocation::system();
     a.mov(rax, qword_ptr(rsp + 40))?;
     regs.enter(&mut a)?;
-    // XMM6..9 are nonvolatile on Win64. Save them once per chain,
+    // XMM6..15 are nonvolatile on Win64. Save them once per chain,
     // keeping RSP 16-byte aligned at the private call site.
-    let saved = [xmm6, xmm7, xmm8, xmm9];
+    let saved = [
+        xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15,
+    ];
     let bytes = 8 + 16 * saved.len() as i32;
     a.sub(rsp, bytes)?;
     for (i, reg) in saved.into_iter().enumerate() {
@@ -929,9 +1035,9 @@ fn lookup(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> Res
 
 fn translate(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> Result<()> {
     let base = if load {
-        offset_of!(Tables, load)
+        offset_of!(DataTlb, load)
     } else {
-        offset_of!(Tables, store)
+        offset_of!(DataTlb, store)
     } as i32;
     if bytes > 1 {
         a.mov(r10d, eax)?;
@@ -943,17 +1049,18 @@ fn translate(a: &mut CodeAssembler, bytes: u32, load: bool, slow: CodeLabel) -> 
     a.and(r11, -(PAGE as i32))?;
     a.mov(r10d, eax)?;
     a.shr(r10d, 8u32)?;
-    a.and(r10d, ((LINES - 1) * 16) as u32)?;
+    a.and(r10d, ((LINES - 1) * size_of::<Slot>()) as u32)?;
+    a.add(r10, qword_ptr(r9 + offset_of!(Tables, data) as i32))?;
     let mut hit = a.create_label();
     for _ in 1..WAYS {
-        a.cmp(qword_ptr(r9 + r10 + base), r11)?;
+        a.cmp(qword_ptr(r10 + base), r11)?;
         a.je(hit)?;
-        a.add(r10d, (LINES * 16) as u32)?;
+        a.add(r10, (LINES * size_of::<Slot>()) as i32)?;
     }
-    a.cmp(qword_ptr(r9 + r10 + base), r11)?;
+    a.cmp(qword_ptr(r10 + base), r11)?;
     a.jne(slow)?;
     a.set_label(&mut hit)?;
-    a.add(rax, qword_ptr(r9 + r10 + base + 8))?;
+    a.add(rax, qword_ptr(r10 + base + offset_of!(Slot, value) as i32))?;
     Ok(())
 }
 
@@ -1027,8 +1134,8 @@ fn zero_line(a: &mut CodeAssembler, regs: &Allocation, raw: u32, fault: CodeLabe
 
 // Only BLR and jumps via IP0/IP1 have a source-independent BTYPE. Other
 // jumps still ask branch_type() whether the source page is guarded.
-fn check_landing(a: &mut CodeAssembler, link: bool, slow: CodeLabel) -> Result<()> {
-    let bank = offset_of!(Tables, landings) + usize::from(link) * size_of::<[u64; LANDINGS]>();
+fn check_landing(a: &mut CodeAssembler, kind: usize, slow: CodeLabel) -> Result<()> {
+    let bank = offset_of!(Tables, landings) + (kind - 1) * size_of::<[u64; LANDINGS]>();
     a.test(eax, 3u32)?;
     a.jnz(slow)?;
     a.mov(r10d, eax)?;
@@ -1348,8 +1455,102 @@ fn reverse_bits(a: &mut CodeAssembler, wide: bool) -> Result<()> {
     Ok(())
 }
 
+// A block has a single entry. If SP is invariant, the first qualifying
+// read can prove one RAM slice for the entire range. Keep its translated
+// offset (never its contents) in XMM15. Stores still check their own tags
+// and reservations. A side exit, assist or loop back edge ends the proof.
+struct StackReads {
+    low: i32,
+    span: u32,
+    translated: bool,
+}
+
+impl StackReads {
+    fn offset(inst: Instruction, mem: Memory) -> Option<i32> {
+        if inst.rn == SP
+            && mem.load
+            && mem.writeback == 0
+            && let Operand::Immediate(offset) = mem.offset
+        {
+            return Some(offset as i32);
+        }
+        None
+    }
+
+    fn plan(code: &[(Lowered, u32)]) -> Option<Self> {
+        let (mut low, mut high, mut count) = (i32::MAX, i32::MIN, 0);
+        for &(op, word) in code {
+            match op {
+                Lowered::Scalar(inst) => {
+                    if inst.rd == SP {
+                        return None;
+                    }
+                    if let Op::Memory(mem) = inst.op {
+                        if (inst.rn == SP && mem.writeback != 0) || mem.pair == Some(SP) {
+                            return None;
+                        }
+                        if let Some(offset) = Self::offset(inst, mem) {
+                            low = low.min(offset);
+                            high = high.max(offset + mem.bytes() as i32);
+                            count += 1;
+                        }
+                    }
+                }
+                Lowered::Vector(neon::Vector::Memory(mem, _))
+                    if (word >> 5) & 31 == 31 && mem.writeback != 0 =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        if count < MIN_STACK_READS || high - low > MAX_STACK_READ_SPAN {
+            return None;
+        }
+        Some(Self {
+            low,
+            span: (high - low) as u32,
+            translated: false,
+        })
+    }
+
+    fn address(
+        plan: &mut Option<Self>,
+        a: &mut CodeAssembler,
+        regs: &Allocation,
+        inst: Instruction,
+        mem: Memory,
+        fault: CodeLabel,
+    ) -> Result<()> {
+        if let Some(range) = plan
+            && let Some(offset) = Self::offset(inst, mem)
+        {
+            if range.translated {
+                a.movq(rax, xmm15)?;
+            } else {
+                regs.read(a, rax, SP)?;
+                if range.low != 0 {
+                    a.add(rax, range.low)?;
+                }
+                lookup(a, range.span, true, fault)?;
+                a.movq(xmm15, rax)?;
+                range.translated = true;
+            }
+            if offset != range.low {
+                a.add(rax, offset - range.low)?;
+            }
+            return Ok(());
+        }
+        regs.address(a, inst, mem)?;
+        lookup(a, mem.bytes(), mem.load, fault)
+    }
+}
+
 fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) -> Result<Vec<u8>> {
-    let limit = ((PAGE - offset % PAGE) / 4).min(limit);
+    let page = (PAGE - offset % PAGE) / 4;
+    let ceiling = vector_block_limit(limit).min(page);
+    let limit = limit.min(page);
+    let mut vector_count = 0;
     let mut code = Vec::with_capacity(limit as usize);
     let mut slow_paths = 0;
     let mut first_vector = None;
@@ -1359,7 +1560,10 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     let mut first_exit = None;
     let mut exit_count = 0;
 
-    for i in 0..limit {
+    for i in 0..ceiling {
+        if i == limit && (vector_count < MIN_VECTOR_INSTRUCTIONS || first_exit.is_some()) {
+            break;
+        }
         let pc = start.wrapping_add(i * 4);
         let raw = ram.read_plain::<u32>(offset + i * 4)?;
         let Some(op) = lower(raw, pc, bti) else {
@@ -1389,14 +1593,13 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 terminated = pointer.branch.is_some();
             }
             Lowered::Vector(vector) => {
+                vector_count += 1;
                 if first_vector.is_none() || vector.is_memory() {
                     slow_paths += 1;
                 }
                 first_vector.get_or_insert(code.len());
             }
-            Lowered::Atomic(_) | Lowered::ZeroLine | Lowered::ThreadId(TPIDR_EL1) => {
-                slow_paths += 1
-            }
+            Lowered::Atomic(_) | Lowered::ZeroLine | Lowered::ThreadId(TPIDR_EL1) => slow_paths += 1,
             Lowered::ReverseBits
             | Lowered::ReverseBytes
             | Lowered::CountZeros
@@ -1457,6 +1660,11 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
     let mut table_end = None;
     let mut flags = None;
     let next = start.wrapping_add(code.len() as u64 * 4);
+    let mut stack = if slow_paths >= MIN_STACK_READS {
+        StackReads::plan(&code)
+    } else {
+        None
+    };
     let mut ops = code.iter().copied().enumerate();
     while let Some((i, (op, raw))) = ops.next() {
         let pc = start.wrapping_add(4 * i as u64);
@@ -1480,7 +1688,16 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                         let link = matches!(branch, pointer::Branch::Call);
                         // A miss must re-execute the original branch with LR intact.
                         if bti {
-                            check_landing(&mut a, link, fault)?;
+                            // Non-IP jumps from a guarded page require BTYPE 3.
+                            // Use the stricter proof even if the source is unguarded.
+                            let kind = if link {
+                                2
+                            } else if matches!(raw >> 5 & 31, 16 | 17) {
+                                1
+                            } else {
+                                3
+                            };
+                            check_landing(&mut a, kind, fault)?;
                         }
                         if link {
                             a.mov(r10, pc.wrapping_add(4))?;
@@ -1603,9 +1820,15 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 let length = if vector.is_memory() {
                     memory_group(&mut a, &regs, &code[i..], fault)?
                 } else {
-                    neon::accumulate(&mut a, &regs, &code[i..], |label, delta, spills| {
-                        slow.push((label, i + delta, Some(spills)));
-                    })?
+                    neon::accumulate(
+                        &mut a,
+                        &regs,
+                        &mut stack,
+                        &code[i..],
+                        |label, delta, spills| {
+                            slow.push((label, i + delta, Some(spills)));
+                        },
+                    )?
                 };
                 if length != 0 {
                     if length > 1 {
@@ -1632,8 +1855,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                     let done = table_loads(&mut a, &regs, &code[i..])?;
                     table_end = done.map(|end| (i + TABLE_LOADS - 1, end));
                 }
-                regs.address(&mut a, inst, mem)?;
-                lookup(&mut a, mem.bytes(), mem.load, fault)?;
+                StackReads::address(&mut stack, &mut a, &regs, inst, mem, fault)?;
                 regs.transfer(&mut a, inst, mem)?;
                 if let Some((last, mut end)) = table_end
                     && i == last
@@ -1671,7 +1893,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 regs.read(&mut a, rax, inst.rn)?;
                 if bti && raw & 0xffdffc1f == 0xd61f0000 {
                     let fault = slow_path(&mut a);
-                    check_landing(&mut a, link, fault)?;
+                    check_landing(&mut a, if link { 2 } else { 1 }, fault)?;
                 }
                 if link {
                     a.mov(r10, pc.wrapping_add(4))?;
@@ -1796,7 +2018,7 @@ mod tests {
     fn el_banks_isolate_permissions_and_revoke_shared_code() {
         let ram = GuestMemory::allocate(SIZE);
         let mut vp = Vp::for_test(BASE, 0);
-        let table = |cache: &Cache| cache.tables.load[0][0].tag;
+        let table = |cache: &Cache| cache.tables.data.load[0][0].tag;
         vp.cache.fill(vp.mmu.board, BASE, BASE, Access::Read);
         vp.cache.fill(vp.mmu.board, BASE, BASE, Access::Write);
         vp.state(0);
@@ -1808,13 +2030,16 @@ mod tests {
         let code = vp.cache.tables.linked(BASE).unwrap();
         vp.state(5);
         assert_eq!(table(&vp.cache), BASE);
-        assert_eq!(vp.cache.tables.store[0][0].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.data.store[0][0].tag, EMPTY.tag);
         assert!(vp.cache.tables.linked(BASE).is_none());
         assert_eq!(vp.cache.tables.landings[0][0], u64::MAX);
         vp.state(5 | super::super::PAN);
         assert_eq!(table(&vp.cache), EMPTY.tag);
         vp.state(0);
-        assert_eq!(vp.cache.tables.load[0][0].value, PAGE.wrapping_sub(BASE));
+        assert_eq!(
+            vp.cache.tables.data.load[0][0].value,
+            PAGE.wrapping_sub(BASE)
+        );
         assert!(vp.cache.tables.linked(BASE).is_none());
         assert_eq!(vp.cache.tables.landings[0][0], u64::MAX);
         vp.frame.pc = BASE;
@@ -1859,10 +2084,16 @@ mod tests {
         vp.sys(0xd5088321, &ram).unwrap(); // TLBI VAE1IS, X1
         assert_eq!((vp.cache.events.tlbi_va, vp.cache.flushes), (1, 0));
         for bank in vp.cache.banks() {
-            for way in bank.load.iter().chain(&bank.store).chain([&bank.fetch]) {
+            for way in bank
+                .data
+                .load
+                .iter()
+                .chain(&bank.data.store)
+                .chain([&bank.fetch])
+            {
                 assert!(way[..4].iter().all(|slot| slot.tag == EMPTY.tag));
             }
-            assert_eq!(bank.store[0][4].tag, keep);
+            assert_eq!(bank.data.store[0][4].tag, keep);
             assert_eq!(bank.spill[0].tag, EMPTY.tag);
             assert_eq!(bank.landings[0][0], u64::MAX);
         }
@@ -1884,6 +2115,90 @@ mod tests {
     }
 
     #[test]
+    fn data_contexts_preserve_only_matching_permissions_and_physical_aliases() {
+        let mut vp = Vp::for_test(BASE, 0);
+        let ram = GuestMemory::allocate(SIZE);
+        vp.mmu.sctlr = 1;
+        let switch = |vp: &mut Vp, root| {
+            vp.frame.x[1] = root;
+            vp.register(0xd5182001).unwrap();
+        };
+        let read = |vp: &Vp| vp.cache.tables.data.load[0][0];
+        let store = |vp: &Vp| vp.cache.tables.data.store[0][0].tag;
+        let first = BASE;
+        let second = BASE | (1 << 48);
+        switch(&mut vp, first);
+        vp.cache.fill(vp.mmu.board, BASE, BASE, Access::Read);
+        vp.cache.fill(vp.mmu.board, BASE, BASE, Access::Write);
+        vp.cache.set_pan(true);
+        assert_eq!(read(&vp).tag, EMPTY.tag);
+        vp.cache.fill(vp.mmu.board, BASE, BASE + PAGE, Access::Read);
+        switch(&mut vp, second);
+        assert_eq!(read(&vp).tag, EMPTY.tag);
+        switch(&mut vp, first);
+        assert_eq!(read(&vp).value, PAGE.wrapping_sub(BASE));
+        vp.cache.set_pan(false);
+        assert_eq!(read(&vp).tag, BASE);
+        assert_eq!(store(&vp), BASE);
+        switch(&mut vp, second);
+        // New code in a different context must revoke all writable aliases.
+        vp.cache.tables.protect_code(0);
+        switch(&mut vp, first);
+        assert_eq!(store(&vp), EMPTY.tag);
+        assert_eq!(read(&vp).tag, BASE);
+        vp.state(0);
+        assert_eq!(read(&vp).tag, EMPTY.tag);
+        vp.cache
+            .fill(vp.mmu.board, BASE, BASE + 2 * PAGE, Access::Read);
+        vp.state(5);
+        switch(&mut vp, second);
+        vp.frame.x[0] = BASE >> 12;
+        vp.sys(0xd50887e0, &ram).unwrap();
+        switch(&mut vp, first);
+        assert_eq!(read(&vp).tag, EMPTY.tag);
+        vp.cache.set_pan(true);
+        assert_eq!(read(&vp).tag, EMPTY.tag);
+        vp.state(0);
+        assert_eq!(read(&vp).tag, EMPTY.tag);
+        assert!(vp.cache.events.context_hits > 0);
+    }
+
+    #[test]
+    fn parked_wide_regions_and_full_invalidations() {
+        let mut vp = Vp::for_test(BASE, 0);
+        let ram = GuestMemory::allocate(0x4000);
+        vp.mmu.sctlr = 1;
+        vp.mmu.tcr = 16;
+        vp.frame.x[0] = BASE;
+        vp.register(0xd5182000).unwrap();
+        ram.write_plain(0, &(BASE + PAGE + 3)).unwrap();
+        ram.write_plain(PAGE, &(BASE | 0x401)).unwrap();
+        let pa = vp.mmu.walk(&ram, PAGE, false, Access::Read).unwrap();
+        vp.cache.fill(vp.mmu.board, PAGE, pa, Access::Read);
+        vp.frame.x[0] = BASE + PAGE * 2;
+        vp.register(0xd5182000).unwrap();
+        assert!(!vp.mmu.narrow_tlbi(8 * PAGE));
+        vp.frame.x[0] = 8;
+        vp.sys(0xd50887e0, &ram).unwrap();
+        assert_eq!(vp.cache.events.tlbi_wide, 1);
+        assert!(vp.cache.tables.parked.is_empty());
+        vp.frame.x[0] = BASE;
+        vp.register(0xd5182000).unwrap();
+        assert_eq!(vp.cache.tables.data.load[0][1].tag, EMPTY.tag);
+        for i in 1..16 {
+            vp.frame.x[0] = BASE + i * PAGE;
+            vp.register(0xd5182020).unwrap();
+            assert!(vp.cache.tables.parked.len() < DATA_CONTEXTS);
+            assert_eq!(vp.cache.tables.data.load[0][1].tag, EMPTY.tag);
+            vp.cache.fill(vp.mmu.board, PAGE, pa, Access::Read);
+        }
+        vp.frame.x[0] = 16;
+        vp.register(0xd5182040).unwrap(); // TCR_EL1
+        assert!(vp.cache.tables.parked.is_empty());
+        assert_eq!(vp.cache.tables.data.load[0][1].tag, EMPTY.tag);
+    }
+
+    #[test]
     fn block_split_and_range_tlbi_require_full_invalidation() {
         let ram = GuestMemory::allocate(0x4000);
         let mut vp = Vp::for_test(BASE, 0);
@@ -1898,7 +2213,7 @@ mod tests {
         ram.write_plain(PAGE, &0u64).unwrap();
         vp.frame.x[0] = 8;
         vp.sys(0xd50887e0, &ram).unwrap(); // VAALE1 within the former 1 GiB block
-        assert_eq!(vp.cache.tables.load[0][1].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.data.load[0][1].tag, EMPTY.tag);
         vp.sys(0xd5088220, &ram).unwrap(); // range TLBI
         assert_eq!((vp.cache.events.tlbi_full, vp.cache.flushes), (2, 2));
         assert_eq!(vp.cache.events.tlbi_wide, 1);
@@ -1988,8 +2303,8 @@ mod tests {
         cache.fill(mmu.board, alias, BASE, Access::Write);
         cache.fill(mmu.board, alias * 2, BASE + PAGE, Access::Write);
         cache.fill(mmu.board, 0, BASE, Access::Write);
-        assert_eq!(cache.tables.store[0][0].tag, 0);
-        assert_eq!(cache.tables.store[2][0].tag, alias);
+        assert_eq!(cache.tables.data.store[0][0].tag, 0);
+        assert_eq!(cache.tables.data.store[2][0].tag, alias);
         ram.write_plain(0, &0xd2800020u32).unwrap(); // mov x0,#1
         ram.write_plain(4, &BRK).unwrap();
         assert!(matches!(
@@ -1997,11 +2312,11 @@ mod tests {
             Stop::Assist(BRK)
         ));
         assert_eq!(f.x[0], 1);
-        assert_eq!(cache.tables.store[0][0].tag, EMPTY.tag);
-        assert_eq!(cache.tables.store[1][0].tag, alias * 2);
-        assert_eq!(cache.tables.store[2][0].tag, EMPTY.tag);
+        assert_eq!(cache.tables.data.store[0][0].tag, EMPTY.tag);
+        assert_eq!(cache.tables.data.store[1][0].tag, alias * 2);
+        assert_eq!(cache.tables.data.store[2][0].tag, EMPTY.tag);
         cache.fill(Board::default(), 0, BASE, Access::Write);
-        assert_eq!(cache.tables.store[0][0].tag, EMPTY.tag);
+        assert_eq!(cache.tables.data.store[0][0].tag, EMPTY.tag);
         assert!(cache.written(BASE));
         ram.write_plain(0, &0xd2800040u32).unwrap(); // mov x0,#2
         f.pc = BASE;
@@ -2269,13 +2584,13 @@ mod tests {
                 _ => panic!("unexpected load exit"),
             }
         };
-        for i in 0..4 {
+        for i in 0..WAYS as u64 {
             fill(&mut cache, i);
         }
-        for i in 0..4 {
+        for i in 0..WAYS as u64 {
             assert_eq!(read(&mut cache, i), Some(i));
         }
-        fill(&mut cache, 4);
+        fill(&mut cache, WAYS as u64);
         assert_eq!(read(&mut cache, 0), None);
         fill(&mut cache, 0);
         assert_eq!(
@@ -2286,7 +2601,7 @@ mod tests {
         assert_eq!(read(&mut cache, 3), None);
         fill(&mut cache, 2);
         fill(&mut cache, 1);
-        for i in [0, 1, 2, 4] {
+        for i in (0..=WAYS as u64).filter(|&i| i != 3) {
             assert_eq!(read(&mut cache, i), Some(i));
         }
         assert_eq!(cache.events.data_evictions, 2);
@@ -2533,6 +2848,85 @@ mod tests {
     }
 
     #[test]
+    fn stack_reads_reload_contents_and_guard_the_whole_slice() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let stack_addr = BASE + PAGE;
+        let load = 0xf94003e0; // LDR X0, [SP]
+        let code = [
+            load, 0x91000400, // add x0, x0, #1
+            0xf90003e0, // str x0, [sp]
+            0xf94003e1, // ldr x1, [sp]
+            0x91000402, // add x2, x0, #1
+            0xf94007e3, // ldr x3, [sp, #8]
+            BRK,
+        ];
+        for (i, w) in code.iter().enumerate() {
+            ram.write_plain(4 * i as u64, w).unwrap();
+        }
+        ram.write_plain(PAGE, &40u64).unwrap();
+        ram.write_plain(PAGE + 8, &87u64).unwrap();
+        vp.cache
+            .fill(vp.mmu.board, stack_addr, stack_addr, Access::Read);
+        vp.frame.x[SP] = stack_addr;
+        let run = |vp: &mut Vp| {
+            vp.cache
+                .run(&mut vp.frame, &vp.mmu, &ram, false, 32)
+                .unwrap()
+        };
+        assert!(matches!(run(&mut vp), Stop::Assist(0xf90003e0)));
+        assert_eq!((vp.frame.x[0], vp.frame.pc), (41, BASE + 8));
+        vp.cache
+            .fill(vp.mmu.board, stack_addr, stack_addr, Access::Write);
+        vp.frame.pc = BASE;
+        assert!(matches!(run(&mut vp), Stop::Assist(BRK)));
+        assert_eq!(&vp.frame.x[..4], &[41, 41, 42, 87]);
+        vp.frame.pc = BASE;
+        vp.frame.x[SP] = stack_addr + PAGE - 8;
+        assert!(matches!(run(&mut vp), Stop::Assist(w) if w == load));
+        assert_eq!((vp.frame.pc, vp.frame.remaining), (BASE, 31));
+        let mut ops: Vec<_> = code[..6]
+            .iter()
+            .map(|&w| (lower(w, BASE, false).unwrap(), w))
+            .collect();
+        assert!(StackReads::plan(&ops).is_some());
+        // ADD SP, SP, #16, LDR X0, [SP], #8, and LDR Q0, [SP], #16.
+        for change in [0x910043ff, 0xf84087e0, 0x3cc107e0] {
+            ops[1] = (lower(change, BASE, false).unwrap(), change);
+            assert!(StackReads::plan(&ops).is_none());
+        }
+    }
+
+    #[test]
+    fn vector_blocks_keep_all_pins_precise_on_a_late_guard() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.frame.fp_enabled = true;
+        vp.cache.block_limit = Some(DEFAULT_BLOCK);
+        vp.frame.vectors[31] = u128::MAX;
+        // EOR Vd.16B, Vd.16B, V31.16B. Eleven writes to each pin.
+        for i in 0..165u64 {
+            let d = (i % 15) as u32;
+            ram.write_plain(4 * i, &(0x6e3f1c00u32 | d << 5 | d))
+                .unwrap();
+        }
+        let load = 0xf9400020u32;
+        ram.write_plain(4 * 165, &load).unwrap();
+        ram.write_plain(4 * 166, &0x6e3f1c00u32).unwrap();
+        ram.write_plain(4 * 167, &BRK).unwrap();
+        let run = |vp: &mut Vp, fuel| {
+            vp.cache
+                .run(&mut vp.frame, &vp.mmu, &ram, false, fuel)
+                .unwrap()
+        };
+        assert!(matches!(run(&mut vp, 167), Stop::Dispatch));
+        assert_eq!((vp.frame.pc, vp.frame.remaining), (BASE, 167));
+        assert!(matches!(run(&mut vp, 200), Stop::Assist(w) if w == load));
+        assert_eq!((vp.frame.pc, vp.frame.remaining), (BASE + 660, 34));
+        assert_eq!(&vp.frame.vectors[..15], &[u128::MAX; 15]);
+    }
+
+    #[test]
     fn grouped_stores_respect_order_and_fall_back_before_crossing_a_page() {
         const FIRST: u32 = 0xf9000401; // str x1, [x0, #8]
 
@@ -2775,19 +3169,19 @@ mod tests {
         vp.mmu.tcr = 2 << 14;
         vp.cache
             .fill_data(&vp.mmu, PAGE + 1, BASE + PAGE + 1, Access::Write);
-        assert_eq!(vp.cache.tables.store[0][0].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.data.store[0][0].tag, EMPTY.tag);
         for i in 0..4 {
-            assert_eq!(vp.cache.tables.load[0][i].tag, i as u64 * PAGE);
+            assert_eq!(vp.cache.tables.data.load[0][i].tag, i as u64 * PAGE);
             if i > 0 {
-                assert_eq!(vp.cache.tables.store[0][i].tag, i as u64 * PAGE);
+                assert_eq!(vp.cache.tables.data.store[0][i].tag, i as u64 * PAGE);
             }
         }
         vp.cache.clear_data();
         vp.mmu.tcr = 0;
         vp.cache.fill_data(&vp.mmu, PAGE, BASE + PAGE, Access::Read);
-        assert_eq!(vp.cache.tables.load[0][0].tag, EMPTY.tag);
-        assert_eq!(vp.cache.tables.load[0][2].tag, EMPTY.tag);
-        assert_eq!(vp.cache.tables.store[0][1].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.data.load[0][0].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.data.load[0][2].tag, EMPTY.tag);
+        assert_eq!(vp.cache.tables.data.store[0][1].tag, EMPTY.tag);
     }
 
     #[test]

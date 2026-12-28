@@ -2,7 +2,7 @@
 //! the nonvolatile XMM pins. Store the result after consuming all sources,
 //! including the old destination when it is also an input.
 
-use super::{Lowered, lookup};
+use super::{Lowered, StackReads, lookup};
 use crate::decode::{Instruction, Memory, Op, Operand, zero};
 use crate::emit::Allocation;
 use crate::jit::Frame;
@@ -391,11 +391,15 @@ fn continues_run(next: Option<&(Lowered, u32)>) -> bool {
 pub(super) fn accumulate(
     a: &mut CodeAssembler,
     regs: &Allocation,
+    stack: &mut Option<StackReads>,
     code: &[(Lowered, u32)],
     mut guard: impl FnMut(CodeLabel, usize, Spills),
 ) -> Result<usize> {
     use Vector::*;
-    let host = [xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm0];
+    let host = [
+        xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14,
+        xmm0,
+    ];
     let mut dirty = [None; 32];
     let mut count = 0;
     let mut consumed = 0;
@@ -411,8 +415,7 @@ pub(super) fn accumulate(
             ) if count != 0 && continues_run(next) => {
                 let fault = a.create_label();
                 guard(fault, consumed, Spills(dirty));
-                regs.address(a, inst, mem)?;
-                lookup(a, mem.bytes(), mem.load, fault)?;
+                StackReads::address(stack, a, regs, inst, mem, fault)?;
                 regs.transfer(a, inst, mem)?;
                 consumed += 1;
                 continue;

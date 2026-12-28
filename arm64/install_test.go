@@ -26,6 +26,11 @@ type testManifest struct {
 	Version int
 }
 
+type finalStatusCase struct {
+	fields  dict
+	success bool
+}
+
 func TestInstallNeverReusesDisks(t *testing.T) {
 	t.Chdir(t.TempDir())
 
@@ -269,6 +274,32 @@ func TestRestoreEngineExit(t *testing.T) {
 	}
 }
 
+func TestFinalStatusCodes(t *testing.T) {
+	tests := []finalStatusCase{
+		{dict{"Status": uint64(0)}, true},
+		{dict{"Status": int64(0), "AMRError": uint64(0), "Error": int64(0)}, true},
+		{dict{"AMRError": uint64(0)}, false},
+		{dict{"Status": uint64(6), "AMRError": uint64(0)}, false},
+		{dict{"Status": uint64(0), "AMRError": int64(-1)}, false},
+		{dict{"Status": uint64(0), "AMRError": false}, false},
+		{dict{"Status": "0"}, false},
+		{dict{"Status": uint64(0), "Error": "disk error"}, false},
+		{dict{"Status": uint64(0), "Error": dict{}}, false},
+	}
+
+	for _, test := range tests {
+		session := restoreSession{started: true}
+		test.fields["MsgType"] = "StatusMsg"
+
+		reply, err := session.handle(test.fields)
+		acknowledged := reply["MsgType"] == "ReceivedFinalStatusMsg"
+
+		if (err == nil) != test.success || session.finished != test.success || acknowledged != test.success {
+			t.Fatalf("status %v: reply %v, finished %v, err %v", test.fields, reply, session.finished, err)
+		}
+	}
+}
+
 func TestRestoreTransportCompletion(t *testing.T) {
 	session := restoreSession{serial: "VM0123456789", media: testRestoreMedia(t)}
 
@@ -291,7 +322,9 @@ func TestRestoreTransportCompletion(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 
-	batch, err = mux.accept(deviceTCP(muxACK, mux.received, mux.sent, frame(dict{"MsgType": "StatusMsg", "Status": uint64(0)})), &session)
+	status := dict{"MsgType": "StatusMsg", "Status": uint64(0), "AMRError": uint64(0)}
+
+	batch, err = mux.accept(deviceTCP(muxACK, mux.received, mux.sent, frame(status)), &session)
 	if err != nil || len(batch) != 1 || !bytes.Contains(batch[0], []byte("ReceivedFinalStatusMsg")) || !session.finished || mux.sent == mux.acknowledged {
 		t.Fatal("missing final status handshake")
 	}
