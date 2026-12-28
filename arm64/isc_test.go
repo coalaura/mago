@@ -18,6 +18,34 @@ type iscDescriptorCase struct {
 	want  string
 }
 
+func TestBootInventory(t *testing.T) {
+	disk := iscFixture(true)
+	header := disk[512:1024]
+	entry := disk[1024:1152]
+	copy(entry, []byte{0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11})
+	le.PutUint32(header[88:], crc32.ChecksumIEEE(entry))
+	clear(header[16:20])
+	le.PutUint32(header[16:], crc32.ChecksumIEEE(header[:92]))
+
+	volume := disk[iscTestStart+5*iscBlock : iscTestStart+6*iscBlock]
+	le.PutUint16(volume[964:], 1)
+	le.PutUint64(volume[216:], 3)
+	copy(volume[1008:], []byte{0xaa, 1, 0x23, 0x45, 0x67, 0x89, 0x4a, 0xbc, 0x8d, 0xef, 1, 0x23, 0x45, 0x67, 0x89, 0xab})
+	le.PutUint64(volume, iscChecksum(volume))
+
+	parts, err := bootPartitions(bytes.NewReader(disk), int64(len(disk)))
+	if err != nil || len(parts) != 1 || parts[0].kind != "main" || parts[0].end != uint64(len(disk)) {
+		t.Fatal(parts, err)
+	}
+
+	var out bytes.Buffer
+
+	err = parts[0].reader(bytes.NewReader(disk)).volumes(iscTestGroup, &out, false)
+	if err != nil || !strings.Contains(out.String(), "selected_group=true files=0 snapshots=3") || strings.Contains(out.String(), "iSCPreboot") {
+		t.Fatal(out.String(), err)
+	}
+}
+
 func TestISCReadOnly(t *testing.T) {
 	formats := [...]bool{false, true}
 	expectedOutput := [...]string{

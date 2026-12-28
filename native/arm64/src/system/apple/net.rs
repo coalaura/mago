@@ -98,8 +98,11 @@ fn worker(
         for index in 0..TX_BATCH {
             match Pin::new(&mut tx).poll_next(cx) {
                 Poll::Ready(Some(frame)) => {
-                    if access.send(&frame[HEADER..], &CHECKSUM).is_err() {
-                        drops.rejected.fetch_add(1, Ordering::Relaxed);
+                    if let Err(reason) = access.send(&frame[HEADER..], &CHECKSUM) {
+                        let count = drops.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count <= 16 || count.is_power_of_two() {
+                            eprintln!("VMApple | NAT reject #{count} reason={reason}");
+                        }
                     }
                 }
                 Poll::Ready(None) => return Poll::Ready(()),
@@ -130,6 +133,7 @@ pub(super) struct Net {
     sent: u64,
     delivered: u64,
     dropped: u64,
+    traffic: Traffic,
     dhcp_tx: u64,
     dhcp_rx: u64,
     dns_tx: u64,
@@ -172,6 +176,7 @@ impl Net {
             sent: 0,
             delivered: 0,
             dropped: 0,
+            traffic: Traffic::default(),
             dhcp_tx: 0,
             dhcp_rx: 0,
             dns_tx: 0,
@@ -192,6 +197,25 @@ impl Net {
             self.dns_tx,
             self.dns_rx
         );
+        if self.sent != 0 || self.delivered != 0 {
+            let traffic = &self.traffic;
+            eprintln!(
+                "VMApple | IPv4 DHCP_offer/ack={}/{} DNS_answer/empty/nxdomain/error={}/{}/{}/{} NTP_tx/rx={}/{} TCP_syn/synack/rst_rx={}/{}/{} TCP443_tx/rx={}/{}",
+                traffic.offers,
+                traffic.acks,
+                traffic.answers,
+                traffic.empty,
+                traffic.nxdomain,
+                traffic.errors,
+                traffic.ntp[0],
+                traffic.ntp[1],
+                traffic.syn,
+                traffic.syn_ack,
+                traffic.rst,
+                traffic.https[0],
+                traffic.https[1]
+            );
+        }
     }
 
     pub fn service(&mut self, dma: &mut Dma<'_>, queues: &mut [Queue], tx: bool) -> Result<bool> {
@@ -205,7 +229,7 @@ impl Net {
                     return Ok(Some(0));
                 }
                 let frame = chain.read(dma)?;
-                let port = udp_port(&frame[HEADER..], true);
+                let packet = Packet::parse(&frame[HEADER..], true);
 
                 if frame[0] != 0 || frame[1] != 0 {
                     self.dropped += 1;
@@ -214,6 +238,7 @@ impl Net {
                     self.dropped += 1;
                 } else {
                     self.sent += 1;
+                    let port = self.traffic.observe(packet, true);
                     self.dhcp_tx += u64::from(port == Some(DHCP_SERVER_PORT));
                     self.dns_tx += u64::from(port == Some(DNS_PORT));
                 }
@@ -238,7 +263,9 @@ impl Net {
             }
 
             let written = chain.write(dma, &frame)?;
-            let port = udp_port(&frame[HEADER..], false);
+            let port = self
+                .traffic
+                .observe(Packet::parse(&frame[HEADER..], false), false);
             self.dhcp_rx += u64::from(port == Some(DHCP_SERVER_PORT));
             self.dns_rx += u64::from(port == Some(DNS_PORT));
             self.delivered += 1;
@@ -249,19 +276,134 @@ impl Net {
     }
 }
 
-// Count IPv4 UDP control traffic without retaining IP addresses or DNS names.
-fn udp_port(frame: &[u8], tx: bool) -> Option<u16> {
-    if frame.get(12..14)? != [8, 0]
-        || frame.get(23)? != &17
-        || frame[14] >> 4 != 4
-        || frame[14] & 15 < 5
-    {
-        return None;
+// Keep only control fields. No addresses, host names or packet payloads.
+#[derive(Default)]
+struct Traffic {
+    offers: u64,
+    acks: u64,
+    answers: u64,
+    empty: u64,
+    nxdomain: u64,
+    errors: u64,
+    ntp: [u64; 2],
+    https: [u64; 2],
+    syn: u64,
+    syn_ack: u64,
+    rst: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Packet {
+    Tcp(u16, u8),
+    Udp(u16),
+    Dhcp(u8),
+    Dns(u8, u16),
+}
+
+impl Packet {
+    fn parse(frame: &[u8], tx: bool) -> Option<Self> {
+        if frame.get(12..14)? != [8, 0] {
+            return None;
+        }
+
+        let ip = frame.get(14..)?;
+        let len = u16::from_be_bytes(ip.get(2..4)?.try_into().ok()?) as usize;
+        let ip = ip.get(..len)?;
+        if ip.len() < 20 || ip[0] >> 4 != 4 || ip[0] & 15 < 5 || ip[6] & 0x3f != 0 || ip[7] != 0 {
+            return None;
+        }
+
+        let transport = ip.get(4 * usize::from(ip[0] & 15)..)?;
+        let port_offset = if tx { 2 } else { 0 };
+        let port_bytes = transport.get(port_offset..port_offset + 2)?;
+        let port = u16::from_be_bytes(port_bytes.try_into().ok()?);
+        match ip[9] {
+            6 => {
+                let header_len = usize::from(transport.get(12)? >> 4) * 4;
+                let valid_len = (20..=transport.len()).contains(&header_len);
+                valid_len.then(|| Self::Tcp(port, transport[13]))
+            }
+            17 => Self::parse_udp(transport, port, tx),
+            _ => None,
+        }
     }
-    let offset = 14 + 4 * usize::from(frame[14] & 15) + if tx { 2 } else { 0 };
-    Some(u16::from_be_bytes(
-        frame.get(offset..offset + 2)?.try_into().ok()?,
-    ))
+
+    fn parse_udp(transport: &[u8], port: u16, tx: bool) -> Option<Self> {
+        let udp_len = u16::from_be_bytes(transport.get(4..6)?.try_into().ok()?) as usize;
+        let body = transport.get(8..udp_len)?;
+        if !tx && port == DNS_PORT && body.len() >= 12 && body[2] & 0x80 != 0 {
+            return Some(Self::Dns(
+                body[3] & 15,
+                u16::from_be_bytes([body[6], body[7]]),
+            ));
+        }
+
+        if !tx && port == DHCP_SERVER_PORT && body.get(236..240) == Some(&[99, 130, 83, 99]) {
+            let mut options = &body[240..];
+            while let Some((&tag, rest)) = options.split_first() {
+                if tag == 255 {
+                    break;
+                }
+
+                if tag == 0 {
+                    options = rest;
+                    continue;
+                }
+
+                let (&len, rest) = rest.split_first()?;
+                if tag == 53 && len == 1 {
+                    return Some(Self::Dhcp(*rest.first()?));
+                }
+
+                options = rest.get(len as usize..)?;
+            }
+        }
+
+        Some(Self::Udp(port))
+    }
+}
+
+impl Traffic {
+    fn observe(&mut self, packet: Option<Packet>, tx: bool) -> Option<u16> {
+        let direction = usize::from(!tx);
+        match packet? {
+            Packet::Tcp(port, flags) => {
+                if port == 443 {
+                    self.https[direction] += 1;
+                }
+                if tx && flags & 0x16 == 2 {
+                    self.syn += 1;
+                }
+                if !tx && flags & 0x16 == 0x12 {
+                    self.syn_ack += 1;
+                }
+                if !tx && flags & 4 != 0 {
+                    self.rst += 1;
+                }
+                None
+            }
+            Packet::Dhcp(kind) => {
+                self.offers += u64::from(kind == 2);
+                self.acks += u64::from(kind == 5);
+                Some(DHCP_SERVER_PORT)
+            }
+            Packet::Dns(code, count) => {
+                match (code, count) {
+                    (0, 0) => self.empty += 1,
+                    (0, _) => self.answers += 1,
+                    (3, _) => self.nxdomain += 1,
+                    _ => self.errors += 1,
+                }
+                Some(DNS_PORT)
+            }
+            Packet::Udp(port) => {
+                if port == 123 {
+                    self.ntp[direction] += 1;
+                }
+                Some(port)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -287,13 +429,44 @@ mod tests {
         bootp[..8].copy_from_slice(&[1, 1, 6, 0, 1, 2, 3, 4]);
         bootp[28..34].copy_from_slice(&mac);
         bootp[236..244].copy_from_slice(&[99, 130, 83, 99, 53, 1, 1, 255]);
-        assert_eq!(udp_port(eth, true), Some(67));
+        assert_eq!(Packet::parse(eth, true), Some(Packet::Udp(67)));
         net.tx.try_send(packet).unwrap();
         let frame = net.rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let eth = &frame[HEADER..];
-        assert_eq!(udp_port(eth, false), Some(67));
+        assert_eq!(Packet::parse(eth, false), Some(Packet::Dhcp(2)));
         assert_eq!(&eth[46..50], &[1, 2, 3, 4]);
         assert!(eth[282..].windows(3).any(|w| w == [53, 1, 2]));
+    }
+
+    #[test]
+    fn classify_replies_without_counting_fragments_or_truncated_headers() {
+        let mut frame = [0u8; 54];
+        frame[12] = 8;
+        frame[14] = 0x45;
+        frame[17] = 40;
+        frame[23] = 17;
+        frame[35] = 53;
+        frame[39] = 20;
+        frame[44] = 0x81;
+        frame[49] = 1;
+        let mut traffic = Traffic::default();
+        for end in 0..frame.len() {
+            assert_eq!(Packet::parse(&frame[..end], false), None);
+        }
+        for code in [0, 2, 3] {
+            frame[45] = code;
+            traffic.observe(Packet::parse(&frame, false), false);
+        }
+        let counts = (traffic.answers, traffic.errors, traffic.nxdomain);
+        assert_eq!(counts, (1, 1, 1));
+        frame[23] = 6;
+        frame[34..36].copy_from_slice(&443u16.to_be_bytes());
+        frame[46] = 0x50;
+        frame[47] = 0x12;
+        traffic.observe(Packet::parse(&frame, false), false);
+        assert_eq!((traffic.syn_ack, traffic.https), (1, [0, 1]));
+        frame[20] = 0x20;
+        assert_eq!(Packet::parse(&frame, false), None);
     }
 
     #[test]

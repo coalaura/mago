@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -23,14 +24,27 @@ type Options struct {
 	Install, Watch, RepairBoot, InspectISC bool
 	NVRAMFrom                              string
 	BootTimeout                            time.Duration
-	Network                                bool
+	Network, TryMacOS                      bool
 	CaptureDir                             string
 	Iterations                             int
 	Version                                string
 }
 
+// Console write errors must not stop forwarding output to runtime.log.
+type bootConsole struct{}
+
+func (bootConsole) Write(data []byte) (int, error) {
+	_, _ = os.Stderr.Write(data)
+
+	return len(data), nil
+}
+
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
 func Run(ctx context.Context, opts Options) error {
+	if opts.TryMacOS && (opts.Boot == "" || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != "") {
+		return errors.New("normal startup trial requires an existing installation without repair or migration")
+	}
+
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -354,13 +368,16 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 	if ui.Verbose {
 		inspectBoot(dir, rom)
-		defer reportBootVariables(dir, "after")
+
+		if !opts.TryMacOS {
+			defer reportBootVariables(dir, "after")
+		}
 	}
 
 	if !ui.Quiet {
 		ui.Log.Subf("Cold boot of %s using %s\n", filepath.Base(dir), filepath.Base(rom))
 
-		if opts.Firmware == "" {
+		if opts.Firmware == "" && !opts.TryMacOS {
 			ui.Log.Subf("To retry without restoring, run %s -v arm64 --boot %s\n", filepath.Base(self), filepath.Base(dir))
 		}
 
@@ -373,12 +390,25 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 		args = append(args, "--verbose")
 	}
 
-	cmd := arm64Command(ctx, self, append(args, "cold-boot", rom, dir)...)
+	mode := "cold-boot"
+
+	if opts.TryMacOS {
+		mode = "trial-boot"
+	}
+
+	cmd := arm64Command(ctx, self, append(args, mode, rom, dir)...)
 	cmd.Stdout = os.Stdout
 
 	host.PrepareChild(cmd)
 
-	err = runColdBoot(ctx, cmd, opts)
+	ranges, err := bootRanges(dir)
+	if err != nil {
+		ui.Debug("VMApple | boot partition map unavailable: %v", err)
+	}
+
+	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_BOOT_RANGES="+ranges)
+
+	err = runColdBoot(ctx, cmd, dir, opts)
 	if err != nil {
 		if ctx.Err() != nil {
 			return err
@@ -388,7 +418,7 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 	}
 
 	if !ui.Quiet {
-		ui.Log.Stepln("Disk boot reached macOS 27 launchd and powered off")
+		ui.Log.Stepln("VMApple disk boot finished")
 	}
 
 	return nil
@@ -397,13 +427,17 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 // A dedicated parent-to-child pipe keeps stdin free of terminal data.
 // On Ctrl+C or deadline the VP first pulses the virtual power key. It then
 // has 20s for guest poweroff plus an additional 25s for final capture and I/O.
-func runColdBoot(ctx context.Context, cmd *exec.Cmd, opts Options) error {
+func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) error {
 	err := ctx.Err()
 	if err != nil {
 		return err
 	}
 
-	var capture string
+	var (
+		capture    string
+		report     io.Writer = os.Stderr
+		trialBanks []byte
+	)
 
 	if opts.CaptureDir != "" {
 		err = os.MkdirAll(opts.CaptureDir, 0700)
@@ -416,9 +450,30 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, opts Options) error {
 			return err
 		}
 
-		fmt.Fprintf(os.Stderr, "VMApple | framebuffer capture directory %s\n", capture)
+		log, err := os.OpenFile(filepath.Join(capture, "runtime.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+
+		defer log.Close()
+		defer log.Sync()
+
+		report = io.MultiWriter(log, bootConsole{})
+		// Use the same writer so os/exec serializes both streams. A closed
+		// PowerShell pipeline must not cut off the child's final diagnostics.
+		cmd.Stderr = report
+		cmd.Stdout = report
+		fmt.Fprintf(report, "VMApple | framebuffer capture directory %s\n", capture)
 	}
 
+	if opts.TryMacOS {
+		trialBanks, err = prepareStartupTrial(dir, report)
+		if err != nil {
+			return err
+		}
+	}
+
+	fmt.Fprintf(report, "VMApple | boot trial=%t network=%t timeout=%s\n", opts.TryMacOS, opts.Network, opts.BootTimeout)
 	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
 
 	reader, writer, err := os.Pipe()
@@ -433,7 +488,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, opts Options) error {
 	cmd.WaitDelay = 45 * time.Second
 
 	cmd.Cancel = func() error {
-		fmt.Fprintf(os.Stderr, "VMApple | %v, requesting guest shutdown (20s grace)\n", ctx.Err())
+		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (20s grace)\n", ctx.Err())
 
 		return writer.Close()
 	}
@@ -445,7 +500,29 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, opts Options) error {
 
 	reader.Close()
 
+	// The initial trial seed is private to the pipe. Subsequent EOF still
+	// means shutdown. Start Wait concurrently with the send for WaitDelay.
+	var sent chan error
+
+	if opts.TryMacOS {
+		sent = make(chan error, 1)
+
+		go func() {
+			_, err := writer.Write(trialBanks)
+			sent <- err
+		}()
+	}
+
 	err = cmd.Wait()
+	fmt.Fprintf(report, "VMApple | supervisor child_exit=%d context=%v result=%v\n", cmd.ProcessState.ExitCode(), ctx.Err(), err)
+
+	if sent != nil {
+		sendErr := <-sent
+		if sendErr != nil && ctx.Err() == nil {
+			return errors.Join(err, fmt.Errorf("sending startup trial: %w", sendErr))
+		}
+	}
+
 	if err == nil {
 		return ctx.Err()
 	}
@@ -456,4 +533,36 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, opts Options) error {
 	}
 
 	return err
+}
+
+func prepareStartupTrial(dir string, report io.Writer) ([]byte, error) {
+	aux, err := readAux(dir, "aux.img")
+	if err != nil {
+		return nil, err
+	}
+
+	trialBanks, err := startupTrial(bankPair(aux))
+	if err != nil {
+		return nil, fmt.Errorf("normal startup trial: %w", err)
+	}
+
+	var group string
+
+	for index := range chrpBankCount {
+		info, err := parseCHRP(trialBanks[index*chrpSize : (index+1)*chrpSize])
+		if err != nil {
+			return nil, err
+		}
+
+		group = volumeGroup(info.volume)
+		fmt.Fprintf(report, "VMApple | trial bank=%d %s recovery_command=false\n", index, info)
+	}
+
+	// Log the baseline with the trial results even if capture is disabled.
+	err = inspectISC(dir, group, report)
+	if err != nil {
+		fmt.Fprintf(report, "VMApple | preflight inventory incomplete: %v\n", err)
+	}
+
+	return trialBanks, nil
 }

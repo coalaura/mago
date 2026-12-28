@@ -2,7 +2,7 @@
 
 use super::{Access, DIT, EL_MASK, Frame, Mmu, PAGE, SSBS};
 use guestmem::GuestMemory;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_ROOTS: usize = 512;
 const MAX_ENTRY_LINES: u64 = 512;
@@ -36,6 +36,18 @@ const KNOWN_IMAGES: &[&str] = &[
     "loginwindow",
     "Setup Assistant",
     "Recovery Assistant",
+    "RecoveryOSLauncher",
+    "Recovery Assistant Service",
+    "OSInstallerSetup",
+    "OSInstallersetupd",
+    "Install macOS",
+    "Installer",
+    "startosinstall",
+    "bputil",
+    "bless",
+    "Dock",
+    "loginwindow_helper",
+    "timed",
     "macOS Utilities",
     "OSInstaller",
     "restored_external",
@@ -163,6 +175,7 @@ pub(super) struct UserspaceTrace {
     roots: BTreeMap<u64, AddressSpace>,
     root_order: VecDeque<u64>,
     spaces_seen: u64,
+    milestones: BTreeSet<&'static str>,
     current_root: Option<u64>,
     current_space: AddressSpace,
     recent_calls: VecDeque<Trap>,
@@ -340,6 +353,7 @@ impl UserspaceTrace {
 
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
+        eprintln!("VMApple | boot process hints {:?}", self.milestones);
         if pstate & EL_MASK == 0 {
             eprintln!(
                 "VMApple | EL0 stop space={} startup_hint={} PC={:#x} LR={:#x} SP={:#x} DIT={} SSBS={}",
@@ -378,6 +392,31 @@ impl UserspaceTrace {
             pid: None,
             startup_image: startup_image_hint(ram, mmu, frame.x[31]),
         };
+        if let Some(name) = space.startup_image
+            && matches!(
+                name,
+                "launchd"
+                    | "recoveryosd"
+                    | "Recovery"
+                    | "RecoveryOS"
+                    | "Recovery Assistant"
+                    | "RecoveryUIService"
+                    | "macOS Recovery"
+                    | "macOS Utilities"
+                    | "OSInstaller"
+                    | "InstallAssistant"
+                    | "WindowServer"
+                    | "loginwindow"
+                    | "Setup Assistant"
+                    | "Finder"
+                    | "Dock"
+                    | "bootpolicyd"
+                    | "bputil"
+            )
+            && self.milestones.insert(name)
+        {
+            eprintln!("VMApple | boot process hint={name} instructions={instructions}");
+        }
         self.roots.insert(root, space);
         self.root_order.push_back(root);
 

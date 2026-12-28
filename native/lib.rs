@@ -45,11 +45,10 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
             verbose,
             watch,
         )),
-        (Some("cold-boot"), Some(path), Some(dir), None) => Some(mago_arm64::cold_boot(
-            Path::new(&path),
-            Path::new(&dir),
-            verbose,
-        )),
+        (Some("cold-boot" | "trial-boot"), Some(path), Some(dir), None) => {
+            let trial = mode == Some("trial-boot");
+            Some(mago_arm64::cold_boot(Path::new(&path), Path::new(&dir), verbose, trial))
+        }
         (Some("verify-llb"), Some(path), Some(dir), None) => Some(mago_arm64::verify_llb(
             Path::new(&path),
             Path::new(&dir),

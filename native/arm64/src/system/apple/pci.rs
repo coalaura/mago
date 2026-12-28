@@ -2,7 +2,7 @@
 //! one 64-bit BAR per endpoint, wired INTx, no host PCI access.
 use super::{
     IoProfile,
-    block::Disk,
+    block::{Disk, Overlay},
     net::Net,
     queue::{Dma, MAX_QUEUE, Queue},
 };
@@ -31,10 +31,23 @@ pub(super) struct Bus {
 
 impl Bus {
     pub fn open(dir: &Path, verbose: bool, restore_usb: bool) -> Result<Self> {
+        Self::with_disks(dir, verbose, restore_usb, None)
+    }
+
+    pub fn with_disks(
+        dir: &Path,
+        verbose: bool,
+        restore_usb: bool,
+        trial: Option<&[Overlay; 2]>,
+    ) -> Result<Self> {
+        let disk = |index: usize| {
+            let overlay = trial.map(|pair| pair[index].clone());
+            Disk::open(dir, index, verbose, overlay)
+        };
         Ok(Self {
             functions: [
-                Function::new(Some(Disk::open(dir, 1, verbose)?), verbose),
-                Function::new(Some(Disk::open(dir, 0, verbose)?), verbose),
+                Function::new(Some(disk(1)?), verbose),
+                Function::new(Some(disk(0)?), verbose),
                 Function::new(None, verbose),
             ],
             restore_usb,

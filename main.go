@@ -23,7 +23,7 @@ type options struct {
 	args                                                             []string
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
-	repairBoot, inspectISC                                           bool
+	repairBoot, inspectISC, tryMacOS                                 bool
 	nvramFrom                                                        string
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
@@ -277,11 +277,14 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "boot",
 		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
 	}, &cli.BoolFlag{
+		Name:  "try-macos",
+		Usage: "With --boot, try normal startup without the recovery command. Both disk images stay read-only and guest changes are discarded",
+	}, &cli.BoolFlag{
 		Name:  "network",
 		Usage: "With --boot, enable VirtIO networking via user-mode NAT (outbound host network access)",
 	}, &cli.StringFlag{
 		Name:  "capture-dir",
-		Usage: "With --boot, save changed boot framebuffer PNGs in a new subdirectory",
+		Usage: "With --boot, save runtime.log and changed boot framebuffer PNGs in a new subdirectory",
 	}, &cli.DurationFlag{
 		Name:  "boot-timeout",
 		Value: 30 * time.Minute,
@@ -340,6 +343,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			boot:       cmd.String("boot"),
 			timeout:    cmd.Duration("boot-timeout"),
 			network:    cmd.Bool("network"),
+			tryMacOS:   cmd.Bool("try-macos"),
 			captureDir: cmd.String("capture-dir"),
 			repairBoot: cmd.Bool("repair-boot"),
 			inspectISC: cmd.Bool("inspect-isc"),
@@ -366,6 +370,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		liveBootOptions := cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 
 		switch {
+		case opts.tryMacOS && (!bootSet || opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")):
+			return options{}, errors.New("--try-macos requires --boot and excludes --inspect-isc, --repair-boot and --nvram-from")
 		case liveBootOptions && (!bootSet || opts.inspectISC):
 			return options{}, errors.New("--network, --capture-dir and --boot-timeout require a live --boot")
 		case cmd.IsSet("capture-dir") && strings.TrimSpace(opts.captureDir) == "":
@@ -579,6 +585,7 @@ func execute(ctx context.Context, opts options) error {
 			Boot:        opts.boot,
 			BootTimeout: opts.timeout,
 			Network:     opts.network,
+			TryMacOS:    opts.tryMacOS,
 			CaptureDir:  opts.captureDir,
 			RepairBoot:  opts.repairBoot,
 			InspectISC:  opts.inspectISC,

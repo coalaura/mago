@@ -49,6 +49,9 @@ const REGION: &str = "D/A";
 const MODEL_NUMBER: &str = "VM0001";
 const POWER_PRESS: Duration = Duration::from_millis(150);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+const AUX_NVRAM_OFFSET: u64 = 10 << 20;
+const CHRP_BANK_BYTES: usize = 512 << 10;
+const CHRP_COMMON_END: usize = 384 << 10;
 
 enum Probe {
     Storage,
@@ -110,6 +113,12 @@ struct DiskReset {
     summary: String,
 }
 
+struct BootRange {
+    name: &'static str,
+    start: u64,
+    end: u64,
+}
+
 impl std::fmt::Display for DiskReset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -132,6 +141,9 @@ pub(super) struct Devices {
     pub(super) restore_waiting: Arc<AtomicBool>,
     pub(super) watch: Option<RestoreWatch>,
     pub(super) disk_boot: bool,
+    pub(super) trial: bool,
+    boot_ranges: Vec<BootRange>,
+    pub(super) xnu_userspace: bool,
     capture: Option<capture::Capture>,
     stop: Arc<AtomicBool>,
     shutdown_started: Option<Instant>,
@@ -261,13 +273,31 @@ impl Devices {
 
     pub(super) fn observe_video(&mut self, ram: &GuestMemory, x0: u64) {
         if let Some(capture) = &mut self.capture {
-            capture.observe(self.board, ram, x0, self.user_calls != 0);
+            capture.observe(self.board, ram, x0, self.xnu_userspace);
         }
     }
 
     pub(super) fn finish_diagnostics(&mut self, ram: &GuestMemory) {
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, true);
+            eprintln!(
+                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_channels=0",
+                capture.count(),
+                self.platform.gfx_accesses,
+                self.platform.surface_accesses
+            );
+        }
+        if let Some(bus) = &mut self.platform.bus {
+            let [(aux_reads, aux_written), (root_reads, root_written)] = bus.disk_activity();
+            eprintln!(
+                "VMApple | shutdown requested={} host_stop={} grace_elapsed_ms={} trial={} AUX_reads={aux_reads} AUX_written_bytes={aux_written} root_reads={root_reads} root_written_bytes={root_written}",
+                self.stop.load(Ordering::Acquire),
+                self.host_stop,
+                self.shutdown_started
+                    .map_or(0, |time| time.elapsed().as_millis()),
+                self.trial
+            );
+            report_final_nvram(bus);
         }
         self.net_report();
     }
@@ -300,6 +330,11 @@ impl Devices {
                     return Ok(false);
                 }
             } else {
+                eprintln!(
+                    "VMApple | shutdown request received, power key pulse={}ms grace={}s",
+                    POWER_PRESS.as_millis(),
+                    SHUTDOWN_GRACE.as_secs()
+                );
                 self.platform.power(true, dist);
                 self.shutdown_started = Some(Instant::now());
             }
@@ -370,7 +405,7 @@ impl Devices {
         }
     }
 
-    fn new(size: usize, identity: u64, verbose: bool) -> Self {
+    pub(super) fn new(size: usize, identity: u64, verbose: bool) -> Self {
         Self {
             board: Board::apple(size),
             platform: Default::default(),
@@ -381,6 +416,9 @@ impl Devices {
             restore_waiting: Arc::default(),
             watch: None,
             disk_boot: false,
+            trial: false,
+            boot_ranges: Vec::new(),
+            xnu_userspace: false,
             capture: None,
             stop: Arc::default(),
             shutdown_started: None,
@@ -709,6 +747,16 @@ impl Devices {
         if self.disk_boot {
             let write = flags == BDIF_WRITE;
             let number = self.trace.transfer(index, write);
+            if index == 0 && !write && len >= 128 << 10 {
+                let source = self
+                    .boot_ranges
+                    .iter()
+                    .find(|range| offset >= range.start && offset + len as u64 <= range.end)
+                    .map_or("unknown", |range| range.name);
+                eprintln!(
+                    "VMApple | boot payload partition={source} offset={offset:#x} bytes={len}"
+                );
+            }
             if self.verbose {
                 let operation = if write { "write" } else { "read" };
                 eprintln!(
@@ -858,6 +906,48 @@ pub(super) fn check(verbose: bool) -> Result<()> {
     let report = devices.start(include_bytes!(concat!(env!("OUT_DIR"), "/apple.bin")))?;
     ensure!(report.serial == "PASS\n", "invalid VMApple test output");
     Ok(())
+}
+
+fn report_final_nvram(bus: &mut pci::Bus) {
+    let mut banks = vec![0; 2 * CHRP_BANK_BYTES];
+    if let Err(err) = bus.nvram(&mut banks) {
+        eprintln!("VMApple | final NVRAM read failed: {err:#}");
+        return;
+    }
+
+    for (index, bank) in banks.chunks_exact(CHRP_BANK_BYTES).enumerate() {
+        if &bank[4..9] != b"nvram" {
+            continue;
+        }
+
+        let generation = u32::from_le_bytes(bank[20..24].try_into().unwrap());
+        let mut recovery = false;
+        let mut reason = "absent";
+        for partition in [&bank[48..CHRP_COMMON_END], &bank[CHRP_COMMON_END + 16..]] {
+            let records = partition.split(|&byte| byte == 0);
+            for record in records {
+                if record.is_empty() {
+                    break;
+                }
+                let recover = record == b"boot-command=recover";
+                let recover_system = record == b"boot-command=recover-system";
+                recovery |= recover || recover_system;
+                if let Some(value) = record.strip_prefix(b"iboot-failure-reason=") {
+                    let valid_len = (1..=16).contains(&value.len());
+                    let hex_bytes = |byte: &u8| byte.is_ascii_hexdigit() || *byte == b'x';
+                    reason = if valid_len && value.iter().all(hex_bytes) {
+                        std::str::from_utf8(value).unwrap_or("unknown")
+                    } else {
+                        "unknown"
+                    };
+                }
+            }
+        }
+
+        eprintln!(
+            "VMApple | final bank={index} generation={generation} recovery_command={recovery} iboot_failure_reason={reason} (record hints only)"
+        );
+    }
 }
 
 #[cfg(test)]

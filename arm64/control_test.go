@@ -1,6 +1,7 @@
 package arm64
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -20,7 +21,19 @@ func TestColdBootControl(t *testing.T) {
 
 		dir := os.Getenv("MAGO_ARM64_CAPTURE")
 
-		err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600)
+		seed := make([]byte, chrpBankCount*chrpSize)
+
+		_, err := io.ReadFull(os.Stdin, seed)
+		if err != nil {
+			os.Exit(6)
+		}
+
+		_, err = parseCHRP(seed[:chrpSize])
+		if err != nil {
+			os.Exit(7)
+		}
+
+		err = os.WriteFile(filepath.Join(dir, "ready"), nil, 0600)
 		if err != nil {
 			os.Exit(3)
 		}
@@ -31,6 +44,8 @@ func TestColdBootControl(t *testing.T) {
 		if !errors.Is(err, io.EOF) {
 			os.Exit(4)
 		}
+
+		os.Stderr.WriteString("shutdown diagnostics after EOF\n")
 
 		err = os.WriteFile(filepath.Join(dir, "flushed"), nil, 0600)
 		if err != nil {
@@ -45,10 +60,26 @@ func TestColdBootControl(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestColdBootControl$")
 	cmd.Env = append(os.Environ(), "MAGO_TEST_CONTROL_CHILD=yes")
+
+	bank, _, err := convertNVV3(testStore(t, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aux := make([]byte, restoreDisks[0].size)
+	banks := bankPair(aux)
+	copy(banks, bank)
+	copy(banks[chrpSize:], bank)
+
+	err = os.WriteFile(filepath.Join(dir, "aux.img"), aux, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	done := make(chan error, 1)
 
 	go func() {
-		done <- runColdBoot(ctx, cmd, Options{Network: true, CaptureDir: dir})
+		done <- runColdBoot(ctx, cmd, dir, Options{Network: true, CaptureDir: dir, TryMacOS: true})
 	}()
 
 	for {
@@ -66,7 +97,7 @@ func TestColdBootControl(t *testing.T) {
 
 	cancel()
 
-	err := <-done
+	err = <-done
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation: %v", err)
 	}
@@ -74,5 +105,10 @@ func TestColdBootControl(t *testing.T) {
 	files, _ := filepath.Glob(filepath.Join(dir, "boot-*", "flushed"))
 	if len(files) != 1 {
 		t.Fatal("child did not finish on EOF")
+	}
+
+	log, err := os.ReadFile(filepath.Join(filepath.Dir(files[0]), "runtime.log"))
+	if err != nil || !bytes.Contains(log, []byte("shutdown diagnostics after EOF")) || !bytes.Contains(log, []byte("supervisor child_exit=0")) {
+		t.Fatal(string(log), err)
 	}
 }

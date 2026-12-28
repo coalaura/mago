@@ -30,6 +30,8 @@ pub(super) struct Platform {
     power_pressed: bool,
     power_edge: bool,
     surface: [u64; 5],
+    pub gfx_accesses: u64,
+    pub surface_accesses: u64,
     pub aes: Engine,
     pub bus: Option<Bus>,
 }
@@ -122,8 +124,10 @@ impl Platform {
         self.drive_power(pressed);
         dist.set_spi_irq(GPIO_IRQ, self.power_irq());
         eprintln!(
-            "VMApple | power key pressed={pressed} interrupt_enabled={}",
-            self.gpio[4] & POWER != 0
+            "VMApple | power key pressed={pressed} interrupt_enabled={} raw={} asserted={} gpio_irq={GPIO_IRQ}",
+            self.gpio[4] & POWER != 0,
+            self.power_raw(),
+            self.power_irq()
         );
     }
 
@@ -142,6 +146,11 @@ impl Platform {
         let mut buf = [0; 8];
         buf[..bytes.len()].copy_from_slice(bytes);
         let data = u64::from_le_bytes(buf);
+        match pa & !0xffff {
+            GFX => self.gfx_accesses += 1,
+            IOSFC => self.surface_accesses += 1,
+            _ => {}
+        }
         let off = (pa & 0xffff) as usize;
         let now = || {
             SystemTime::now()

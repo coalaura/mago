@@ -326,12 +326,17 @@ impl Vp {
         if let Target::Xnu(dev) = &self.boot.target {
             dev.finish_storage()?;
             if dev.disk_boot {
+                let storage = if dev.trial {
+                    "trial writes discarded, original images unchanged"
+                } else {
+                    "both disks flushed"
+                };
                 if dev.host_stop {
                     eprintln!(
-                        "VMApple | host stopped VP after shutdown grace, both disks flushed, guest poweroff unconfirmed"
+                        "VMApple | host stopped VP after shutdown grace, guest poweroff unconfirmed, {storage}"
                     );
                 } else {
-                    eprintln!("VMApple | guest powered off, both disks flushed");
+                    eprintln!("VMApple | guest powered off, {storage}");
                 }
 
                 if !dev.shutdown_requested() {
@@ -614,10 +619,15 @@ impl Vp {
             }
             // On a normal power-off report() flushes both disks. A guest
             // reset or fault must also persist firmware writes such as NVRAM.
-            if let Err(cause) = &result
-                && let Err(flush) = dev.finish_storage()
-            {
-                bail!("cold boot failed ({cause:#}), flushing disks also failed: {flush:#}");
+            if let Err(cause) = &result {
+                if let Err(flush) = dev.finish_storage() {
+                    bail!("cold boot failed ({cause:#}), flushing disks also failed: {flush:#}");
+                }
+                if dev.trial {
+                    eprintln!("VMApple | trial checkpoint in RAM, original images unchanged");
+                } else {
+                    eprintln!("VMApple | both disks flushed on reset or fault");
+                }
             }
         }
         result.with_context(|| {
@@ -699,7 +709,7 @@ impl Vp {
             // have an inactivity watchdog covering execution and WFI alike.
             if let Target::Xnu(dev) = &mut self.boot.target {
                 if dev.disk_boot {
-                    if dev.user_calls <= 1 {
+                    if !dev.xnu_userspace {
                         dev.observe_video(ram, self.frame.x[0]);
                     }
 
@@ -899,7 +909,12 @@ impl Vp {
             }
             _ if is_vector(w) => self.simd(w)?,
             0xd4000002 if !self.user() => match self.frame.x[0] as u32 {
-                0x84000008 => return Ok(true),
+                0x84000008 => {
+                    if matches!(&self.boot.target, Target::Xnu(dev) if dev.disk_boot) {
+                        eprintln!("VMApple | guest PSCI SYSTEM_OFF at PC={:#x}", self.frame.pc);
+                    }
+                    return Ok(true);
+                }
                 call @ (0xc1000000..=0xc1000006 | 0xc10000f0) if self.mmu.board.apple => {
                     self.apple_hvc(call)?;
                 }
@@ -907,6 +922,11 @@ impl Vp {
                     if let Target::Xnu(dev) = &self.boot.target
                         && dev.disk_boot
                     {
+                        eprintln!(
+                            "VMApple | guest PSCI SYSTEM_RESET at PC={:#x} shutdown_requested={}",
+                            self.frame.pc,
+                            dev.shutdown_requested()
+                        );
                         return Err(dev.reset_request(self.frame.pc));
                     }
                     bail!("guest requested a reset")
@@ -926,12 +946,23 @@ impl Vp {
                 self.state(self.spsr);
                 self.frame.pc = self.elr;
 
-                if from_kernel
-                    && self.user()
-                    && self.frame.pc >> 48 == 0
-                    && let Some(trace) = &mut self.userspace_trace
-                {
-                    trace.enter(ram, &self.mmu, &self.frame, self.instructions);
+                if from_kernel && self.user() && self.frame.pc >> 48 == 0 {
+                    // iBoot's microkernel also makes EL0 calls. Only XNU
+                    // returns from the upper address range into userspace.
+                    if let Target::Xnu(dev) = &mut self.boot.target
+                        && dev.disk_boot
+                        && !dev.xnu_userspace
+                    {
+                        dev.xnu_userspace = true;
+                        dev.observe_video(ram, 0);
+                        eprintln!(
+                            "VMApple | XNU first EL0 return PC={:#x} instructions={}",
+                            self.frame.pc, self.instructions
+                        );
+                    }
+                    if let Some(trace) = &mut self.userspace_trace {
+                        trace.enter(ram, &self.mmu, &self.frame, self.instructions);
+                    }
                 }
 
                 return Ok(false);
@@ -943,6 +974,7 @@ impl Vp {
                     && self.user()
                     && self.frame.pc >> 48 == 0
                     && let Target::Xnu(dev) = &mut self.boot.target
+                    && (!dev.disk_boot || dev.xnu_userspace)
                 {
                     dev.user_calls += 1;
                     if let Some(trace) = &mut self.userspace_trace {

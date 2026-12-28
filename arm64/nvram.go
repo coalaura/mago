@@ -477,3 +477,78 @@ func prepareNVRAM(dir, backup string, preview bool) (bankInfo, error) {
 
 	return info, nil
 }
+
+// startupTrial removes explicit recovery requests while preserving the startup volume, bank generations, failure history and other records.
+func startupTrial(pair []byte) ([]byte, error) {
+	if len(pair) != chrpBankCount*chrpSize {
+		return nil, errors.New("invalid CHRP pair size")
+	}
+
+	out := bytes.Clone(pair)
+
+	var volume string
+
+	for index := range chrpBankCount {
+		bank := out[index*chrpSize : (index+1)*chrpSize]
+
+		info, err := parseCHRP(bank)
+		if err != nil {
+			return nil, fmt.Errorf("bank %d: %w", index, err)
+		}
+
+		if info.volume == "" || (index > 0 && volume != info.volume) {
+			return nil, errors.New("banks must select the same startup volume")
+		}
+
+		volume = info.volume
+
+		err = removeRecoveryCommand(bank)
+		if err != nil {
+			return nil, err
+		}
+
+		le.PutUint32(bank[16:], adler32.Checksum(bank[20:]))
+
+		check, err := parseCHRP(bank)
+		if err != nil || check.volume != volume || check.command != "" || check.reason != info.reason || check.gen != info.gen {
+			return nil, errors.New("startup trial verification failed")
+		}
+	}
+
+	return out, nil
+}
+
+func removeRecoveryCommand(bank []byte) error {
+	namespaces := [...][]byte{bank[48:systemStart], bank[systemStart+16:]}
+	removed := false
+
+	for _, part := range namespaces {
+		for len(part) > 0 && part[0] != 0 {
+			record, rest, found := bytes.Cut(part, []byte{0})
+			if !found {
+				return errors.New("unterminated startup record")
+			}
+
+			command, found := bytes.CutPrefix(record, []byte("boot-command="))
+			if !found {
+				part = rest
+
+				continue
+			}
+
+			if removed || (string(command) != "recover" && string(command) != "recover-system") {
+				return errors.New("ambiguous or unsupported boot-command")
+			}
+
+			removed = true
+			copied := copy(part, rest)
+			clear(part[copied:])
+		}
+
+		if len(bytes.Trim(part, "\x00")) != 0 {
+			return errors.New("unexpected data after CHRP terminator")
+		}
+	}
+
+	return nil
+}

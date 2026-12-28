@@ -605,6 +605,28 @@ mod tests {
     }
 
     #[test]
+    fn firmware_svc_does_not_close_the_video_probe() {
+        use crate::system::{Target, apple::Devices};
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mut vp = Vp::for_test(BASE, 0);
+        let mut dev = Devices::new(1 << 20, 7, false);
+        dev.disk_boot = true;
+        vp.boot.target = Target::Xnu(Box::new(dev));
+        vp.state(0);
+        vp.assist(0xd4001001, &ram, &NoDevices, &mut || {}).unwrap();
+        let dev = vp.boot.target.apple().unwrap();
+        assert_eq!(dev.user_calls, 0);
+        assert!(!dev.xnu_userspace);
+        vp.frame.pc = 0xfffffe0000000400;
+        vp.spsr = 0;
+        vp.elr = BASE;
+        vp.assist(0xd69f03e0, &ram, &NoDevices, &mut || {}).unwrap();
+        assert!(vp.boot.target.apple().unwrap().xnu_userspace);
+        vp.assist(0xd4001001, &ram, &NoDevices, &mut || {}).unwrap();
+        assert_eq!(vp.boot.target.apple().unwrap().user_calls, 1);
+    }
+
+    #[test]
     fn assist_executes_sb_after_dit_without_mutating_user_state() {
         let ram = GuestMemory::allocate(PAGE as usize);
         let mut vp = Vp::for_test(BASE, 0);

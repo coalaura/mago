@@ -1,6 +1,6 @@
 //! Direct EL1 entry for the VirtualMac2,1 restore kernel. The boot uses
 //! an APFS ramdisk with private VirtIO storage and a per-install manifest.
-use super::{Boot, Devices, DiskReset, RAM, Target};
+use super::{AUX_NVRAM_OFFSET, Boot, BootRange, CHRP_BANK_BYTES, Devices, DiskReset, RAM, Target};
 use anyhow::{Context, Result, ensure};
 use guestmem::GuestMemory;
 use minifb::{ScaleMode, Window, WindowOptions};
@@ -621,7 +621,7 @@ fn display(ram: GuestMemory, title: Arc<Mutex<Option<String>>>) -> Result<()> {
 // A fresh processor starts at the AVPBooter reset vector. Only the disks
 // and private VM identity survive. Never supply the restore tree, kernel,
 // boot arguments or ramdisk to an installed-system attempt.
-pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
+pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> Result<()> {
     let mut bytes = Vec::new();
     File::open(rom)?
         .take(super::ROM_SIZE as u64 + 1)
@@ -629,6 +629,25 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
     let ecid = super::read_identity(state)?;
     let keys = component(state, "device.keys", 96)?;
     let reference = std::env::var("MAGO_ARM64_BOOT_REFERENCE");
+
+    let trial = if trial_boot {
+        ensure!(
+            std::env::var("MAGO_ARM64_CONTROL").as_deref() == Ok("1"),
+            "trial requires boot supervisor"
+        );
+        let overlays: [super::block::Overlay; 2] = Default::default();
+        let mut banks = vec![0; 2 * CHRP_BANK_BYTES];
+        std::io::stdin()
+            .read_exact(&mut banks)
+            .context("reading trial startup banks")?;
+        overlays[1].write(AUX_NVRAM_OFFSET, &banks)?;
+        eprintln!(
+            "VMApple | normal startup trial: root.img and aux.img read-only, writes in RAM across resets"
+        );
+        Some(overlays)
+    } else {
+        None
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     if std::env::var("MAGO_ARM64_CONTROL").as_deref() == Ok("1") {
@@ -652,6 +671,11 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
         attempt += 1;
         let mut dev = Devices::new(RAM, ecid, verbose);
         dev.disk_boot = true;
+        dev.trial = trial.is_some();
+        // The supervisor verified the GPT CRCs. Ranges only label reads.
+        let ranges = std::env::var("MAGO_ARM64_BOOT_RANGES").unwrap_or_default();
+        dev.boot_ranges = ranges.split(',').filter_map(parse_boot_range).collect();
+        eprintln!("VMApple | boot attempt={attempt} trial={}", dev.trial);
         dev.stop = Arc::clone(&stop);
         dev.capture = capture
             .as_ref()
@@ -662,7 +686,7 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
             Ok("0") => false,
             _ => verbose && retry_without_writes,
         };
-        let mut bus = super::pci::Bus::open(state, verbose, false)?;
+        let mut bus = super::pci::Bus::with_disks(state, verbose, false, trial.as_ref())?;
         if network {
             // Fixed local MAC on a private single-guest segment.
             bus.enable_nat([0x02, 0x4d, 0x41, 0x47, 0x4f, 0x01])?;
@@ -690,6 +714,20 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+fn parse_boot_range(partition: &str) -> Option<BootRange> {
+    let mut fields = partition.split(':');
+    let name = match fields.next()? {
+        "main" => "main",
+        "recovery" => "recovery",
+        "iSC" => "iSC",
+        _ => return None,
+    };
+    let start = fields.next()?.parse().ok()?;
+    let end = fields.next()?.parse().ok()?;
+
+    Some(BootRange { name, start, end })
 }
 
 // The Go supervisor keeps the original machine lock and timeout. A fresh
@@ -721,7 +759,7 @@ fn restart_disks(mut run: impl FnMut(bool) -> Result<()>) -> Result<()> {
         }
 
         eprintln!(
-            "VMApple | restarting from flushed disks after PSCI SYSTEM_RESET ({}/{MAX_DISK_RESTARTS})",
+            "VMApple | restarting with current disk state after PSCI SYSTEM_RESET ({}/{MAX_DISK_RESTARTS})",
             attempt + 1
         );
     }

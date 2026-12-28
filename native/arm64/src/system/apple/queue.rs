@@ -245,8 +245,8 @@ mod tests {
         let (name, size) = DISKS[1];
         let path = dir.join(name);
         fs::File::create_new(&path).unwrap().set_len(size).unwrap();
-        let mut disk = Disk::open(&dir, 1, false).unwrap();
-        assert!(Disk::open(&dir, 1, false).is_err());
+        let mut disk = Disk::open(&dir, 1, false, None).unwrap();
+        assert!(Disk::open(&dir, 1, false, None).is_err());
         let dev = Devices::new(1 << 20, 7, false);
         let ram = dev.memory(&[0; 4]).unwrap();
         let base = dev.board.base;

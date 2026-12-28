@@ -176,3 +176,48 @@ func TestMigrationRanges(t *testing.T) {
 		t.Fatal("second source bank ignored")
 	}
 }
+
+func TestStartupTrial(t *testing.T) {
+	makeBank := func(bank []byte, command string, offset int) {
+		chrpLayout(bank, true)
+		le.PutUint32(bank[20:], 25)
+		copy(bank[systemStart+16:], "boot-volume="+strings.Repeat(iscTestGroup+":", 2)+iscTestGroup+"\x00")
+		copy(bank[offset:], command+"iboot-failure-reason=0x2\x00test=\xff\x01\x00")
+		le.PutUint32(bank[16:], adler32.Checksum(bank[20:]))
+	}
+
+	systemOffset := systemStart + 16 + 123
+	pair := make([]byte, chrpBankCount*chrpSize)
+	makeBank(pair[:chrpSize], "boot-command=recover\x00", systemOffset)
+	makeBank(pair[chrpSize:], "boot-command=recover-system\x00", 48)
+	original := bytes.Clone(pair)
+	want := make([]byte, len(pair))
+	makeBank(want[:chrpSize], "", systemOffset)
+	makeBank(want[chrpSize:], "", 48)
+
+	got, err := startupTrial(pair)
+	if err != nil || !bytes.Equal(pair, original) || !bytes.Equal(got, want) {
+		t.Fatal("trial changed unrelated records", err)
+	}
+
+	badCommands := [...]string{"boot-command=custom\x00", "boot-command=recover\x00boot-command=recover\x00"}
+
+	badPair := bytes.Clone(pair)
+
+	for _, bad := range badCommands {
+		clear(badPair[:chrpSize])
+		makeBank(badPair[:chrpSize], bad, 48)
+
+		_, err = startupTrial(badPair)
+		if err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+
+	pair[20]++
+
+	_, err = startupTrial(pair)
+	if err == nil {
+		t.Fatal("accepted bad checksum")
+	}
+}

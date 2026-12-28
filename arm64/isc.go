@@ -15,6 +15,8 @@ import (
 const (
 	iscBlock           = 4096
 	iscGUID            = "69646961-6700-11AA-AA11-00306543ECAC"
+	apfsGUID           = "7C3457EF-0000-11AA-AA11-00306543ECAC"
+	recoveryGUID       = "52637672-7900-11AA-AA11-00306543ECAC"
 	iscChecksumModulus = uint64(0xffffffff)
 
 	// Byte offsets from the start of nx_superblock_t, including obj_phys_t.
@@ -39,6 +41,28 @@ type iscMapping struct {
 
 type iscMap map[uint64]iscMapping
 type iscDirectory map[uint64]map[string]uint64
+
+type bootPartition struct {
+	kind      string
+	base, end uint64 // byte range, exclusive end
+}
+
+var apfsRoleNames = map[uint16]string{
+	1:   "System",
+	4:   "Recovery",
+	16:  "Preboot",
+	64:  "Data",
+	192: "Update",
+}
+
+func (partition bootPartition) reader(disk io.ReaderAt) *iscReader {
+	return &iscReader{
+		disk:      disk,
+		base:      partition.base,
+		blocks:    (partition.end - partition.base) / iscBlock,
+		remaining: 16384,
+	}
+}
 
 func (reader *iscReader) raw(block uint64) ([]byte, error) {
 	if block >= reader.blocks || reader.remaining <= 0 {
@@ -384,25 +408,7 @@ func (dirs iscDirectory) report(group string, w io.Writer) error {
 	return nil
 }
 
-func inspectISC(dir, group string, w io.Writer) error {
-	disk, err := os.Open(filepath.Join(dir, "root.img"))
-	if err != nil {
-		return err
-	}
-
-	defer disk.Close()
-
-	return inspectISCReader(disk, restoreDisks[1].size, group, w)
-}
-
-func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) error {
-	reader, err := openISC(disk, size)
-	if err != nil {
-		return err
-	}
-
-	fmt.Fprintf(w, "iSC read-only base=%#x blocks=%d\n", reader.base, reader.blocks)
-
+func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool) error {
 	checkpoint, err := reader.checkpoint()
 	if err != nil {
 		return err
@@ -435,10 +441,23 @@ func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) e
 			return errors.New("invalid APFS volume superblock")
 		}
 
+		role := le.Uint16(volume[964:])
+
+		if !inspectPreboot {
+			// apfs_superblock_t: volume UUID, group ID, file and snapshot counts.
+			volumeID := guid(volume[240:256], false)
+			groupID := guid(volume[1008:1024], false)
+			files := le.Uint64(volume[184:])
+			snapshots := le.Uint64(volume[216:])
+			fmt.Fprintf(w, "APFS volume oid=%#x role=%#x (%s) uuid=%s group=%s selected_group=%t files=%d snapshots=%d\n", oid, role, apfsRoleNames[role], volumeID, groupID, groupID == group, files, snapshots)
+
+			continue
+		}
+
+		fmt.Fprintf(w, "APFS volume oid=%#x role=%#x block=%#x\n", oid, role, block)
+
 		nameBytes, _, _ := bytes.Cut(volume[704:960], []byte{0})
 		name := string(nameBytes)
-		role := le.Uint16(volume[964:])
-		fmt.Fprintf(w, "APFS volume oid=%#x role=%#x block=%#x\n", oid, role, block)
 
 		if role != 0x10 || (!strings.EqualFold(name, "iSCPreboot") && !strings.EqualFold(name, "Preboot")) {
 			continue
@@ -452,10 +471,59 @@ func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) e
 		return dirs.report(group, w)
 	}
 
+	if !inspectPreboot {
+		return nil
+	}
+
 	return errors.New("no iSCPreboot volume located")
 }
 
-func openISC(disk io.ReaderAt, size int64) (*iscReader, error) {
+func inspectISC(dir, group string, w io.Writer) error {
+	disk, err := os.Open(filepath.Join(dir, "root.img"))
+	if err != nil {
+		return err
+	}
+
+	defer disk.Close()
+
+	return inspectISCReader(disk, restoreDisks[1].size, group, w)
+}
+
+func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) error {
+	partitions, err := bootPartitions(disk, size)
+	if err != nil {
+		return err
+	}
+
+	var isc *iscReader
+
+	for _, partition := range partitions {
+		reader := partition.reader(disk)
+
+		if partition.kind == "iSC" {
+			isc = reader
+
+			continue
+		}
+
+		fmt.Fprintf(w, "APFS inventory partition=%s base=%#x blocks=%d\n", partition.kind, partition.base, reader.blocks)
+
+		err = reader.volumes(group, w, false)
+		if err != nil {
+			fmt.Fprintf(w, "Inventory incomplete for %s: %v\n", partition.kind, err)
+		}
+	}
+
+	if isc == nil {
+		return errors.New("iSC partition not found in primary GPT")
+	}
+
+	fmt.Fprintf(w, "iSC read-only base=%#x blocks=%d\n", isc.base, isc.blocks)
+
+	return isc.volumes(group, w, true)
+}
+
+func bootPartitions(disk io.ReaderAt, size int64) ([]bootPartition, error) {
 	var header [512]byte
 
 	_, err := disk.ReadAt(header[:], 512)
@@ -497,11 +565,22 @@ func openISC(disk io.ReaderAt, size int64) (*iscReader, error) {
 
 	tableEnd := start + uint64((count*width+511)/512)
 
+	var partitions []bootPartition
+
 	for len(table) > 0 {
 		entry := table[:width]
 		table = table[width:]
 
-		if guid(entry[:16], true) != iscGUID {
+		var kind string
+
+		switch guid(entry[:16], true) {
+		case iscGUID:
+			kind = "iSC"
+		case apfsGUID:
+			kind = "main"
+		case recoveryGUID:
+			kind = "recovery"
+		default:
 			continue
 		}
 
@@ -509,13 +588,43 @@ func openISC(disk io.ReaderAt, size int64) (*iscReader, error) {
 		last := le.Uint64(entry[40:])
 
 		if first < tableEnd || last < first || last >= sectors {
-			return nil, errors.New("iSC outside disk")
+			return nil, fmt.Errorf("%s outside disk", kind)
 		}
 
-		return &iscReader{disk: disk, base: first * 512, blocks: (last - first + 1) / 8, remaining: 16384}, nil
+		partition := bootPartition{kind: kind, base: first * 512, end: (last + 1) * 512}
+
+		for _, previous := range partitions {
+			if previous.base < partition.end && partition.base < previous.end {
+				return nil, errors.New("overlapping GPT partitions")
+			}
+		}
+
+		partitions = append(partitions, partition)
 	}
 
-	return nil, errors.New("iSC partition not found in primary GPT")
+	return partitions, nil
+}
+
+func bootRanges(dir string) (string, error) {
+	disk, err := os.Open(filepath.Join(dir, "root.img"))
+	if err != nil {
+		return "", err
+	}
+
+	defer disk.Close()
+
+	partitions, err := bootPartitions(disk, restoreDisks[1].size)
+	if err != nil {
+		return "", err
+	}
+
+	ranges := make([]string, 0, len(partitions))
+
+	for _, partition := range partitions {
+		ranges = append(ranges, fmt.Sprintf("%s:%d:%d", partition.kind, partition.base, partition.end))
+	}
+
+	return strings.Join(ranges, ","), nil
 }
 
 func iscChecksum(data []byte) uint64 {

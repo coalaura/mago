@@ -1,13 +1,15 @@
 //! VMApple VirtIO storage. AUX and system are independent, fixed-size
 //! sparse images. No pass-through, discard, or implicit image growth.
 use super::{
-    DISKS, MAX_REQUEST, SECTOR_SIZE,
+    AUX_NVRAM_OFFSET, DISKS, MAX_REQUEST, SECTOR_SIZE,
     queue::{Chain, Dma},
 };
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const READ: u32 = 0;
 const WRITE: u32 = 1;
@@ -17,8 +19,53 @@ const APPLE_BARRIER: u32 = 0x10000;
 
 const IO_ERROR: u8 = 1;
 const UNSUPPORTED: u8 = 2;
+const MAX_OVERLAY_SECTORS: usize = (128 << 20) / SECTOR_SIZE as usize;
+
+// Only populated for --try-macos. Keep sector writes across PSCI resets
+// without ever opening the backing images for writing.
+type Sector = Box<[u8; SECTOR_SIZE as usize]>;
+
+#[derive(Clone, Default)]
+pub(super) struct Overlay(Arc<Mutex<BTreeMap<u64, Sector>>>);
+
+impl Overlay {
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        ensure!(
+            offset.is_multiple_of(SECTOR_SIZE) && data.len().is_multiple_of(SECTOR_SIZE as usize),
+            "unaligned trial disk write"
+        );
+        let mut sectors = self.0.lock().unwrap();
+        let first = offset / SECTOR_SIZE;
+        let count = data.len() / SECTOR_SIZE as usize;
+        if sectors.len() + count > MAX_OVERLAY_SECTORS {
+            let replaced = sectors.range(first..first + count as u64).count();
+            ensure!(
+                sectors.len() + count - replaced <= MAX_OVERLAY_SECTORS,
+                "trial overlay full (128 MiB per disk), stopping before write"
+            );
+        }
+
+        for (index, chunk) in data.chunks_exact(SECTOR_SIZE as usize).enumerate() {
+            sectors.insert(first + index as u64, Box::new(chunk.try_into()?));
+        }
+        Ok(())
+    }
+
+    fn apply(&self, offset: u64, data: &mut [u8]) {
+        let end = offset + data.len() as u64;
+        let sectors = self.0.lock().unwrap();
+        for (&index, sector) in sectors.range(offset / SECTOR_SIZE..end.div_ceil(SECTOR_SIZE)) {
+            let sector_start = index * SECTOR_SIZE;
+            let start = offset.max(sector_start);
+            let end = end.min(sector_start + SECTOR_SIZE);
+            let source = &sector[(start - sector_start) as usize..(end - sector_start) as usize];
+            data[(start - offset) as usize..(end - offset) as usize].copy_from_slice(source);
+        }
+    }
+}
 
 pub(super) struct Disk {
+    overlay: Option<Overlay>,
     file: File,
     pub name: &'static str,
     pub config: [u8; 96],
@@ -35,12 +82,12 @@ pub(super) struct Disk {
 }
 
 impl Disk {
-    pub fn open(dir: &Path, index: usize, verbose: bool) -> Result<Self> {
+    pub fn open(dir: &Path, index: usize, verbose: bool, overlay: Option<Overlay>) -> Result<Self> {
         let (name, capacity) = DISKS[index];
         let path = dir.join(name);
         let file = File::options()
             .read(true)
-            .write(true)
+            .write(overlay.is_none())
             .open(&path)
             .with_context(|| path.display().to_string())?;
         let info = file.metadata()?;
@@ -56,6 +103,7 @@ impl Disk {
         config[34] = 1;
         config[60] = (index + 1) as u8; // Apple type 1 system, 2 AUX
         Ok(Self {
+            overlay,
             file,
             name,
             capacity,
@@ -79,18 +127,35 @@ impl Disk {
             !buf.is_empty() && end.is_some_and(|end| end <= self.capacity),
             "invalid boot disk range"
         );
-        self.file.seek(SeekFrom::Start(offset))?;
         if write {
-            self.write(buf)?;
+            self.write(offset, buf)
         } else {
-            self.file.read_exact(buf)?;
-            self.reads += 1;
+            self.read_transfer(offset, buf)
+        }
+    }
+
+    fn read_transfer(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
+        self.read(offset, data)?;
+        self.reads += 1;
+        Ok(())
+    }
+
+    fn read(&mut self, offset: u64, data: &mut [u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(data)?;
+        if let Some(overlay) = &self.overlay {
+            overlay.apply(offset, data);
         }
         Ok(())
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.file.write_all(data)?;
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if let Some(overlay) = &self.overlay {
+            overlay.write(offset, data)?;
+        } else {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(data)?;
+        }
         self.written_bytes += data.len() as u64;
         self.writes += 1;
         Ok(())
@@ -98,9 +163,7 @@ impl Disk {
 
     pub fn read_nvram(&mut self, data: &mut [u8]) -> Result<()> {
         // VMApple AUX region 2, the bank written by AppleVirtIOUtilStorageDevice.
-        self.file.seek(SeekFrom::Start(10 << 20))?;
-        self.file.read_exact(data)?;
-        Ok(())
+        self.read(AUX_NVRAM_OFFSET, data)
     }
 
     fn offset(&self, sector: u64, len: usize) -> Option<u64> {
@@ -113,6 +176,9 @@ impl Disk {
     }
 
     pub fn flush(&self) -> Result<()> {
+        if self.overlay.is_some() {
+            return Ok(());
+        }
         self.file
             .sync_all()
             .with_context(|| format!("flushing {}", self.name))
@@ -143,10 +209,15 @@ impl Disk {
                 self.barriers += 1;
 
                 if self.verbose && self.barriers == 1 {
-                    eprintln!("VMApple | {} first Apple write barrier completed", self.name);
+                    eprintln!(
+                        "VMApple | {} first Apple write barrier completed",
+                        self.name
+                    );
                 }
             }
-            GET_ID if data.len() == 20 => data[..self.name.len()].copy_from_slice(self.name.as_bytes()),
+            GET_ID if data.len() == 20 => {
+                data[..self.name.len()].copy_from_slice(self.name.as_bytes())
+            }
             _ => {
                 self.unsupported += 1;
 
@@ -188,13 +259,63 @@ impl Disk {
         }
 
         *seen = true;
-        self.file.seek(SeekFrom::Start(offset))?;
         if op == READ {
-            self.file.read_exact(data)?;
-            self.reads += 1;
+            self.read_transfer(offset, data)?;
         } else {
-            self.write(payload)?;
+            self.write(offset, payload)?;
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_crosses_transport_and_reset_without_persisting() {
+        let dir =
+            std::env::temp_dir().join(format!("mago-trial-{:016x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(DISKS[1].0);
+        File::create_new(&path)
+            .unwrap()
+            .set_len(DISKS[1].1)
+            .unwrap();
+        let overlay = Overlay::default();
+        let offset = AUX_NVRAM_OFFSET;
+        overlay.write(offset, &[1; 1024]).unwrap();
+        let mut disk = Disk::open(&dir, 1, false, Some(overlay.clone())).unwrap();
+        let mut buf = [0; 1024];
+        disk.read_nvram(&mut buf).unwrap();
+        assert_eq!(buf, [1; 1024]);
+        disk.boot_io(offset, &mut [2; 512], true).unwrap();
+        let mut read = [0; 512];
+        assert_eq!(
+            disk.transfer(READ, offset / 512, &[], &mut read).unwrap(),
+            0
+        );
+        assert_eq!(read, [2; 512]);
+        assert_eq!(
+            disk.transfer(WRITE, offset / 512 + 1, &[3; 512], &mut [])
+                .unwrap(),
+            0
+        );
+        disk.flush().unwrap();
+        assert!(disk.file.write_all(&[1]).is_err());
+        drop(disk);
+        let mut disk = Disk::open(&dir, 1, false, Some(overlay)).unwrap();
+        let mut partial = [0; 4];
+        disk.boot_io(offset + 510, &mut partial, false).unwrap();
+        assert_eq!(partial, [2, 2, 3, 3]);
+        assert!(disk.boot_io(offset, &mut [4; 10], true).is_err());
+        drop(disk);
+        let mut base = File::open(&path).unwrap();
+        base.seek(SeekFrom::Start(offset)).unwrap();
+        base.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [0; 1024]);
+        drop(base);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
