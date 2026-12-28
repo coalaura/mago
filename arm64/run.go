@@ -301,11 +301,7 @@ func bootRestoredMachine(ctx context.Context, self, dir, firmware string) error 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 
-	if firmware == "" {
-		firmware = "apple"
-	}
-
-	rom, err := firmwarePath(ctx, firmware)
+	rom, err := diskFirmware(ctx, dir, firmware)
 	if err != nil {
 		return err
 	}
@@ -318,7 +314,7 @@ func bootRestoredMachine(ctx context.Context, self, dir, firmware string) error 
 	if !ui.Quiet {
 		ui.Log.Subf("Cold boot of %s using %s\n", filepath.Base(dir), filepath.Base(rom))
 
-		if firmware == "apple" {
+		if firmware == "" {
 			ui.Log.Subf("To retry without restoring, run %s -v arm64 --boot %s\n", filepath.Base(self), filepath.Base(dir))
 		}
 

@@ -56,14 +56,23 @@ struct BootTrace {
     reads: [u64; DISKS.len()],
     writes: [u64; DISKS.len()],
     usb_queries: u64,
+    exceptions: u64,
+    verified: u64,
+    services: [(u64, u16); 8],
+    calls: usize,
     pc: u64,
 }
 
 impl BootTrace {
     fn summary(&self) -> String {
         format!(
-            "BDIF AUX reads={} writes={}, root reads={} writes={}, USB status queries={}",
-            self.reads[1], self.writes[1], self.reads[0], self.writes[0], self.usb_queries
+            "BDIF AUX reads={} writes={}, root reads={} writes={}, USB status queries={}, DMA verified={} bytes",
+            self.reads[1],
+            self.writes[1],
+            self.reads[0],
+            self.writes[0],
+            self.usb_queries,
+            self.verified
         )
     }
 
@@ -78,6 +87,27 @@ impl BootTrace {
     }
 }
 
+// A reset is the only recoverable termination. Keep it typed through
+// anyhow context so that a fault or a failed flush cannot trigger a retry.
+#[derive(Debug, PartialEq, Eq)]
+struct DiskReset {
+    pc: u64,
+    activity: [(u64, u64); 2],
+    summary: String,
+}
+
+impl std::fmt::Display for DiskReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "guest requested PSCI SYSTEM_RESET at {:#x} ({}, AUX/root reads and bytes written {:?})",
+            self.pc, self.summary, self.activity
+        )
+    }
+}
+
+impl std::error::Error for DiskReset {}
+
 pub(super) struct Devices {
     pub board: Board,
     platform: platform::Platform,
@@ -88,6 +118,7 @@ pub(super) struct Devices {
     pub(super) restore_waiting: Arc<AtomicBool>,
     pub(super) watch: Option<RestoreWatch>,
     pub(super) disk_boot: bool,
+    pub(super) reference_boot: bool,
     pub(super) user_calls: u64,
     pub(super) config_read: bool,
     reads: u64,
@@ -269,6 +300,7 @@ impl Devices {
             restore_waiting: Arc::default(),
             watch: None,
             disk_boot: false,
+            reference_boot: false,
             user_calls: 0,
             config_read: false,
             reads: 0,
@@ -372,6 +404,48 @@ impl Devices {
         }
     }
 
+    pub(super) fn firmware_svc(&mut self, pc: u64, service: u16) {
+        if self.disk_boot && self.verbose && pc.wrapping_sub(RESET) < ROM_SIZE as u64 {
+            let index = self.trace.calls % self.trace.services.len();
+            self.trace.services[index] = (pc, service);
+            self.trace.calls += 1;
+        }
+    }
+
+    fn trace_services(&self) {
+        if self.trace.calls != 0 {
+            let mut last = self.trace.services;
+            let slots = last.len();
+            last.rotate_left(self.trace.calls % slots);
+            eprintln!(
+                "VMApple | firmware SVCs={} recent (PC, immediate) {:x?}",
+                self.trace.calls,
+                &last[slots.saturating_sub(self.trace.calls)..]
+            );
+        }
+    }
+
+    pub(super) fn record_boot_exception(&mut self, pc: u64, esr: u64, far: u64) {
+        self.trace.exceptions += 1;
+        if self.trace.exceptions <= 16 {
+            eprintln!("VMApple | synchronous exception PC={pc:#x} ESR={esr:#x} FAR={far:#x}");
+        }
+    }
+
+    pub(super) fn reset_request(&self, pc: u64) -> anyhow::Error {
+        let Some(bus) = &self.platform.bus else {
+            return anyhow::anyhow!("reset without disk storage");
+        };
+
+        self.trace_services();
+        DiskReset {
+            pc,
+            activity: bus.disk_activity(),
+            summary: self.boot_summary(),
+        }
+        .into()
+    }
+
     pub(super) fn boot_summary(&self) -> String {
         self.trace.summary()
     }
@@ -392,6 +466,7 @@ impl Devices {
         }
         self.trace.pc = pc;
         if self.verbose && load && pa == BDIF_USB_STATUS && self.trace.usb_queries == 0 {
+            self.trace_services();
             let mut recent = *history;
             recent.rotate_left(entries as usize % history.len());
             eprintln!(
@@ -512,6 +587,21 @@ impl Devices {
                     cache.written(page * PAGE);
                 }
                 ram.write_at(target, &self.buffer)?;
+                if self.disk_boot && self.verbose {
+                    let mut readback = [0u8; 4096];
+                    for (index, expected) in self.buffer.chunks(readback.len()).enumerate() {
+                        let position = (index * readback.len()) as u64;
+                        let actual = &mut readback[..expected.len()];
+                        ram.read_at(target + position, actual)?;
+                        ensure!(
+                            actual == expected,
+                            "{device} DMA mismatch at disk offset {:#x}, guest address {:#x}",
+                            offset + position,
+                            data + position
+                        );
+                    }
+                    self.trace.verified += len as u64;
+                }
                 if !self.disk_boot
                     && self.verbose
                     && (self.reads < 2 || self.reads.is_multiple_of(1024))

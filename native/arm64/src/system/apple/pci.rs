@@ -131,6 +131,14 @@ impl Bus {
         }
     }
 
+    pub fn disk_activity(&self) -> [(u64, u64); 2] {
+        let [aux, root, _] = &self.functions;
+        [aux, root].map(|function| {
+            let disk = function.disk.as_ref();
+            disk.map_or((0, 0), |disk| (disk.reads, disk.written_bytes))
+        })
+    }
+
     pub fn flush(&self) -> Result<()> {
         for dev in &self.functions {
             if let Some(disk) = &dev.disk {

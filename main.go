@@ -286,7 +286,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Show the guest boot framebuffer in a view-only window",
 	}, &cli.StringFlag{
 		Name:  "firmware",
-		Usage: "Select the VMApple boot ROM (apple or local raw image). Probe unless used with --boot",
+		Usage: "VMApple ROM (apple, local raw image, or installed with --boot). Disk boots prefer installed firmware",
 	}, &cli.StringFlag{
 		Name:  "kernel",
 		Usage: "Boot an uncompressed ARM64 Linux Image",
@@ -350,6 +350,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return options{}, errors.New("--restore requires apple or a " + arm64.IPSWBuild + " IPSW path")
 		case restoreSet && (firmwareSet || bench || kernelSet || initrdSet):
 			return options{}, errors.New("--restore cannot be combined with --firmware, --kernel, --initrd or --bench")
+		case !bootSet && opts.firmware == "installed":
+			return options{}, errors.New("--firmware installed requires --boot")
 		case firmwareSet && strings.TrimSpace(opts.firmware) == "":
 			return options{}, errors.New("--firmware requires apple or a raw firmware path")
 		case firmwareSet && (bench || kernelSet || initrdSet):

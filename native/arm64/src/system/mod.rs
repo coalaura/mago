@@ -11,6 +11,7 @@ mod memory;
 mod mmu;
 mod pauth;
 mod profile;
+mod reference;
 mod registers;
 mod scalar;
 mod simd;
@@ -401,6 +402,14 @@ impl Vp {
         } else {
             0
         };
+        if self.boot.verbose
+            && !irq
+            && esr >> 26 != 0x15
+            && let Target::Xnu(dev) = &mut self.boot.target
+            && dev.disk_boot
+        {
+            dev.record_boot_exception(self.frame.pc, esr, self.far);
+        }
         let flags = self.nzcv();
         self.spsr = self.pstate | flags;
         self.elr = pc;
@@ -610,8 +619,14 @@ impl Vp {
         let mut profile = (self.boot.verbose && matches!(self.boot.target, Target::Xnu(_)))
             .then(profile::Profile::new);
         let mut irq_poll = 0;
-        let mut trace_first_ram_dispatch =
-            self.boot.verbose && matches!(&self.boot.target, Target::Xnu(dev) if dev.disk_boot);
+        let disk_boot = matches!(&self.boot.target, Target::Xnu(dev) if dev.disk_boot);
+        let mut reference = matches!(&self.boot.target, Target::Xnu(dev) if dev.reference_boot);
+
+        if reference {
+            eprintln!("VMApple | single-step firmware reference mode until RAM dispatch");
+        }
+
+        let mut trace_first_ram_dispatch = disk_boot && (self.boot.verbose || reference);
 
         loop {
             if let Target::Apple(dev) = &self.boot.target {
@@ -643,6 +658,7 @@ impl Vp {
                     // This marks execution in RAM without identifying the image.
                     if trace_first_ram_dispatch && dev.board.ram(self.frame.pc, 4).is_some() {
                         trace_first_ram_dispatch = false;
+                        reference = false;
                         let prior = self.entries.wrapping_sub(1) as usize % self.history.len();
                         eprintln!(
                             "VMApple | first dispatch in RAM range PC={:#x} previous={:#x} after {} instructions, {}",
@@ -709,9 +725,12 @@ impl Vp {
             let entry = self.frame.pc;
             let user = self.user();
             let start = profile.as_mut().and_then(|profile| profile.begin(self));
-            let stop = self
-                .cache
-                .run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?;
+            let stop = if reference {
+                self.reference_step(ram)?
+            } else {
+                self.cache
+                    .run(&mut self.frame, &self.mmu, ram, user, QUANTUM)?
+            };
             let assist_timing = profile
                 .as_mut()
                 .and_then(|profile| profile.observe(entry, self, &stop, start));
@@ -822,10 +841,7 @@ impl Vp {
                     if let Target::Xnu(dev) = &self.boot.target
                         && dev.disk_boot
                     {
-                        bail!(
-                            "firmware or guest requested PSCI SYSTEM_RESET ({})",
-                            dev.boot_summary()
-                        );
+                        return Err(dev.reset_request(self.frame.pc));
                     }
                     bail!("guest requested a reset")
                 }
@@ -854,6 +870,10 @@ impl Vp {
                 {
                     dev.user_calls += 1;
                 }
+                if let Target::Xnu(dev) = &mut self.boot.target {
+                    dev.firmware_svc(self.frame.pc, (w >> 5) as u16);
+                }
+
                 self.svc += 1;
                 self.exception(
                     false,

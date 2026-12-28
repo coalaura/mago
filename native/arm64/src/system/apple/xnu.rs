@@ -1,6 +1,6 @@
 //! Direct EL1 entry for the VirtualMac2,1 restore kernel. The boot uses
 //! an APFS ramdisk with private VirtIO storage and a per-install manifest.
-use super::{Boot, Devices, RAM, Target};
+use super::{Boot, Devices, DiskReset, RAM, Target};
 use anyhow::{Context, Result, ensure};
 use guestmem::GuestMemory;
 use minifb::{ScaleMode, Window, WindowOptions};
@@ -19,6 +19,7 @@ const VIDEO_STRIDE: u64 = VIDEO_WIDTH * 4;
 const IGNITION: &str = "libignition: 1:";
 const LAUNCHD: &str = "com.apple.xpc.launchd|";
 const RESTORE_LINE_LIMIT: usize = 256;
+const MAX_DISK_RESTARTS: usize = 5;
 
 // Offsets in guest DRAM, relative to the board's physical base or VIRT.
 const KERNEL: u64 = 0x0700_4000;
@@ -617,32 +618,81 @@ fn display(ram: GuestMemory, title: Arc<Mutex<Option<String>>>) -> Result<()> {
 // and private VM identity survive. Never supply the restore tree, kernel,
 // boot arguments or ramdisk to an installed-system attempt.
 pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
-    let mut dev = Devices::new(RAM, super::read_identity(state)?, verbose);
-    dev.disk_boot = true;
-    dev.platform.bus = Some(super::pci::Bus::open(state, verbose)?);
-    dev.platform.aes = super::engine::Engine::from_keys(&component(state, "device.keys", 96)?)?;
     let mut bytes = Vec::new();
     File::open(rom)?
         .take(super::ROM_SIZE as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if verbose {
+    let ecid = super::read_identity(state)?;
+    let keys = component(state, "device.keys", 96)?;
+    let reference = std::env::var("MAGO_ARM64_BOOT_REFERENCE");
+
+    restart_disks(|retry_without_writes| {
+        let mut dev = Devices::new(RAM, ecid, verbose);
+        dev.disk_boot = true;
+        // Compare a no-write retry against the scalar reference implementation.
+        dev.reference_boot = match reference.as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => verbose && retry_without_writes,
+        };
+        dev.platform.bus = Some(super::pci::Bus::open(state, verbose)?);
+        dev.platform.aes = super::engine::Engine::from_keys(&keys)?;
+
+        if verbose {
+            eprintln!(
+                "VMApple | cold boot reset PC={:#x}, ROM={} bytes, starting disk firmware",
+                super::RESET,
+                bytes.len()
+            );
+        }
+        let ram = dev.memory(&bytes)?;
+        super::super::boot(
+            ram,
+            Boot {
+                target: Target::Xnu(Box::new(dev)),
+                pc: super::RESET,
+                arg: 0,
+                verbose,
+            },
+        )?;
+        Ok(())
+    })
+}
+
+// The Go supervisor keeps the original machine lock and timeout. A fresh
+// board, UART, guest memory and translation cache are created per attempt.
+fn restart_disks(mut run: impl FnMut(bool) -> Result<()>) -> Result<()> {
+    let mut previous: Option<anyhow::Error> = None;
+
+    for attempt in 0..=MAX_DISK_RESTARTS {
+        let Err(error) = run(previous.is_some()) else {
+            return Ok(());
+        };
+        let Some(reset) = error.downcast_ref::<DiskReset>() else {
+            return Err(error);
+        };
+
+        if attempt == MAX_DISK_RESTARTS {
+            return Err(error.context("disk reboot limit reached"));
+        }
+
+        if reset.activity.iter().all(|&(_, bytes)| bytes == 0) {
+            let last_reset = previous.as_ref().and_then(anyhow::Error::downcast_ref);
+            if last_reset == Some(reset) {
+                return Err(error.context("repeated identical reset without disk writes"));
+            }
+
+            previous = Some(error);
+        } else {
+            previous = None;
+        }
+
         eprintln!(
-            "VMApple | cold boot reset PC={:#x}, ROM={} bytes, starting disk firmware",
-            super::RESET,
-            bytes.len()
+            "VMApple | restarting from flushed disks after PSCI SYSTEM_RESET ({}/{MAX_DISK_RESTARTS})",
+            attempt + 1
         );
     }
-    let ram = dev.memory(&bytes)?;
-    super::super::boot(
-        ram,
-        Boot {
-            target: Target::Xnu(Box::new(dev)),
-            pc: super::RESET,
-            arg: 0,
-            verbose,
-        },
-    )?;
-    Ok(())
+    unreachable!()
 }
 
 pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) -> Result<()> {
@@ -733,6 +783,59 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reset(written_bytes: u64) -> anyhow::Error {
+        anyhow::Error::from(DiskReset {
+            pc: 1,
+            activity: [(3, written_bytes), (0, 0)],
+            summary: "test".into(),
+        })
+        .context("HVC")
+    }
+
+    #[test]
+    fn only_retry_explicit_resets() {
+        let mut attempts = 0;
+        let err = restart_disks(|retry_without_writes| {
+            assert_eq!(retry_without_writes, attempts == 1);
+            attempts += 1;
+            Err(reset(0))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 2);
+        assert!(err.to_string().contains("without disk writes"));
+
+        attempts = 0;
+        let err = restart_disks(|_| {
+            attempts += 1;
+            Err(reset(7))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 6);
+        assert!(err.to_string().contains("limit"));
+
+        attempts = 0;
+        restart_disks(|_| {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(reset(1));
+            }
+
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+
+        attempts = 0;
+        assert!(
+            restart_disks(|_| {
+                attempts += 1;
+                anyhow::bail!("flush failed")
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn watch_follows_complete_restore_lines() {

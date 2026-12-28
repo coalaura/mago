@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/coalaura/mago/internal/host"
@@ -24,9 +25,15 @@ const (
 	bootBankSize   = 16 << 10
 )
 
-type bootImage struct {
-	Magic   string `asn1:"ia5"`
-	Payload im4p
+type bootComponent struct {
+	kind   string
+	digest string
+}
+
+// SHA-256 of the complete IM4P objects, cross-checked against the 26C91 VMApple erase BuildManifest SHA-384 digests.
+var bootComponents = [...]bootComponent{
+	{kind: "illb", digest: "e1aec97c83163847e700264b713b79c2f800c63e8249ada3e3b0c25b5db395d2"},
+	{kind: "logo", digest: "0c927d549073f05c6f707b58bebbf5a5c0ee6f6c35b7a873d8f4a2968d80b52d"},
 }
 
 func inspectBoot(dir, rom string) {
@@ -49,7 +56,21 @@ func inspectBoot(dir, rom string) {
 
 	defer aux.Close()
 
-	err = inspectBootSlots(aux)
+	identity, err := os.ReadFile(filepath.Join(dir, "ecid"))
+	if err != nil {
+		ui.Debug("VMApple | reading ECID: %v", err)
+
+		return
+	}
+
+	ecid, err := strconv.ParseUint(strings.TrimSpace(string(identity)), 16, 64)
+	if err != nil {
+		ui.Debug("VMApple | invalid ECID")
+
+		return
+	}
+
+	err = inspectBootSlots(aux, ecid)
 	if err != nil {
 		ui.Debug("VMApple | AUX layout: %v", err)
 	}
@@ -61,6 +82,11 @@ func booterVersion(raw []byte) string {
 	marker := "iBoot-"
 
 	start := bytes.Index(raw, []byte(marker))
+	if start < 0 {
+		marker = "mBoot-"
+		start = bytes.Index(raw, []byte(marker))
+	}
+
 	if start < 0 {
 		return "unknown"
 	}
@@ -79,7 +105,7 @@ func booterVersion(raw []byte) string {
 	return string(raw[start:end])
 }
 
-func inspectBootSlots(aux io.ReaderAt) error {
+func inspectBootSlots(aux io.ReaderAt, ecid uint64) error {
 	headers := make([]byte, bootHeaderArea)
 
 	_, err := aux.ReadAt(headers, 0)
@@ -129,7 +155,7 @@ func inspectBootSlots(aux io.ReaderAt) error {
 			return err
 		}
 
-		summary, err := bootPayload(payload)
+		summary, err := bootPayload(payload, ecid)
 		if err != nil {
 			ui.Debug("VMApple | AUX slot %d at %#x: %v", slot, base, err)
 
@@ -147,29 +173,48 @@ func inspectBootSlots(aux io.ReaderAt) error {
 	return nil
 }
 
-// Validate the LLB and adjacent logo framing. Only the guest authenticates
-// the signed objects. Never include a manifest, ticket or raw payload in logs.
-func bootPayload(data []byte) (string, error) {
-	kinds := [...]string{"illb", "logo"}
+// Check the LLB and adjacent logo framing. The guest authenticates the signed objects.
+func bootPayload(data []byte, ecid uint64) (string, error) {
+	var ticket []byte
 
-	var parts [len(kinds)]string
+	parts := make([]string, 0, len(bootComponents)+1)
 
-	for index, kind := range kinds {
-		var image bootImage
+	for index, component := range bootComponents {
+		var (
+			envelope image4Envelope
+			payload  im4p
+		)
 
-		rest, err := asn1.Unmarshal(data, &image)
-
-		payload := image.Payload
-		if err != nil || image.Magic != "IMG4" || payload.Magic != "IM4P" || payload.Kind != kind || len(payload.Payload) == 0 {
-			return "", fmt.Errorf("expected IMG4/IM4P %.4q (observed %.4q)", kind, payload.Kind)
+		rest, err := asn1.Unmarshal(data, &envelope)
+		if err != nil || envelope.Magic != "IMG4" {
+			return "", fmt.Errorf("expected IMG4 for %s", component.kind)
 		}
 
-		size := len(data) - len(rest)
-		parts[index] = fmt.Sprintf("%s=%d bytes", kind, size)
+		raw := envelope.Payload.FullBytes
+
+		tail, err := asn1.Unmarshal(raw, &payload)
+		if err != nil || len(tail) != 0 || payload.Magic != "IM4P" || payload.Kind != component.kind || len(payload.Payload) == 0 {
+			return "", fmt.Errorf("expected IM4P %s", component.kind)
+		}
+
+		manifest := envelope.Manifest
+		if manifest.Class != asn1.ClassContextSpecific || manifest.Tag != 0 || !manifest.IsCompound || !isManifest(manifest.Bytes) {
+			return "", fmt.Errorf("invalid %s manifest", component.kind)
+		}
+
+		if index == 0 {
+			ticket = manifest.Bytes
+		} else if !bytes.Equal(ticket, manifest.Bytes) {
+			return "", errors.New("LLB and logo have different tickets")
+		}
+
+		match := host.Digest(raw) == component.digest
+		parts = append(parts, fmt.Sprintf("%s=%d bytes (%s match=%t)", component.kind, len(data)-len(rest), IPSWBuild, match))
 		data = rest
 	}
 
-	return strings.Join(parts[:], ", "), nil
+	parts = append(parts, ticketIdentitySummary(ticket, ecid))
+	return strings.Join(parts, ", "), nil
 }
 
 func reportBootVariables(dir, phase string) {
@@ -236,13 +281,15 @@ func bootVariables(bank []byte) string {
 		case "auto-boot", "boot-fail-count", "iboot-failure-reason", "recovery-boot-mode", "bootdelay":
 			var value string
 
+			isDecimalDelay := name == "bootdelay" && size > 0 && size <= 8 && len(bytes.Trim(data, "0123456789")) == 0
+
 			switch {
 			case crc32.ChecksumIEEE(data) != crc:
 				value = "invalid CRC"
-			case bytes.Equal(data, []byte("true")), bytes.Equal(data, []byte("false")):
+			case bytes.Equal(data, []byte("true")), bytes.Equal(data, []byte("false")), isDecimalDelay:
 				value = string(data)
 			case size > 0 && size <= 16:
-				value = fmt.Sprintf("%x", data)
+				value = fmt.Sprintf("0x%x", data)
 			default:
 				value = fmt.Sprintf("%d bytes", size)
 			}

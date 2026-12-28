@@ -328,6 +328,7 @@ func TestARM64BootCLI(t *testing.T) {
 
 	invalid := []string{
 		"--boot=",
+		"--firmware installed",
 		boot + " --restore apple",
 		"--install --accept-license " + boot,
 		boot + " --watch",
@@ -351,6 +352,11 @@ func TestARM64BootCLI(t *testing.T) {
 	err = cliRun([]string{"mago", "arm64", "--boot", name, "--firmware", "new ROM.bin"}, run)
 	if err != nil || parsed.boot != name || parsed.firmware != "new ROM.bin" || parsed.install {
 		t.Fatalf("boot ROM override: %+v %v", parsed, err)
+	}
+
+	err = cliRun([]string{"mago", "arm64", "--boot", name, "--firmware", "installed"}, run)
+	if err != nil || parsed.boot != name || parsed.firmware != "installed" || parsed.install {
+		t.Fatalf("installed firmware choice: %+v %v", parsed, err)
 	}
 
 	for _, args := range invalid {

@@ -5,6 +5,7 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"hash/crc32"
+	"math/big"
 	"os"
 	"strings"
 	"testing"
@@ -51,6 +52,51 @@ func TestDiskBootFirmware(t *testing.T) {
 	}
 }
 
+func TestTicketIdentitySummary(t *testing.T) {
+	encode := func(value any) []byte {
+		t.Helper()
+
+		data, err := asn1.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return data
+	}
+
+	set := func(values ...[]byte) asn1.RawValue {
+		return asn1.RawValue{Tag: asn1.TagSet, IsCompound: true, Bytes: bytes.Join(values, nil)}
+	}
+
+	field := func(name string, value any) []byte {
+		inner := encode(manifestProperty{Name: name, Value: asn1.RawValue{FullBytes: encode(value)}})
+		tag := int(binary.BigEndian.Uint32([]byte(name)))
+
+		return encode(asn1.RawValue{Class: asn1.ClassPrivate, Tag: tag, IsCompound: true, Bytes: inner})
+	}
+
+	ecid := uint64(1<<63 | 7)
+	properties := set(field("ECID", new(big.Int).SetUint64(ecid)), field("CHIP", 0xfe00), field("BORD", 0x20), field("SDOM", 1))
+	body := set(field("MANB", set(field("MANP", properties))))
+
+	ticket := encode(manifestBody{Magic: "IM4M", Body: body})
+
+	summary := ticketIdentitySummary(ticket, ecid)
+	if summary != "ECID=match CHIP=match BORD=match SDOM=match" {
+		t.Fatal(summary)
+	}
+
+	summary = ticketIdentitySummary(ticket, ecid+1)
+	if !strings.HasPrefix(summary, "ECID=mismatch") {
+		t.Fatal(summary)
+	}
+
+	summary = ticketIdentitySummary(ticket[:20], ecid)
+	if summary != "unrecognized IM4M" {
+		t.Fatal(summary)
+	}
+}
+
 func TestRawBootSlots(t *testing.T) {
 	ticket, err := asn1.Marshal(testManifest{Magic: "IM4M", Version: 0})
 	if err != nil {
@@ -78,7 +124,7 @@ func TestRawBootSlots(t *testing.T) {
 	invalidPayloads := [][]byte{nil, llb, logo, append(bytes.Clone(llb), logo[:len(logo)-1]...)}
 
 	for _, data := range invalidPayloads {
-		_, err := bootPayload(data)
+		_, err := bootPayload(data, 1)
 		if err == nil {
 			t.Fatal("accepted incomplete or misordered firmware")
 		}
@@ -97,14 +143,14 @@ func TestRawBootSlots(t *testing.T) {
 		copy(disk[base:], llb)
 		copy(disk[base+len(llb):], logo)
 
-		err := inspectBootSlots(bytes.NewReader(disk))
+		err := inspectBootSlots(bytes.NewReader(disk), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		order.PutUint32(header[4:], 0)
 
-		err = inspectBootSlots(bytes.NewReader(disk))
+		err = inspectBootSlots(bytes.NewReader(disk), 1)
 		if err == nil {
 			t.Fatal("uncommitted slot")
 		}
@@ -112,7 +158,7 @@ func TestRawBootSlots(t *testing.T) {
 		order.PutUint32(header[4:], 1)
 		order.PutUint32(header[12:], 0xffffffff)
 
-		err = inspectBootSlots(bytes.NewReader(disk))
+		err = inspectBootSlots(bytes.NewReader(disk), 1)
 		if err == nil {
 			t.Fatal("invalid offset")
 		}
@@ -147,7 +193,7 @@ func TestBootVariables(t *testing.T) {
 	bank[len(bank)-len(rest)-1] ^= 1
 
 	got := bootVariables(bank)
-	if got != "generation=9 auto-boot=true iboot-failure-reason=1122 bootdelay=invalid CRC" {
+	if got != "generation=9 auto-boot=true iboot-failure-reason=0x1122 bootdelay=invalid CRC" {
 		t.Fatal(got)
 	}
 
