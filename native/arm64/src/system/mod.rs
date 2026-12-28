@@ -50,6 +50,9 @@ const GICR: u64 = 0x080a_0000;
 const GICR_SIZE: u64 = 0x20000;
 const HZ: u64 = 24_000_000;
 const UART_POLL_TICKS: u64 = HZ / 100;
+const DISK_IDLE_POLL_TICKS: u64 = HZ / 1000;
+const PACED_STEP_TICKS: u64 = HZ / 500;
+const MIN_SLEEP_TICKS: u64 = HZ / 10000;
 const EL_MASK: u64 = 3 << 2;
 const BTYPE: u64 = 3 << 10;
 const SSBS: u64 = 1 << 12;
@@ -333,7 +336,7 @@ impl Vp {
                 };
                 if dev.host_stop {
                     eprintln!(
-                        "VMApple | host stopped VP after shutdown grace, guest poweroff unconfirmed, {storage}"
+                        "VMApple | host stopped VP during shutdown, guest poweroff unconfirmed, {storage}"
                     );
                 } else {
                     eprintln!("VMApple | guest powered off, {storage}");
@@ -346,6 +349,14 @@ impl Vp {
                     );
                 }
             } else {
+                if serial.contains("Skipping local policy generation.") {
+                    let ucrt_failed = serial.contains("Retrieving production UCRT failed");
+                    let dcrt_failed = serial.contains("Retrieving production DCRT failed");
+                    let recovery_write = serial.contains("writing system recoveryOS local policy");
+                    eprintln!(
+                        "VMApple | restore skipped default LocalPolicy generation. UCRT_failed={ucrt_failed} DCRT_failed={dcrt_failed} recovery_policy_write={recovery_write}. Inspect Preboot before retrying."
+                    );
+                }
                 ensure!(
                     dev.config_read && apple::booted(&serial),
                     "restore boot ended without the expected restored_external readiness sequence"
@@ -554,7 +565,7 @@ impl Vp {
         true
     }
 
-    fn wait(&mut self, poll: &mut impl FnMut()) -> Result<()> {
+    fn wait(&mut self, ram: &GuestMemory, poll: &mut impl FnMut()) -> Result<()> {
         while self.interrupt_status() == 0 {
             ensure!(
                 match self.boot.target {
@@ -563,20 +574,48 @@ impl Vp {
                 },
                 "VMApple stalled waiting for interrupt"
             );
+            // The NAT worker uses wall time. Deliver queued frames before
+            // skipping to a virtual retransmission timer, even on an idle VP.
+            let (disk_boot, pace_tcp) = if let Target::Xnu(dev) = &mut self.boot.target
+                && dev.disk_boot
+            {
+                if dev.service_boot(ram, &mut self.cache, &self.gic.dist)? || dev.host_stop {
+                    self.frame.exclusive_size = 0;
+                    break;
+                }
+                (true, dev.pace_tcp())
+            } else {
+                (false, false)
+            };
+
             let now = self.ticks();
-            let delta = self
+            let next_interrupt = self
                 .timers
                 .iter()
                 .filter(|timer| timer.ctl & 3 == 1)
                 .map(|timer| timer.compare.saturating_sub(now))
                 .min()
-                .or(self.live().then_some(UART_POLL_TICKS))
-                .context("WFI with no interrupt source")?;
+                .or(self.live().then_some(UART_POLL_TICKS));
+            let (delta, pace) = match next_interrupt {
+                Some(delta) => (delta, pace_tcp),
+                // A disk guest can still wake on RX or a shutdown request.
+                None if disk_boot => (DISK_IDLE_POLL_TICKS, true),
+                None => bail!("WFI with no interrupt source"),
+            };
             if delta == 0 {
                 break;
             }
 
             if matches!(self.boot.target, Target::Xnu(_)) {
+                let delta = if pace {
+                    let step = delta.min(PACED_STEP_TICKS);
+                    if step >= MIN_SLEEP_TICKS {
+                        std::thread::sleep(Duration::from_nanos(step * 1_000_000_000 / HZ));
+                    }
+                    step
+                } else {
+                    delta
+                };
                 self.idle_ticks = self
                     .idle_ticks
                     .checked_add(delta)
@@ -710,6 +749,9 @@ impl Vp {
             if let Target::Xnu(dev) = &mut self.boot.target {
                 if dev.disk_boot {
                     if !dev.xnu_userspace {
+                        if self.frame.pc >> 48 == 0xffff {
+                            dev.observe_kernel_entry(ram, &self.mmu, &self.frame.x);
+                        }
                         dev.observe_video(ram, self.frame.x[0]);
                     }
 
@@ -919,7 +961,7 @@ impl Vp {
                     self.apple_hvc(call)?;
                 }
                 0x84000009 => {
-                    if let Target::Xnu(dev) = &self.boot.target
+                    if let Target::Xnu(dev) = &mut self.boot.target
                         && dev.disk_boot
                     {
                         eprintln!(
@@ -927,6 +969,11 @@ impl Vp {
                             self.frame.pc,
                             dev.shutdown_requested()
                         );
+                        if dev.shutdown_requested() {
+                            dev.host_stop = true;
+                            eprintln!("VMApple | suppressing restart during shutdown");
+                            return Ok(true);
+                        }
                         return Err(dev.reset_request(self.frame.pc));
                     }
                     bail!("guest requested a reset")
@@ -1013,7 +1060,12 @@ impl Vp {
                 );
                 return Ok(false);
             }
-            WFI => self.wait(poll)?,
+            WFI => {
+                self.wait(ram, poll)?;
+                if matches!(&self.boot.target, Target::Xnu(dev) if dev.host_stop) {
+                    return Ok(true);
+                }
+            }
             _ if w & 0xfffff0ff == 0xd503305f => self.frame.exclusive_size = 0,
             _ if let Some(barrier) = Barrier::decode(w) => {
                 let user = self.user();

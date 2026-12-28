@@ -24,7 +24,7 @@ type options struct {
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
 	repairBoot, inspectISC, tryMacOS                                 bool
-	nvramFrom                                                        string
+	nvramFrom, restoreLog                                            string
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
 	timeout                                                          time.Duration
@@ -290,8 +290,12 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Value: 30 * time.Minute,
 		Usage: "With --boot, request shutdown after this duration (e.g. 45m, 0 disables)",
 	}, &cli.BoolFlag{
-		Name:  "inspect-isc",
-		Usage: "With --boot, inspect iSCPreboot read-only and exit without starting firmware",
+		Name:    "inspect-isc",
+		Aliases: []string{"inspect-preboot"},
+		Usage:   "With --boot, inspect Preboot and iSCPreboot read-only and exit without starting firmware",
+	}, &cli.StringFlag{
+		Name:  "restore-log",
+		Usage: "With --inspect-isc, correlate an existing restore log with Preboot",
 	}, &cli.StringFlag{
 		Name:  "nvram-from",
 		Usage: "With --boot, migrate original aux-before-boot-*.img NVRAM once (preview only with --inspect-isc)",
@@ -347,6 +351,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			captureDir: cmd.String("capture-dir"),
 			repairBoot: cmd.Bool("repair-boot"),
 			inspectISC: cmd.Bool("inspect-isc"),
+			restoreLog: cmd.String("restore-log"),
 			nvramFrom:  cmd.String("nvram-from"),
 			install:    cmd.Bool("install"),
 			license:    cmd.Bool("accept-license"),
@@ -370,6 +375,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		liveBootOptions := cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 
 		switch {
+		case cmd.IsSet("restore-log") && (!opts.inspectISC || strings.TrimSpace(opts.restoreLog) == ""):
+			return options{}, errors.New("--restore-log requires a filename and --inspect-isc")
 		case opts.tryMacOS && (!bootSet || opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")):
 			return options{}, errors.New("--try-macos requires --boot and excludes --inspect-isc, --repair-boot and --nvram-from")
 		case liveBootOptions && (!bootSet || opts.inspectISC):
@@ -590,6 +597,7 @@ func execute(ctx context.Context, opts options) error {
 			RepairBoot:  opts.repairBoot,
 			InspectISC:  opts.inspectISC,
 			NVRAMFrom:   opts.nvramFrom,
+			RestoreLog:  opts.restoreLog,
 			Install:     opts.install,
 			Watch:       opts.mode == "watch",
 			Kernel:      opts.kernel,

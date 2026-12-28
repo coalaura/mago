@@ -331,6 +331,9 @@ func TestARM64BootCLI(t *testing.T) {
 		"--boot=",
 		"--repair-boot",
 		"--inspect-isc",
+		boot + " --restore-log x",
+		boot + " --inspect-preboot --restore-log=",
+		boot + " --inspect-preboot --try-macos",
 		"--nvram-from a",
 		"--network",
 		"--capture-dir a",
@@ -370,6 +373,11 @@ func TestARM64BootCLI(t *testing.T) {
 
 	err = cliRun([]string{"mago", "arm64", "--boot", name, "--inspect-isc", "--nvram-from", "aux-before-boot-1.img"}, run)
 	if err != nil || !parsed.inspectISC || parsed.nvramFrom != "aux-before-boot-1.img" {
+		t.Fatal(parsed, err)
+	}
+
+	err = cliRun([]string{"mago", "arm64", "--boot", name, "--inspect-preboot", "--restore-log", "original restore.log"}, run)
+	if err != nil || !parsed.inspectISC || parsed.restoreLog != "original restore.log" {
 		t.Fatal(parsed, err)
 	}
 

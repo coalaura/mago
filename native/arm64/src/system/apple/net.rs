@@ -19,7 +19,7 @@ use std::{
     },
     task::Poll,
     thread,
-    time::Duration,
+    time::{Duration, Instant as WallInstant},
 };
 
 // VERSION_1 includes num_buffers, even without MRG_RXBUF.
@@ -29,6 +29,18 @@ const BACKLOG: usize = 256;
 const TX_BATCH: usize = 64;
 const DHCP_SERVER_PORT: u16 = 67;
 const DNS_PORT: u16 = 53;
+const ETHERNET_HEADER_BYTES: usize = 14;
+const IPV4_MIN_HEADER_BYTES: usize = 20;
+const TCP_MIN_HEADER_BYTES: usize = 20;
+const TCP_FRAME_OVERHEAD: usize = ETHERNET_HEADER_BYTES + IPV4_MIN_HEADER_BYTES + TCP_MIN_HEADER_BYTES;
+const TCP_MSS_LIMIT: u16 = (MTU - TCP_FRAME_OVERHEAD) as u16;
+const TCP_PROTOCOL: u8 = 6;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_ACK: u8 = 0x10;
+const TCP_SYN_ACK: u8 = TCP_SYN | TCP_ACK;
+const TCP_CONTROL_MASK: u8 = TCP_RST | TCP_SYN_ACK;
+const TCP_PACE_WINDOW: Duration = Duration::from_secs(3);
 const CHECKSUM: ChecksumState = ChecksumState {
     ipv4: false,
     tcp: false,
@@ -41,6 +53,7 @@ const CHECKSUM: ChecksumState = ChecksumState {
 #[derive(Default)]
 struct Drops {
     rx: AtomicU64,
+    limited_mss: AtomicU64,
     rejected: AtomicU64,
 }
 
@@ -48,6 +61,78 @@ struct Adapter {
     drops: Arc<Drops>,
     driver: DefaultDriver,
     rx: sync_mpsc::SyncSender<Vec<u8>>,
+}
+
+fn checksum(data: &[u8], mut sum: u32) -> u16 {
+    for pair in data.chunks(2) {
+        sum += u32::from(u16::from_be_bytes([
+            pair[0],
+            pair.get(1).copied().unwrap_or(0),
+        ]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn tcp_checksum(ip: &[u8], tcp: &[u8]) -> u16 {
+    let address_sum = u32::from(!checksum(&ip[12..20], 0));
+    let pseudo_header = address_sum + u32::from(TCP_PROTOCOL) + tcp.len() as u32;
+    checksum(tcp, pseudo_header)
+}
+
+// Consomme advertises 65535 on SYN-ACK, but this split ring has no TSO.
+// Preserve smaller values and leave invalid checksums and options untouched.
+fn limit_mss(frame: &mut [u8]) -> Option<()> {
+    let Some(Packet::Tcp(_, flags, _)) = Packet::parse(frame, false) else {
+        return None;
+    };
+    if flags & TCP_CONTROL_MASK != TCP_SYN_ACK {
+        return None;
+    }
+    let ip = &mut frame[ETHERNET_HEADER_BYTES..];
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let ip_header_len = usize::from(ip[0] & 15) * 4;
+    let (ip, tcp) = ip[..total_len].split_at_mut(ip_header_len);
+    if checksum(ip, 0) != 0 || tcp_checksum(ip, tcp) != 0 {
+        return None;
+    }
+
+    let header_len = usize::from(tcp[12] >> 4) * 4;
+    let mut option = TCP_MIN_HEADER_BYTES;
+    let mut mss_offset = None;
+    while option < header_len {
+        let kind = tcp[option];
+        match kind {
+            0 => break,
+            1 => {
+                option += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let size = usize::from(*tcp[..header_len].get(option + 1)?);
+        if size < 2 || option + size > header_len {
+            return None;
+        }
+        if kind == 2 {
+            if size != 4 || mss_offset.is_some() {
+                return None;
+            }
+            mss_offset = Some(option + 2);
+        }
+        option += size;
+    }
+    let offset = mss_offset?;
+    if u16::from_be_bytes([tcp[offset], tcp[offset + 1]]) <= TCP_MSS_LIMIT {
+        return None;
+    }
+    tcp[offset..offset + 2].copy_from_slice(&TCP_MSS_LIMIT.to_be_bytes());
+    tcp[16..18].fill(0);
+    let sum = tcp_checksum(ip, tcp);
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    Some(())
 }
 
 impl Client for Adapter {
@@ -69,6 +154,9 @@ impl Client for Adapter {
         frame.resize(HEADER, 0);
         frame[10] = 1;
         frame.extend_from_slice(data);
+        if limit_mss(&mut frame[HEADER..]).is_some() {
+            self.drops.limited_mss.fetch_add(1, Ordering::Relaxed);
+        }
 
         if self.rx.try_send(frame).is_err() {
             self.drops.rx.fetch_add(1, Ordering::Relaxed);
@@ -101,7 +189,25 @@ fn worker(
                     if let Err(reason) = access.send(&frame[HEADER..], &CHECKSUM) {
                         let count = drops.rejected.fetch_add(1, Ordering::Relaxed) + 1;
                         if count <= 16 || count.is_power_of_two() {
-                            eprintln!("VMApple | NAT reject #{count} reason={reason}");
+                            // Do not log the embedded address tuple.
+                            let detail = if let consomme::DropReason::BadTcpState(err) = &reason {
+                                let msg = err.to_string();
+                                [
+                                    "still connecting",
+                                    "unacceptable segment number",
+                                    "missing ack bit",
+                                    "ack newer than sequence",
+                                    "invalid window scale",
+                                ]
+                                .into_iter()
+                                .find(|tag| msg.starts_with(tag))
+                                .unwrap_or("other")
+                            } else {
+                                "-"
+                            };
+                            eprintln!(
+                                "VMApple | NAT reject #{count} reason={reason} detail={detail}"
+                            );
                         }
                     }
                 }
@@ -134,6 +240,7 @@ pub(super) struct Net {
     delivered: u64,
     dropped: u64,
     traffic: Traffic,
+    last_tcp: Option<WallInstant>,
     dhcp_tx: u64,
     dhcp_rx: u64,
     dns_tx: u64,
@@ -177,11 +284,17 @@ impl Net {
             delivered: 0,
             dropped: 0,
             traffic: Traffic::default(),
+            last_tcp: None,
             dhcp_tx: 0,
             dhcp_rx: 0,
             dns_tx: 0,
             dns_rx: 0,
         })
+    }
+
+    pub fn pace_tcp(&self) -> bool {
+        self.last_tcp
+            .is_some_and(|last| last.elapsed() < TCP_PACE_WINDOW)
     }
 
     pub fn report(&self, ready: bool) {
@@ -199,6 +312,15 @@ impl Net {
         );
         if self.sent != 0 || self.delivered != 0 {
             let traffic = &self.traffic;
+            eprintln!(
+                "VMApple | TCPv4 ACK_tx/rx={}/{} payload_bytes_tx/rx={}/{} limited_synack_mss={} pacing={}",
+                traffic.ack[0],
+                traffic.ack[1],
+                traffic.payload[0],
+                traffic.payload[1],
+                self.drops.limited_mss.load(Ordering::Relaxed),
+                self.pace_tcp()
+            );
             eprintln!(
                 "VMApple | IPv4 DHCP_offer/ack={}/{} DNS_answer/empty/nxdomain/error={}/{}/{}/{} NTP_tx/rx={}/{} TCP_syn/synack/rst_rx={}/{}/{} TCP443_tx/rx={}/{}",
                 traffic.offers,
@@ -238,6 +360,9 @@ impl Net {
                     self.dropped += 1;
                 } else {
                     self.sent += 1;
+                    if matches!(packet, Some(Packet::Tcp(..))) {
+                        self.last_tcp = Some(WallInstant::now());
+                    }
                     let port = self.traffic.observe(packet, true);
                     self.dhcp_tx += u64::from(port == Some(DHCP_SERVER_PORT));
                     self.dns_tx += u64::from(port == Some(DNS_PORT));
@@ -287,6 +412,8 @@ struct Traffic {
     errors: u64,
     ntp: [u64; 2],
     https: [u64; 2],
+    ack: [u64; 2],
+    payload: [u64; 2],
     syn: u64,
     syn_ack: u64,
     rst: u64,
@@ -294,7 +421,7 @@ struct Traffic {
 
 #[derive(Debug, PartialEq)]
 enum Packet {
-    Tcp(u16, u8),
+    Tcp(u16, u8, usize),
     Udp(u16),
     Dhcp(u8),
     Dns(u8, u16),
@@ -306,10 +433,14 @@ impl Packet {
             return None;
         }
 
-        let ip = frame.get(14..)?;
+        let ip = frame.get(ETHERNET_HEADER_BYTES..)?;
         let len = u16::from_be_bytes(ip.get(2..4)?.try_into().ok()?) as usize;
         let ip = ip.get(..len)?;
-        if ip.len() < 20 || ip[0] >> 4 != 4 || ip[0] & 15 < 5 || ip[6] & 0x3f != 0 || ip[7] != 0 {
+        if ip.len() < IPV4_MIN_HEADER_BYTES || ip[0] >> 4 != 4 || ip[0] & 15 < 5 {
+            return None;
+        }
+        let fragmented = ip[6] & 0x3f != 0 || ip[7] != 0;
+        if fragmented {
             return None;
         }
 
@@ -318,10 +449,10 @@ impl Packet {
         let port_bytes = transport.get(port_offset..port_offset + 2)?;
         let port = u16::from_be_bytes(port_bytes.try_into().ok()?);
         match ip[9] {
-            6 => {
+            TCP_PROTOCOL => {
                 let header_len = usize::from(transport.get(12)? >> 4) * 4;
-                let valid_len = (20..=transport.len()).contains(&header_len);
-                valid_len.then(|| Self::Tcp(port, transport[13]))
+                let valid_len = (TCP_MIN_HEADER_BYTES..=transport.len()).contains(&header_len);
+                valid_len.then(|| Self::Tcp(port, transport[13], transport.len() - header_len))
             }
             17 => Self::parse_udp(transport, port, tx),
             _ => None,
@@ -367,17 +498,20 @@ impl Traffic {
     fn observe(&mut self, packet: Option<Packet>, tx: bool) -> Option<u16> {
         let direction = usize::from(!tx);
         match packet? {
-            Packet::Tcp(port, flags) => {
+            Packet::Tcp(port, flags, payload_len) => {
+                let control = flags & TCP_CONTROL_MASK;
+                self.ack[direction] += u64::from(control == TCP_ACK);
+                self.payload[direction] += payload_len as u64;
                 if port == 443 {
                     self.https[direction] += 1;
                 }
-                if tx && flags & 0x16 == 2 {
+                if tx && control == TCP_SYN {
                     self.syn += 1;
                 }
-                if !tx && flags & 0x16 == 0x12 {
+                if !tx && control == TCP_SYN_ACK {
                     self.syn_ack += 1;
                 }
-                if !tx && flags & 4 != 0 {
+                if !tx && flags & TCP_RST != 0 {
                     self.rst += 1;
                 }
                 None
@@ -410,6 +544,99 @@ impl Traffic {
 mod tests {
     use super::super::{Cache, Devices};
     use super::*;
+
+    fn segment(port: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0; HEADER + 14 + 20 + 24];
+        frame.extend_from_slice(payload);
+        let eth = &mut frame[HEADER..];
+        eth[..14].copy_from_slice(&[0x52, 0x55, 10, 0, 0, 1, 2, 1, 2, 3, 4, 5, 8, 0]);
+        let (ip, tcp) = eth[14..].split_at_mut(20);
+        ip.copy_from_slice(&[
+            0x45,
+            0,
+            0,
+            44 + payload.len() as u8,
+            0,
+            0,
+            0,
+            0,
+            64,
+            6,
+            0,
+            0,
+            10,
+            0,
+            0,
+            2,
+            127,
+            0,
+            0,
+            1,
+        ]);
+        let sum = checksum(ip, 0);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        tcp[..2].copy_from_slice(&40000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&port.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12..16].copy_from_slice(&[0x60, flags, 0xff, 0xff]);
+        if flags & 2 != 0 {
+            tcp[20..24].copy_from_slice(&[2, 4, 0xff, 0xff]);
+        }
+        let sum = tcp_checksum(ip, tcp);
+        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn bounded_mss_preserves_checksum_and_ignores_corruption() {
+        let mut frame = segment(443, 1, 2, 0x12, &[]);
+        let eth = &mut frame[HEADER..];
+        eth[51] ^= 1;
+        assert!(limit_mss(eth).is_none());
+        eth[51] ^= 1;
+        assert!(limit_mss(eth).is_some());
+        assert_eq!(&eth[56..58], &1460u16.to_be_bytes());
+        assert_eq!(tcp_checksum(&eth[14..34], &eth[34..]), 0);
+        assert!(limit_mss(eth).is_none());
+    }
+
+    #[test]
+    fn tcp_worker_handshake_and_data() {
+        use std::{io::Read, net::TcpListener};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut params = ConsommeParams::new().unwrap();
+        params.client_mac.0 = [2, 1, 2, 3, 4, 5];
+        params.allow_host_local_access = true; // isolated test worker only
+        let (mut tx, input) = mpsc::channel(8);
+        let (output, rx) = sync_mpsc::sync_channel(8);
+        let stats = Arc::new(Drops::default());
+        let drops = stats.clone();
+        let task = thread::spawn(move || worker(drops, params, input, output));
+        let timeout = Duration::from_secs(3);
+        tx.try_send(segment(port, 100, 0, 2, &[])).unwrap();
+        let reply = rx.recv_timeout(timeout).unwrap();
+        let eth = &reply[HEADER..];
+        assert_eq!(Packet::parse(eth, false), Some(Packet::Tcp(port, 0x12, 0)));
+        assert_eq!(checksum(&eth[14..34], 0), 0);
+        assert_eq!(tcp_checksum(&eth[14..34], &eth[34..]), 0);
+        assert_eq!(stats.limited_mss.load(Ordering::Relaxed), 1);
+        assert_eq!(&eth[42..46], &101u32.to_be_bytes());
+        let ack = u32::from_be_bytes(eth[38..42].try_into().unwrap()).wrapping_add(1);
+        tx.try_send(segment(port, 101, ack, 0x10, &[])).unwrap();
+        tx.try_send(segment(port, 101, ack, 0x18, b"hello"))
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut buf = [0; 5];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        tx.close_channel();
+        task.join().unwrap();
+        assert_eq!(stats.rejected.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn dhcp_discover_gets_an_offer() {

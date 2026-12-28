@@ -14,6 +14,7 @@ mod xnu;
 use super::{
     Board, Boot, Cache, PAGE, Target, Vp,
     board::{BDIF, RESET, ROM_SIZE},
+    mmu::Mmu,
 };
 use crate::Report;
 use anyhow::{Context, Result, bail, ensure};
@@ -28,6 +29,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+use virt_support_gic::Distributor;
 
 pub(super) use xnu::{RestoreWatch, booted, waiting_for_host};
 pub use xnu::{cold_boot, xnu};
@@ -49,6 +51,7 @@ const REGION: &str = "D/A";
 const MODEL_NUMBER: &str = "VM0001";
 const POWER_PRESS: Duration = Duration::from_millis(150);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+const MASKED_TRIAL_GRACE: Duration = Duration::from_secs(2);
 const AUX_NVRAM_OFFSET: u64 = 10 << 20;
 const CHRP_BANK_BYTES: usize = 512 << 10;
 const CHRP_COMMON_END: usize = 384 << 10;
@@ -147,6 +150,7 @@ pub(super) struct Devices {
     capture: Option<capture::Capture>,
     stop: Arc<AtomicBool>,
     shutdown_started: Option<Instant>,
+    power_pressed_at: Option<Instant>,
     power_released: bool,
     pub(super) host_stop: bool,
     pub(super) reference_boot: bool,
@@ -276,12 +280,17 @@ impl Devices {
             capture.observe(self.board, ram, x0, self.xnu_userspace);
         }
     }
+    pub(super) fn observe_kernel_entry(&mut self, ram: &GuestMemory, mmu: &Mmu, registers: &[u64]) {
+        if let Some(capture) = &mut self.capture {
+            capture.kernel_entry(ram, mmu, registers);
+        }
+    }
 
     pub(super) fn finish_diagnostics(&mut self, ram: &GuestMemory) {
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, true);
             eprintln!(
-                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_channels=0",
+                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_backend=headless",
                 capture.count(),
                 self.platform.gfx_accesses,
                 self.platform.surface_accesses
@@ -312,47 +321,73 @@ impl Devices {
         self.stop.load(Ordering::Acquire)
     }
 
+    pub(super) fn pace_tcp(&self) -> bool {
+        self.platform.bus.as_ref().is_some_and(pci::Bus::pace_tcp)
+    }
+
+    fn update_power_pulse(&mut self, dist: &Distributor, armed: bool, expired: bool) -> bool {
+        // Do not lose the edge before the guest unmasks the input.
+        if let Some(press) = self.power_pressed_at {
+            if !self.power_released && (expired || press.elapsed() >= POWER_PRESS) {
+                self.platform.power(false, dist);
+                self.power_released = true;
+                return true;
+            }
+        } else if armed && !expired {
+            self.platform.power(true, dist);
+            self.power_pressed_at = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
     pub(super) fn service_boot(
         &mut self,
         ram: &GuestMemory,
         cache: &mut Cache,
         dist: &virt_support_gic::Distributor,
     ) -> Result<bool> {
-        if self.shutdown_requested() {
-            if let Some(start) = self.shutdown_started {
-                if !self.power_released && start.elapsed() >= POWER_PRESS {
-                    self.platform.power(false, dist);
-                    self.power_released = true;
-                }
-
-                if start.elapsed() >= SHUTDOWN_GRACE {
-                    self.host_stop = true;
-                    return Ok(false);
-                }
-            } else {
+        let transition = if self.shutdown_requested() {
+            let armed = self.platform.power_armed();
+            let start = *self.shutdown_started.get_or_insert_with(|| {
                 eprintln!(
-                    "VMApple | shutdown request received, power key pulse={}ms grace={}s",
+                    "VMApple | shutdown request received, power key armed={armed} pulse={}ms grace={}s",
                     POWER_PRESS.as_millis(),
                     SHUTDOWN_GRACE.as_secs()
                 );
-                self.platform.power(true, dist);
-                self.shutdown_started = Some(Instant::now());
+                Instant::now()
+            });
+            let expired = start.elapsed() >= SHUTDOWN_GRACE;
+            let transition = self.update_power_pulse(dist, armed, expired);
+
+            // Only a disposable trial may shorten the grace for a masked GPIO.
+            let pulse_sent = self.power_pressed_at.is_some();
+            let masked_trial = self.trial && !pulse_sent && start.elapsed() >= MASKED_TRIAL_GRACE;
+            if expired || masked_trial {
+                eprintln!(
+                    "VMApple | shutdown grace ended armed={armed} pulse_sent={pulse_sent} masked_trial={masked_trial}"
+                );
+                self.host_stop = true;
+                return Ok(false);
             }
-        }
+            transition
+        } else {
+            false
+        };
 
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, false);
         }
 
         let Some(bus) = &mut self.platform.bus else {
-            return Ok(false);
+            return Ok(transition);
         };
         let mut dma = queue::Dma {
             board: self.board,
             ram,
             cache,
         };
-        bus.poll_net(&mut dma, dist)
+        Ok(bus.poll_net(&mut dma, dist)? || transition)
     }
 
     pub(super) fn service_restore(
@@ -422,6 +457,7 @@ impl Devices {
             capture: None,
             stop: Arc::default(),
             shutdown_started: None,
+            power_pressed_at: None,
             power_released: false,
             host_stop: false,
             reference_boot: false,
@@ -1172,6 +1208,36 @@ mod tests {
 
         dev.shutdown_started = Some(Instant::now() - SHUTDOWN_GRACE - Duration::from_secs(1));
         dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
-        assert!(dev.host_stop && dev.power_released);
+        assert!(dev.host_stop && dev.power_pressed_at.is_none());
+    }
+
+    #[test]
+    fn late_gpio_enable_gets_one_complete_pulse() {
+        let mut dev = Devices::new(1 << 20, 7, false);
+        let mut vp = Vp::for_test(RESET, 0);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        dev.stop.store(true, Ordering::Release);
+        dev.shutdown_started = Some(Instant::now() - Duration::from_secs(3));
+        assert!(!dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(!dev.host_stop && dev.power_pressed_at.is_none());
+        dev.platform.enable_power_button();
+        assert!(dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(dev.power_pressed_at.is_some() && !dev.power_released);
+        dev.power_pressed_at = Some(Instant::now() - POWER_PRESS);
+        assert!(dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(!dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(dev.power_released && !dev.host_stop);
+    }
+
+    #[test]
+    fn masked_trial_does_not_wait_for_an_undeliverable_interrupt() {
+        let mut dev = Devices::new(1 << 20, 7, false);
+        let mut vp = Vp::for_test(RESET, 0);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        dev.trial = true;
+        dev.stop.store(true, Ordering::Release);
+        dev.shutdown_started = Some(Instant::now() - Duration::from_secs(3));
+        dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
+        assert!(dev.host_stop && dev.power_pressed_at.is_none());
     }
 }

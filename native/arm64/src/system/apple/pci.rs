@@ -126,6 +126,13 @@ impl Bus {
         Ok(false)
     }
 
+    pub fn pace_tcp(&self) -> bool {
+        self.functions[AUXILIARY_INDEX]
+            .net
+            .as_ref()
+            .is_some_and(Net::pace_tcp)
+    }
+
     pub fn report_net(&self) {
         let function = &self.functions[AUXILIARY_INDEX];
         if let Some(net) = &function.net {

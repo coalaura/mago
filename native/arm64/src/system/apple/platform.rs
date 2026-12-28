@@ -13,6 +13,9 @@ const RTC: u64 = 0x2005_0000;
 const POWER: u8 = 1 << 3;
 const GPIO_IRQ: u32 = 32 + 5;
 const GPIO: u64 = 0x2006_0000;
+const GPIO_ID_START: usize = 0xfe0;
+const GPIO_ID_END: usize = 0xffc;
+const PL061_ID: [u64; 8] = [0x61, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 const GFX: u64 = 0x3020_0000;
 const IOSFC: u64 = 0x3021_0000;
 const AES: u64 = 0x3022_0000;
@@ -105,6 +108,15 @@ impl Platform {
         }
     }
 
+    pub fn power_armed(&self) -> bool {
+        self.gpio[0] & POWER == 0 && self.gpio[4] & POWER != 0
+    }
+
+    #[cfg(test)]
+    pub fn enable_power_button(&mut self) {
+        self.access(GPIO + 0x410, &mut [POWER], false).unwrap();
+    }
+
     fn power_irq(&self) -> bool {
         self.gpio[4] & POWER != 0 && self.power_raw()
     }
@@ -192,6 +204,9 @@ impl Platform {
                 *reg
             }
             (AVP_RTC, 0x40, 4, true) => 0xf001,
+            (GPIO, GPIO_ID_START..=GPIO_ID_END, 1 | 4, true) if off.is_multiple_of(4) => {
+                PL061_ID[(off - GPIO_ID_START) / 4]
+            }
             (GPIO, 0..=0x3fc, 1 | 4, _) => {
                 if self.power_pressed && off & (4 * POWER as usize) != 0 {
                     POWER.into()

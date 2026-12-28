@@ -1,7 +1,8 @@
-//! iBoot owns the installed-boot memory layout. Observe x0 at the kernel
-//! handoff, never guess a framebuffer address from the restore ramdisk layout.
+//! iBoot owns the installed-boot memory layout. Find the framebuffer through
+//! the boot args at kernel handoff or the first return to userspace.
 
 use super::Board;
+use crate::system::mmu::{Access, Mmu};
 use anyhow::Result;
 use guestmem::GuestMemory;
 use std::{
@@ -15,8 +16,11 @@ const MAX_FRAME_BYTES: usize = 32 << 20;
 const MAX_SAMPLES: usize = 32;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const BOOT_ARGS_BYTES: usize = 112;
+const BOOT_ARGS_ALIGN: usize = 8;
+const SCAN_CHUNK_BYTES: usize = 256 << 10;
+const SCAN_HEADER_LIMIT: usize = 1_000_000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Video {
     offset: u64,
     stride: usize,
@@ -92,6 +96,7 @@ pub(super) struct Capture {
     video: Option<Video>,
     finished_probe: bool,
     last_x0: u64,
+    kernel_seen: bool,
     candidate: Option<u64>,
     next: Instant,
     last: Vec<u8>,
@@ -107,12 +112,54 @@ impl Capture {
             video: None,
             finished_probe: false,
             last_x0: 0,
+            kernel_seen: false,
             candidate: None,
             next: Instant::now(),
             last: Vec::new(),
             count: 0,
             failed: false,
         }
+    }
+
+    // A linked block may have consumed x0 before the first high-VA dispatch.
+    // Probe saved argument registers once, using the guest's current mapping.
+    pub fn kernel_entry(&mut self, ram: &GuestMemory, mmu: &Mmu, registers: &[u64]) {
+        if self.kernel_seen || self.finished_probe {
+            return;
+        }
+        self.kernel_seen = true;
+        let mut mapped_registers = 0;
+        // The frame stores SP after x0 through x30.
+        for &address in registers.iter().take(31) {
+            if address == 0 || !address.is_multiple_of(BOOT_ARGS_ALIGN as u64) {
+                continue;
+            }
+            let physical_address = if address >> 48 == 0xffff {
+                let Ok(physical_address) = mmu.walk(ram, address, false, Access::Read) else {
+                    continue;
+                };
+                physical_address
+            } else {
+                address
+            };
+            let Some(offset) = mmu.board.ram(physical_address, BOOT_ARGS_BYTES) else {
+                continue;
+            };
+            mapped_registers += 1;
+            if let Some((args, root)) = descriptor(mmu.board, ram, offset)
+                && plausible_tree(ram, root)
+            {
+                self.candidate = Some(offset);
+                if Video::parse(mmu.board, &args).is_some() {
+                    self.handoff(mmu.board, ram, offset);
+                    break;
+                }
+            }
+        }
+        eprintln!(
+            "VMApple | boot_args kernel entry mapped_registers={mapped_registers} candidate={}",
+            self.candidate.is_some()
+        );
     }
 
     pub fn observe(&mut self, board: Board, ram: &GuestMemory, x0: u64, userspace: bool) {
@@ -122,10 +169,16 @@ impl Capture {
         if userspace {
             self.finished_probe = true;
             // Re-read in case iBoot filled the Video fields in place.
-            let offset = self
-                .candidate
-                .filter(|&offset| descriptor(board, ram, offset).is_some())
-                .or_else(|| find_descriptor(board, ram));
+            let saved = self.candidate.filter(|&offset| {
+                descriptor(board, ram, offset).is_some_and(|(_, root)| plausible_tree(ram, root))
+            });
+            let offset = saved
+                .filter(|&offset| {
+                    descriptor(board, ram, offset)
+                        .is_some_and(|(args, _)| Video::parse(board, &args).is_some())
+                })
+                .or_else(|| find_descriptor(board, ram))
+                .or(saved);
             if let Some(offset) = offset {
                 self.handoff(board, ram, offset);
             } else {
@@ -141,7 +194,8 @@ impl Capture {
         }
         self.last_x0 = x0;
         if let Some(offset) = board.ram(x0, BOOT_ARGS_BYTES)
-            && let Some((args, _)) = descriptor(board, ram, offset)
+            && let Some((args, root)) = descriptor(board, ram, offset)
+            && plausible_tree(ram, root)
         {
             self.candidate = Some(offset);
             if Video::parse(board, &args).is_some() {
@@ -167,9 +221,9 @@ impl Capture {
             eprintln!(
                 "VMApple | boot_args source={} ramdisk={} root_dmg={} recovery_arg={} restore_arg={}",
                 if self.candidate == Some(offset) {
-                    "x0"
+                    "register"
                 } else {
-                    "page scan"
+                    "RAM scan"
                 },
                 flag(b"rd=md"),
                 flag(b"root-dmg=") || flag(b"rp=file://"),
@@ -253,7 +307,11 @@ impl Capture {
     }
 }
 
-fn descriptor(board: Board, ram: &GuestMemory, offset: u64) -> Option<([u8; BOOT_ARGS_BYTES], u64)> {
+fn descriptor(
+    board: Board,
+    ram: &GuestMemory,
+    offset: u64,
+) -> Option<([u8; BOOT_ARGS_BYTES], u64)> {
     let mut args = [0; BOOT_ARGS_BYTES];
     ram.read_at(offset, &mut args).ok()?;
     let physical_base = word(&args, 16);
@@ -267,7 +325,7 @@ fn descriptor(board: Board, ram: &GuestMemory, offset: u64) -> Option<([u8; BOOT
         || !physical_base.is_multiple_of(4096)
         || size == 0
         || board.ram(physical_base, size as usize).is_none()
-        || board.ram(word(&args, 32), 1).is_none()
+        || board.ram(word(&args, 32), 0).is_none()
         || !(8..=16 << 20).contains(&tree_size)
     {
         return None;
@@ -282,33 +340,66 @@ fn descriptor(board: Board, ram: &GuestMemory, offset: u64) -> Option<([u8; BOOT
     Some((args, tree_offset))
 }
 
-// A linked translation can cross kernel entry without a dispatch at x0.
-// Once at XNU's first EL0 return, check page boundaries for a unique ABI
-// descriptor with a plausible flattened Apple device tree. Never scan for pixels.
-fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
-    let mut found = None;
-    for offset in (0..board.size.saturating_sub(BOOT_ARGS_BYTES)).step_by(4096) {
-        let offset = offset as u64;
-        if !matches!(
-            ram.read_plain::<u32>(offset),
-            Ok(0x10001 | 0x10002 | 0x20001 | 0x20002)
-        ) {
-            continue;
-        }
-        let Some((_, root)) = descriptor(board, ram, offset) else {
-            continue;
-        };
+fn plausible_tree(ram: &GuestMemory, root: u64) -> bool {
+    matches!(ram.read_plain::<u32>(root), Ok(1..=4096))
+        && matches!(ram.read_plain::<u32>(root + 4), Ok(1..=4096))
+}
 
-        if !matches!(ram.read_plain::<u32>(root), Ok(1..=4096))
-            || !matches!(ram.read_plain::<u32>(root + 4), Ok(1..=4096))
-        {
-            continue;
-        }
-        if found.replace(offset).is_some() {
-            return None;
+// boot_args is naturally aligned, not necessarily page aligned. Scan chunks
+// once, at the first return to userspace. Reject conflicting video descriptors.
+// Only look for ABI headers, never pixel patterns.
+fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
+    let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
+    let mut found = None;
+    let mut video = None;
+    let mut valid = 0;
+    let mut candidates = 0;
+    let mut tree_rejected = 0;
+    let mut conflicting = false;
+    let last_offset = board.size.checked_sub(BOOT_ARGS_BYTES)?;
+    for base in (0..=last_offset).step_by(chunk.len()) {
+        let bytes = chunk.len().min(board.size - base);
+        ram.read_at(base as u64, &mut chunk[..bytes]).ok()?;
+        for (index, header) in chunk[..bytes].chunks_exact(BOOT_ARGS_ALIGN).enumerate() {
+            if !matches!(header[..4], [1 | 2, 0, 1 | 2, 0]) {
+                continue;
+            }
+            let offset = base + index * BOOT_ARGS_ALIGN;
+            if offset > last_offset {
+                break;
+            }
+            candidates += 1;
+            if candidates > SCAN_HEADER_LIMIT {
+                eprintln!("VMApple | boot_args scan header limit exceeded");
+                return None;
+            }
+            let offset = offset as u64;
+            let Some((args, root)) = descriptor(board, ram, offset) else {
+                continue;
+            };
+            if !plausible_tree(ram, root) {
+                tree_rejected += 1;
+                continue;
+            }
+            valid += 1;
+            found = Some(offset);
+            if let Some(parsed) = Video::parse(board, &args) {
+                if video.is_some_and(|(_, previous)| previous != parsed) {
+                    conflicting = true;
+                }
+                video = Some((offset, parsed));
+            }
         }
     }
-    found
+    eprintln!(
+        "VMApple | boot_args scan headers={candidates} tree_rejected={tree_rejected} validated={valid} video={} conflict={conflicting}",
+        video.is_some()
+    );
+    match video {
+        Some((offset, _)) if !conflicting => Some(offset),
+        None if valid == 1 => found,
+        _ => None,
+    }
 }
 
 fn word(args: &[u8; BOOT_ARGS_BYTES], start: usize) -> u64 {
@@ -367,6 +458,16 @@ mod tests {
         ram.write_plain(0x4004, &3u32).unwrap();
         let mut partial = args;
         partial[40..48].fill(0);
+        ram.write_at(4088, &args).unwrap();
+        assert_eq!(find_descriptor(board, &ram), Some(4088));
+        let mut saved = Capture::new(PathBuf::new(), 1);
+        let mmu = Mmu {
+            board,
+            ..Default::default()
+        };
+        saved.kernel_entry(&ram, &mmu, &[0, 0, board.base + 4088]);
+        assert_eq!(saved.video.unwrap().offset, 32768);
+        ram.write_at(4088, &[0; BOOT_ARGS_BYTES]).unwrap();
         ram.write_at(4096, &partial).unwrap();
         let mut probe = Capture::new(PathBuf::new(), 1);
         probe.observe(board, &ram, board.base + 4096, false);
@@ -377,7 +478,11 @@ mod tests {
         assert_eq!(probe.video.unwrap().offset, 32768);
         assert_eq!(find_descriptor(board, &ram), Some(4096));
         ram.write_at(8192, &args).unwrap();
+        assert_eq!(find_descriptor(board, &ram), Some(8192));
+        ram.write_plain(8192 + 40, &(board.base + 40960)).unwrap();
         assert_eq!(find_descriptor(board, &ram), None);
+        ram.write_at(8192, &partial).unwrap();
+        assert_eq!(find_descriptor(board, &ram), Some(4096));
         let mut mapped = args;
         mapped[40..48].copy_from_slice(&0xfffffe0000008000u64.to_le_bytes());
         assert_eq!(Video::parse(board, &mapped).unwrap().offset, 32768);

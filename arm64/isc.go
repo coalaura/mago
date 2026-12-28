@@ -18,6 +18,8 @@ const (
 	apfsGUID           = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 	recoveryGUID       = "52637672-7900-11AA-AA11-00306543ECAC"
 	iscChecksumModulus = uint64(0xffffffff)
+	apfsRoleRecovery   = 4
+	apfsRolePreboot    = 16
 
 	// Byte offsets from the start of nx_superblock_t, including obj_phys_t.
 	nxDescBlocks = 0x68
@@ -26,8 +28,7 @@ const (
 	nxFSOIDs     = 0xb8
 )
 
-// iscReader reads unencrypted iSCPreboot metadata without mounting the volume
-// or reading policy file contents.
+// iscReader inspects APFS boot volumes without mounting them or reading policy file contents.
 type iscReader struct {
 	disk              io.ReaderAt
 	base, blocks, xid uint64
@@ -48,11 +49,11 @@ type bootPartition struct {
 }
 
 var apfsRoleNames = map[uint16]string{
-	1:   "System",
-	4:   "Recovery",
-	16:  "Preboot",
-	64:  "Data",
-	192: "Update",
+	1:                "System",
+	apfsRoleRecovery: "Recovery",
+	apfsRolePreboot:  "Preboot",
+	64:               "Data",
+	192:              "Update",
 }
 
 func (partition bootPartition) reader(disk io.ReaderAt) *iscReader {
@@ -289,7 +290,7 @@ func (reader *iscReader) objectMap(block uint64) (iscMap, error) {
 	return objects, err
 }
 
-func (reader *iscReader) directory(volume []byte) (iscDirectory, error) {
+func (reader *iscReader) directory(volume []byte, files *prebootFiles) (iscDirectory, error) {
 	objects, err := reader.objectMap(le.Uint64(volume[128:]))
 	if err != nil {
 		return nil, err
@@ -307,6 +308,10 @@ func (reader *iscReader) directory(volume []byte) (iscDirectory, error) {
 	err = reader.walk(le.Uint64(volume[136:]), objects, func(key, value []byte) error {
 		header := le.Uint64(key)
 		if header>>60 != 9 {
+			if files != nil {
+				return files.collect(header, key, value)
+			}
+
 			return nil
 		}
 
@@ -340,7 +345,12 @@ func (reader *iscReader) directory(volume []byte) (iscDirectory, error) {
 			return errors.New("ambiguous iSC directory entry")
 		}
 
-		dirs[parent][name] = le.Uint64(value)
+		id := le.Uint64(value)
+		if id == 0 {
+			return errors.New("invalid APFS directory entry ID")
+		}
+
+		dirs[parent][name] = id
 
 		return nil
 	})
@@ -397,6 +407,10 @@ func (dirs iscDirectory) report(group string, w io.Writer) error {
 		}
 
 		fmt.Fprintf(w, "group=%s selected=%t directory=%t LocalPolicy=%t img4=%d recovery.img4=%d other=%d\n", directory, directory == group, id != 0, policy != 0, normal, recovery, other)
+
+		if directory == group && normal == 0 {
+			fmt.Fprintln(w, "VMApple | no normal LocalPolicy entry for selected group. Boot slot repair and NVRAM migration do not provision one.")
+		}
 	}
 
 	if group == "" {
@@ -420,6 +434,8 @@ func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool)
 	if err != nil {
 		return fmt.Errorf("container object map: %w", err)
 	}
+
+	var inventoryErr error
 
 	for index := range 100 {
 		oid := le.Uint64(checkpoint[nxFSOIDs+8*index:])
@@ -447,9 +463,23 @@ func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool)
 			// apfs_superblock_t: volume UUID, group ID, file and snapshot counts.
 			volumeID := guid(volume[240:256], false)
 			groupID := guid(volume[1008:1024], false)
-			files := le.Uint64(volume[184:])
+			fileCount := le.Uint64(volume[184:])
 			snapshots := le.Uint64(volume[216:])
-			fmt.Fprintf(w, "APFS volume oid=%#x role=%#x (%s) uuid=%s group=%s selected_group=%t files=%d snapshots=%d\n", oid, role, apfsRoleNames[role], volumeID, groupID, groupID == group, files, snapshots)
+			fmt.Fprintf(w, "APFS volume oid=%#x role=%#x (%s) uuid=%s group=%s selected_group=%t files=%d snapshots=%d\n", oid, role, apfsRoleNames[role], volumeID, groupID, groupID == group, fileCount, snapshots)
+
+			if role == apfsRolePreboot || role == apfsRoleRecovery {
+				label := apfsRoleNames[role]
+				files := newPrebootFiles()
+
+				dirs, err := reader.directory(volume, files)
+				if err != nil {
+					inventoryErr = errors.Join(inventoryErr, fmt.Errorf("%s directory tree: %w", label, err))
+
+					continue
+				}
+
+				files.report(reader, dirs, group, label, w)
+			}
 
 			continue
 		}
@@ -459,11 +489,11 @@ func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool)
 		nameBytes, _, _ := bytes.Cut(volume[704:960], []byte{0})
 		name := string(nameBytes)
 
-		if role != 0x10 || (!strings.EqualFold(name, "iSCPreboot") && !strings.EqualFold(name, "Preboot")) {
+		if role != apfsRolePreboot || (!strings.EqualFold(name, "iSCPreboot") && !strings.EqualFold(name, "Preboot")) {
 			continue
 		}
 
-		dirs, err := reader.directory(volume)
+		dirs, err := reader.directory(volume, nil)
 		if err != nil {
 			return fmt.Errorf("iSCPreboot directory tree: %w", err)
 		}
@@ -472,7 +502,7 @@ func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool)
 	}
 
 	if !inspectPreboot {
-		return nil
+		return inventoryErr
 	}
 
 	return errors.New("no iSCPreboot volume located")
@@ -495,7 +525,10 @@ func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) e
 		return err
 	}
 
-	var isc *iscReader
+	var (
+		isc          *iscReader
+		inventoryErr error
+	)
 
 	for _, partition := range partitions {
 		reader := partition.reader(disk)
@@ -510,6 +543,7 @@ func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) e
 
 		err = reader.volumes(group, w, false)
 		if err != nil {
+			inventoryErr = errors.Join(inventoryErr, fmt.Errorf("%s inventory: %w", partition.kind, err))
 			fmt.Fprintf(w, "Inventory incomplete for %s: %v\n", partition.kind, err)
 		}
 	}
@@ -520,7 +554,7 @@ func inspectISCReader(disk io.ReaderAt, size int64, group string, w io.Writer) e
 
 	fmt.Fprintf(w, "iSC read-only base=%#x blocks=%d\n", isc.base, isc.blocks)
 
-	return isc.volumes(group, w, true)
+	return errors.Join(inventoryErr, isc.volumes(group, w, true))
 }
 
 func bootPartitions(disk io.ReaderAt, size int64) ([]bootPartition, error) {

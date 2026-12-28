@@ -22,7 +22,7 @@ type Options struct {
 	Firmware, Restore, Boot                string
 	Kernel, Initrd                         string
 	Install, Watch, RepairBoot, InspectISC bool
-	NVRAMFrom                              string
+	NVRAMFrom, RestoreLog                  string
 	BootTimeout                            time.Duration
 	Network, TryMacOS                      bool
 	CaptureDir                             string
@@ -67,7 +67,16 @@ func Run(ctx context.Context, opts Options) error {
 				fmt.Printf("NVRAM preview failed: %v\n", previewErr)
 			}
 
-			return errors.Join(previewErr, inspectISC(machine.dir, volumeGroup(info.volume), os.Stdout))
+			group := volumeGroup(info.volume)
+			inventoryErr := inspectISC(machine.dir, group, os.Stdout)
+
+			var logErr error
+
+			if opts.RestoreLog != "" {
+				logErr = inspectRestoreLog(opts.RestoreLog, group, os.Stdout)
+			}
+
+			return errors.Join(previewErr, inventoryErr, logErr)
 		}
 
 		return bootRestoredMachine(ctx, self, machine.dir, opts, nil)
@@ -360,9 +369,17 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 	}
 
 	if opts.NVRAMFrom != "" || fresh != nil || opts.RepairBoot {
-		_, err = prepareNVRAM(dir, opts.NVRAMFrom, false)
+		info, err := prepareNVRAM(dir, opts.NVRAMFrom, false)
 		if err != nil {
 			return fmt.Errorf("preparing NVRAM: %w", err)
+		}
+
+		if fresh != nil {
+			// The restore checkpoint can succeed even when policy generation was skipped.
+			inventoryErr := inspectISC(dir, volumeGroup(info.volume), os.Stderr)
+			if inventoryErr != nil {
+				fmt.Fprintf(os.Stderr, "VMApple | post-restore inventory incomplete: %v\n", inventoryErr)
+			}
 		}
 	}
 
