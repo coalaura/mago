@@ -605,6 +605,21 @@ mod tests {
     }
 
     #[test]
+    fn assist_executes_sb_after_dit_without_mutating_user_state() {
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.state(0x60000000);
+        for word in [0xd503415f, 0xd50330ff, 0xd503229f, 0xd5033a3f] {
+            assert!(!vp.assist(word, &ram, &NoDevices, &mut || {}).unwrap());
+        }
+        assert_eq!(vp.frame.user_sb_count, 1);
+        assert_eq!(vp.frame.pc, BASE + 16);
+        assert_eq!(vp.nzcv(), 0x60000000);
+        assert_eq!(vp.pstate, crate::system::DIT);
+        assert!(vp.assist(0xd50331ff, &ram, &NoDevices, &mut || {}).is_err());
+    }
+
+    #[test]
     fn post_index_structure_memory() {
         let ram = GuestMemory::allocate(SIZE);
         let mut vp = Vp::for_test(BASE, 0);

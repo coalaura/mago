@@ -31,6 +31,8 @@ pub struct Frame {
     pub ram_base: u64,
     // Maximum remaining budget on a taken internal branch during a probe.
     pub side_exit_remaining: u64,
+    // Executed EL0 SB instructions, including those in linked blocks.
+    pub user_sb_count: u64,
 }
 
 pub const QUANTUM: u64 = 32_768;

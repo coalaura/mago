@@ -2,6 +2,7 @@
 //! host pointers. OpenVMM owns the RAM, PL011, GIC and device lifecycle.
 mod apple;
 mod atomic;
+mod barrier;
 mod board;
 mod bti;
 mod cache;
@@ -21,6 +22,7 @@ mod userspace;
 use crate::Report;
 use crate::jit::Frame;
 use anyhow::{Context, Result, bail, ensure};
+use barrier::Barrier;
 use board::Board;
 use cache::{Cache, Stop};
 use guestmem::GuestMemory;
@@ -66,10 +68,6 @@ fn is_vector(word: u32) -> bool {
 
 fn uses_fp(word: u32) -> bool {
     is_vector(word) || word & 0x0e000000 == 0x0c000000 || word & 0xffdfffc0 == 0xd51b4400
-}
-
-fn is_barrier(word: u32) -> bool {
-    matches!(word & 0xfffff0ff, 0xd503309f | 0xd50330bf) || word == 0xd5033fdf
 }
 
 enum Target {
@@ -737,7 +735,7 @@ impl Vp {
                 }
 
                 if let Some(trace) = &self.userspace_trace {
-                    trace.progress();
+                    trace.progress(&self.frame);
                 }
 
                 progress = Instant::now();
@@ -958,8 +956,9 @@ impl Vp {
             }
             WFI => self.wait(poll)?,
             _ if w & 0xfffff0ff == 0xd503305f => self.frame.exclusive_size = 0,
-            _ if is_barrier(w) => {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            _ if let Some(barrier) = Barrier::decode(w) => {
+                let user = self.user();
+                barrier.execute(&mut self.frame, user);
             }
             _ if w & 0xfffff01f == 0xd503201f => {} // architectural hints
             _ if w & 0xfff80000 == 0xd5080000 => return self.sys(w, ram).map(|()| false),
@@ -1008,13 +1007,14 @@ mod tests {
     }
 
     #[test]
-    fn dispatches_dit_from_el0() {
+    fn dispatches_dit_and_sb_from_el0() {
         let ram = GuestMemory::allocate(SIZE);
         let code = [
             0xd5184020u32, // MSR ELR_EL1, X0
             0xd518401f,    // MSR SPSR_EL1, XZR
             0xd69f03e0,    // ERET
             0xd503415f,    // MSR DIT, #1
+            0xd50330ff,    // SB
             0xd53b42a1,    // MRS X1, DIT
             0xd503405f,    // MSR DIT, #0
             0xd53b42a2,    // MRS X2, DIT
@@ -1037,7 +1037,7 @@ mod tests {
         .unwrap();
         let text = format!("{err:#}");
 
-        assert!(text.contains("PC=0x000000004000001c EL0"), "{text}");
+        assert!(text.contains("PC=0x0000000040000020 EL0"), "{text}");
         assert!(text.contains("registers [4000000c, 1000000, 0,"), "{text}");
     }
 

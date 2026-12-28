@@ -5,7 +5,7 @@ mod atomic;
 mod neon;
 mod pointer;
 
-use super::{Access, Board, Fault, Mmu, PAGE};
+use super::{Access, Barrier, Board, Fault, Mmu, PAGE};
 use crate::decode::{Instruction, Memory, Op, Operand, SP, Test, decode, zero};
 use crate::emit::Allocation;
 use crate::jit::{Frame, branch, executable};
@@ -50,6 +50,7 @@ const SIDE_EXIT_REMAINING: i32 = offset_of!(Frame, side_exit_remaining) as i32;
 const FP_ENABLED: i32 = offset_of!(Frame, fp_enabled) as i32;
 const ZVA_ENABLED: i32 = offset_of!(Frame, zva_enabled) as i32;
 const USER: i32 = offset_of!(Frame, user) as i32;
+const USER_SB_COUNT: i32 = offset_of!(Frame, user_sb_count) as i32;
 const TPIDR_EL1: i32 = offset_of!(Frame, tpidr_el1) as i32;
 const TPIDR_EL0: i32 = offset_of!(Frame, tpidr_el0) as i32;
 const TPIDRRO_EL0: i32 = offset_of!(Frame, tpidrro_el0) as i32;
@@ -560,7 +561,7 @@ enum Lowered {
     LongMultiply,
     ZeroLine,
     ConditionalCompare,
-    Fence,
+    Fence(Barrier),
     Strip,
 }
 
@@ -1171,8 +1172,8 @@ fn lower(raw: u32, pc: u64, bti: bool) -> Option<Lowered> {
     }
     // Same sequentially consistent host fence as the assist. Changes to
     // translation, permissions and code bytes still terminate execution.
-    if super::is_barrier(raw) {
-        return Some(Lowered::Fence);
+    if let Some(barrier) = Barrier::decode(raw) {
+        return Some(Lowered::Fence(barrier));
     }
     if let Some(op) = atomic::decode(raw) {
         return Some(Lowered::Atomic(op));
@@ -1606,7 +1607,7 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
             | Lowered::LongMultiply
             | Lowered::ThreadId(_)
             | Lowered::ConditionalCompare
-            | Lowered::Fence
+            | Lowered::Fence(_)
             | Lowered::Strip => {}
         }
 
@@ -1723,8 +1724,17 @@ fn compile(ram: &GuestMemory, start: u64, offset: u64, bti: bool, limit: u64) ->
                 op.emit(&mut a, &regs, raw, fault)?;
                 continue;
             }
-            Lowered::Fence => {
+            Lowered::Fence(barrier) => {
+                // Cached blocks can run at either exception level.
+                if barrier == Barrier::Sb {
+                    a.movzx(eax, byte_ptr(rcx + USER))?;
+                    a.add(qword_ptr(rcx + USER_SB_COUNT), rax)?;
+                }
+
                 a.mfence()?;
+                if barrier != Barrier::Memory {
+                    a.lfence()?;
+                }
                 continue;
             }
             Lowered::ReverseBytes => {
@@ -2399,6 +2409,45 @@ mod tests {
                 assert_eq!(slot.tag, EMPTY.tag);
                 assert_eq!(slot.value, 0);
             }
+        }
+    }
+
+    #[test]
+    fn speculation_barriers_preserve_state_and_count_only_user_sb() {
+        let ram = GuestMemory::allocate(SIZE);
+        let mut vp = Vp::for_test(BASE, 0);
+        let words = [
+            0xd50330ffu32,
+            0xd503229f,
+            0xd503309f,
+            0xd503349f,
+            0xd503323f,
+            0xd503363f,
+            0xd5033a3f,
+            0xd5033e3f,
+            0xd50330df,
+            0xd5033f5f,
+        ];
+        for (index, word) in words.iter().enumerate() {
+            ram.write_plain(index as u64 * 4, word).unwrap();
+        }
+
+        vp.frame.x[0] = 123;
+        vp.frame.nzcv = [1, 0, 1, 0];
+        vp.frame.exclusive_size = 8;
+
+        for (user, expected_count) in [(true, 1), (false, 1), (true, 2)] {
+            vp.frame.pc = BASE;
+            let stop = vp
+                .cache
+                .run(&mut vp.frame, &vp.mmu, &ram, user, 12)
+                .unwrap();
+            assert!(matches!(stop, Stop::Assist(0xd5033f5f)));
+            assert_eq!((vp.frame.pc, vp.frame.remaining), (BASE + 36, 2));
+            assert_eq!(vp.frame.user_sb_count, expected_count);
+            assert_eq!(vp.frame.x[0], 123);
+            assert_eq!(vp.frame.nzcv, [1, 0, 1, 0]);
+            assert_eq!(vp.frame.exclusive_size, 8);
         }
     }
 
