@@ -3,6 +3,7 @@
 use super::{
     IoProfile,
     block::Disk,
+    net::Net,
     queue::{Dma, MAX_QUEUE, Queue},
 };
 use anyhow::{Context, Result, ensure};
@@ -18,7 +19,10 @@ const VERSION_1: u64 = 1 << 32;
 const DRIVER_OK: u8 = 4;
 const FEATURES_OK: u8 = 8;
 const FAILED: u8 = 128;
-const USB_SLOT: usize = 3;
+const AUXILIARY_SLOT: usize = 3;
+const AUXILIARY_INDEX: usize = AUXILIARY_SLOT - 1;
+const NET_MAC: u64 = 1 << 5;
+const NET_STATUS: u64 = 1 << 16;
 
 pub(super) struct Bus {
     functions: [Function; 3],
@@ -66,9 +70,8 @@ impl Bus {
                 return Ok(());
             }
             let slot = (devfn >> 3) as usize;
-            // The USB mux host only exists during restore. Advertising it to
-            // installed XNU starts a restore handshake on a normal boot.
-            if slot == USB_SLOT && !self.restore_usb {
+            // Hide the restore-only USB mux on installed boots unless NAT takes its slot.
+            if slot == AUXILIARY_SLOT && !self.restore_usb && self.functions[AUXILIARY_INDEX].net.is_none() {
                 return Ok(());
             }
             let Some(func) = self.functions.get_mut(slot - 1) else {
@@ -87,6 +90,34 @@ impl Bus {
         };
         self.functions[slot - 1].update_irq(dist, slot);
         Ok(())
+    }
+
+    pub fn enable_nat(&mut self, mac: [u8; 6]) -> Result<()> {
+        ensure!(!self.restore_usb, "cannot replace restore USB");
+        self.functions[AUXILIARY_INDEX].net = Some(Net::new(mac)?);
+        eprintln!("VMApple | VirtIO net enabled, user-mode NAT with DHCP and DNS");
+        Ok(())
+    }
+
+    pub fn poll_net(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
+        let function = &mut self.functions[AUXILIARY_INDEX];
+        if function.ready()
+            && let Some(net) = &mut function.net
+            && net.service(dma, &mut function.queues, false)?
+        {
+            function.pending = true;
+            function.update_irq(dist, AUXILIARY_SLOT);
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    pub fn report_net(&self) {
+        let function = &self.functions[AUXILIARY_INDEX];
+        if let Some(net) = &function.net {
+            net.report(function.ready());
+        }
     }
 
     pub fn boot_disk(&mut self, index: usize) -> Result<&mut Disk> {
@@ -117,8 +148,10 @@ impl Bus {
         match (self.bar_index(pa)?, pa & !BAR_MASK) {
             (0, 0x3000) => Some("MMIO AUX q0"),
             (1, 0x3000) => Some("MMIO root q0"),
-            (2, 0x3000) => Some("MMIO USB q0"),
-            (2, 0x3004) => Some("MMIO USB q1"),
+            (AUXILIARY_INDEX, 0x3000) if self.functions[AUXILIARY_INDEX].net.is_some() => Some("MMIO net RX"),
+            (AUXILIARY_INDEX, 0x3004) if self.functions[AUXILIARY_INDEX].net.is_some() => Some("MMIO net TX"),
+            (AUXILIARY_INDEX, 0x3000) => Some("MMIO USB q0"),
+            (AUXILIARY_INDEX, 0x3004) => Some("MMIO USB q1"),
             _ => None,
         }
     }
@@ -164,17 +197,17 @@ impl Bus {
     }
 
     pub fn poll_restore(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
-        let controller = &mut self.functions[USB_SLOT - 1];
+        let controller = &mut self.functions[AUXILIARY_INDEX];
         if controller.usb.connect()? {
             ensure!(controller.ready(), "USB controller offline");
             controller.service(dma)?;
-            controller.update_irq(dist, USB_SLOT);
+            controller.update_irq(dist, AUXILIARY_SLOT);
         }
         Ok(controller.usb.done)
     }
 
     pub fn finish(&self) -> Result<()> {
-        let usb = &self.functions[USB_SLOT - 1].usb;
+        let usb = &self.functions[AUXILIARY_INDEX].usb;
         ensure!(usb.done, "restore host did not finish");
         self.flush()?;
 
@@ -218,6 +251,7 @@ struct Function {
     disk: Option<Disk>,
     verbose: bool,
     usb: super::usb::Usb,
+    net: Option<Net>,
     service_time: [Duration; 2],
 }
 
@@ -238,6 +272,7 @@ impl Function {
             disk,
             verbose,
             usb: Default::default(),
+            net: None,
             service_time: [Duration::ZERO; 2],
         }
     }
@@ -266,13 +301,18 @@ impl Function {
         b[8..12].copy_from_slice(&(if block { 0x01000001u32 } else { 0x0c03fe01 }).to_le_bytes());
         b[32..40].copy_from_slice(&(self.bar | 4).to_le_bytes());
         b[44..48].copy_from_slice(&(if block { 0x00021af4u32 } else { 0x1a01106b }).to_le_bytes());
+        if self.net.is_some() {
+            b[..4].copy_from_slice(&0x10411af4u32.to_le_bytes());
+            b[8..12].copy_from_slice(&0x02000001u32.to_le_bytes());
+            b[44..48].copy_from_slice(&0x00011af4u32.to_le_bytes());
+        }
         b[52] = 0x40;
         b[60] = self.line;
         b[61] = 1;
         for (start, kind, next, len) in [
             (0x40, 1, 0x50, 56u32),
             (0x50, 3, 0x60, 1),
-            (0x60, 4, 0x70, 96),
+            (0x60, 4, 0x70, if self.net.is_some() { 8 } else { 96 }),
             (0x70, 2, if block { 0x88 } else { 0 }, 8),
         ] {
             b[start..start + 5].copy_from_slice(&[
@@ -302,6 +342,9 @@ impl Function {
     }
 
     fn features(&self) -> u64 {
+        if self.net.is_some() {
+            return VERSION_1 | NET_MAC | NET_STATUS;
+        }
         VERSION_1
             | if self.disk.is_some() {
                 (1 << 2) | (1 << 6) | (1 << 9)
@@ -340,6 +383,11 @@ impl Function {
                     if let Some(disk) = &self.disk {
                         let start = off - 0x2000;
                         data.copy_from_slice(&disk.config[start..start + data.len()]);
+                    } else if let Some(net) = &self.net {
+                        let start = off - 0x2000;
+                        if let Some(bytes) = net.config.get(start..start + data.len()) {
+                            data.copy_from_slice(bytes);
+                        }
                     }
                 }
                 _ => {}
@@ -374,11 +422,17 @@ impl Function {
                     self.status &= !(DRIVER_OK | FEATURES_OK);
                 }
                 if !driver_was_ready && self.status & DRIVER_OK != 0 {
-                    if self.disk.is_none() {
+                    if self.disk.is_none() && self.net.is_none() {
                         self.usb.start();
                     }
                     if self.verbose {
-                        let name = self.disk.as_ref().map_or("USB", |disk| disk.name);
+                        let name = if let Some(disk) = &self.disk {
+                            disk.name
+                        } else if self.net.is_some() {
+                            "net"
+                        } else {
+                            "USB"
+                        };
                         eprintln!("VMApple | {name} driver ready, BAR={:#x}", self.bar);
                     }
                 }
@@ -421,6 +475,10 @@ impl Function {
     }
 
     fn service(&mut self, dma: &mut Dma<'_>) -> Result<()> {
+        if let Some(net) = &mut self.net {
+            self.pending |= net.service(dma, &mut self.queues, true)?;
+            return Ok(());
+        }
         let mut start = self.verbose.then(Instant::now);
 
         if let Some(disk) = &mut self.disk {
@@ -475,7 +533,7 @@ mod tests {
             cache: &mut Cache::default(),
         };
         let vp = crate::system::Vp::for_test(devices.board.base, 0);
-        let address = ECAM + ((USB_SLOT as u64) << 15);
+        let address = ECAM + ((AUXILIARY_SLOT as u64) << 15);
         for restore_usb in [true, false] {
             let mut bus = Bus {
                 functions: std::array::from_fn(|_| Function::new(None, false)),
@@ -490,7 +548,23 @@ mod tests {
             );
             bus.access(&mut dma, &vp.gic.dist, address + 4, &mut [2, 0], false)
                 .unwrap();
-            assert_eq!(bus.functions[USB_SLOT - 1].command & 2 != 0, restore_usb);
+            assert_eq!(
+                bus.functions[AUXILIARY_INDEX].command & 2 != 0,
+                restore_usb
+            );
+            let nat = bus.enable_nat([2, 1, 2, 3, 4, 5]);
+            if restore_usb {
+                assert!(nat.is_err());
+            } else {
+                nat.unwrap();
+                bus.access(&mut dma, &vp.gic.dist, address, &mut id, true)
+                    .unwrap();
+                assert_eq!(u32::from_le_bytes(id), 0x10411af4);
+                assert_eq!(
+                    bus.functions[AUXILIARY_INDEX].features(),
+                    VERSION_1 | (1 << 5) | (1 << 16)
+                );
+            }
         }
     }
 

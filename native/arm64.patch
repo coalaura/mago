@@ -39,7 +39,7 @@
 +
 +[[package]]
  name = "input_core"
-@@ -4795,2 +4825,33 @@
+@@ -4795,2 +4825,35 @@
  [[package]]
 +name = "mago_arm64"
 +version = "0.0.0"
@@ -49,6 +49,7 @@
 + "aes",
 + "anyhow",
 + "chipset_device",
++ "consomme",
 + "fdt",
 + "futures",
 + "getrandom 0.4.2",
@@ -58,6 +59,7 @@
 + "memory_range",
 + "minifb",
 + "pal_async",
++ "png",
 + "serial_core",
 + "serial_pl011",
 + "sparse_mmap",
@@ -73,7 +75,7 @@
 +
 +[[package]]
  name = "mago_gpu"
-@@ -6380,2 +6441,3 @@
+@@ -6380,2 +6443,3 @@
   "embed-resource",
 + "mago_arm64",
   "ms-tcg-tpm-sys",

@@ -22,6 +22,9 @@ type Options struct {
 	Kernel, Initrd                         string
 	Install, Watch, RepairBoot, InspectISC bool
 	NVRAMFrom                              string
+	BootTimeout                            time.Duration
+	Network                                bool
+	CaptureDir                             string
 	Iterations                             int
 	Version                                string
 }
@@ -310,8 +313,18 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 // Enter the ROM in a new OpenVMM process, retaining the machine lock
 // across both stages. No restore media is passed to the second process.
 func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fresh *restoreSession) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
+	timeout := opts.BootTimeout
+
+	if fresh != nil {
+		timeout = 30 * time.Minute
+	}
+
+	if timeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	rom, err := diskFirmware(ctx, dir, opts.Firmware)
 	if err != nil {
@@ -365,14 +378,12 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 	host.PrepareChild(cmd)
 
-	err = cmd.Run()
-
-	contextErr := ctx.Err()
-	if contextErr != nil {
-		err = contextErr
-	}
-
+	err = runColdBoot(ctx, cmd, opts)
 	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+
 		return fmt.Errorf("firmware boot of %s: %w", dir, err)
 	}
 
@@ -381,4 +392,68 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 	}
 
 	return nil
+}
+
+// A dedicated parent-to-child pipe keeps stdin free of terminal data.
+// On Ctrl+C or deadline the VP first pulses the virtual power key. It then
+// has 20s for guest poweroff plus an additional 25s for final capture and I/O.
+func runColdBoot(ctx context.Context, cmd *exec.Cmd, opts Options) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	var capture string
+
+	if opts.CaptureDir != "" {
+		err = os.MkdirAll(opts.CaptureDir, 0700)
+		if err != nil {
+			return err
+		}
+
+		capture, err = os.MkdirTemp(opts.CaptureDir, "boot-")
+		if err != nil {
+			return err
+		}
+
+		fmt.Fprintf(os.Stderr, "VMApple | framebuffer capture directory %s\n", capture)
+	}
+
+	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+
+	defer reader.Close()
+	defer writer.Close()
+
+	cmd.Stdin = reader
+	cmd.WaitDelay = 45 * time.Second
+
+	cmd.Cancel = func() error {
+		fmt.Fprintf(os.Stderr, "VMApple | %v, requesting guest shutdown (20s grace)\n", ctx.Err())
+
+		return writer.Close()
+	}
+
+	err = cmd.Start()
+	if err != nil {
+		return err
+	}
+
+	reader.Close()
+
+	err = cmd.Wait()
+	if err == nil {
+		return ctx.Err()
+	}
+
+	contextErr := ctx.Err()
+	if contextErr != nil && !errors.Is(err, contextErr) {
+		return fmt.Errorf("shutdown failed or timed out, check disk flush messages: %w", err)
+	}
+
+	return err
 }

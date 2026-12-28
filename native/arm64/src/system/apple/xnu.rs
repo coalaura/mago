@@ -7,7 +7,11 @@ use minifb::{ScaleMode, Window, WindowOptions};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
 
 const VIRT: u64 = 0xffff_fe00_0000_0000;
 const PAGE: u64 = 0x4000;
@@ -626,16 +630,45 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
     let keys = component(state, "device.keys", 96)?;
     let reference = std::env::var("MAGO_ARM64_BOOT_REFERENCE");
 
+    let stop = Arc::new(AtomicBool::new(false));
+    if std::env::var("MAGO_ARM64_CONTROL").as_deref() == Ok("1") {
+        let request = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("boot control".into())
+            .spawn(move || {
+                // The supervisor closes its write end on cancellation or exit.
+                let _ = std::io::stdin().read_exact(&mut [0]);
+                request.store(true, Ordering::Release);
+            })?;
+    }
+
+    let network = std::env::var("MAGO_ARM64_NAT").as_deref() == Ok("true");
+    let capture = std::env::var_os("MAGO_ARM64_CAPTURE").filter(|p| !p.is_empty());
+    let mut attempt = 0;
+
     restart_disks(|retry_without_writes| {
+        ensure!(!stop.load(Ordering::Acquire), "boot cancelled before reset");
+
+        attempt += 1;
         let mut dev = Devices::new(RAM, ecid, verbose);
         dev.disk_boot = true;
+        dev.stop = Arc::clone(&stop);
+        dev.capture = capture
+            .as_ref()
+            .map(|dir| super::capture::Capture::new(dir.into(), attempt));
         // Compare a no-write retry against the scalar reference implementation.
         dev.reference_boot = match reference.as_deref() {
             Ok("1") => true,
             Ok("0") => false,
             _ => verbose && retry_without_writes,
         };
-        dev.platform.bus = Some(super::pci::Bus::open(state, verbose, false)?);
+        let mut bus = super::pci::Bus::open(state, verbose, false)?;
+        if network {
+            // Fixed local MAC on a private single-guest segment.
+            bus.enable_nat([0x02, 0x4d, 0x41, 0x47, 0x4f, 0x01])?;
+        }
+
+        dev.platform.bus = Some(bus);
         dev.platform.aes = super::engine::Engine::from_keys(&keys)?;
 
         if verbose {

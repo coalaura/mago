@@ -1,8 +1,10 @@
 //! VMApple v2. The firmware probe stops after scanning AUX and USB.
 //! The separate restore path starts XNU directly with an in-memory root.
 mod block;
+mod capture;
 mod dfu;
 mod engine;
+mod net;
 mod pci;
 pub(super) mod platform;
 mod queue;
@@ -21,8 +23,11 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, atomic::AtomicBool};
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 pub(super) use xnu::{RestoreWatch, booted, waiting_for_host};
 pub use xnu::{cold_boot, xnu};
@@ -42,6 +47,8 @@ const MAX_REQUEST: usize = 8 << 20;
 const MAX_PAC_CONTEXTS: usize = 16_384;
 const REGION: &str = "D/A";
 const MODEL_NUMBER: &str = "VM0001";
+const POWER_PRESS: Duration = Duration::from_millis(150);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 enum Probe {
     Storage,
@@ -125,6 +132,11 @@ pub(super) struct Devices {
     pub(super) restore_waiting: Arc<AtomicBool>,
     pub(super) watch: Option<RestoreWatch>,
     pub(super) disk_boot: bool,
+    capture: Option<capture::Capture>,
+    stop: Arc<AtomicBool>,
+    shutdown_started: Option<Instant>,
+    power_released: bool,
+    pub(super) host_stop: bool,
     pub(super) reference_boot: bool,
     pub(super) user_calls: u64,
     pub(super) config_read: bool,
@@ -247,6 +259,67 @@ impl Devices {
             .unwrap_or_default()
     }
 
+    pub(super) fn observe_video(&mut self, ram: &GuestMemory, x0: u64) {
+        if let Some(capture) = &mut self.capture {
+            capture.observe(self.board, ram, x0, self.user_calls != 0);
+        }
+    }
+
+    pub(super) fn finish_diagnostics(&mut self, ram: &GuestMemory) {
+        if let Some(capture) = &mut self.capture {
+            capture.sample(ram, true);
+        }
+        self.net_report();
+    }
+
+    pub(super) fn net_report(&self) {
+        if let Some(bus) = &self.platform.bus {
+            bus.report_net();
+        }
+    }
+
+    pub(super) fn shutdown_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub(super) fn service_boot(
+        &mut self,
+        ram: &GuestMemory,
+        cache: &mut Cache,
+        dist: &virt_support_gic::Distributor,
+    ) -> Result<bool> {
+        if self.shutdown_requested() {
+            if let Some(start) = self.shutdown_started {
+                if !self.power_released && start.elapsed() >= POWER_PRESS {
+                    self.platform.power(false, dist);
+                    self.power_released = true;
+                }
+
+                if start.elapsed() >= SHUTDOWN_GRACE {
+                    self.host_stop = true;
+                    return Ok(false);
+                }
+            } else {
+                self.platform.power(true, dist);
+                self.shutdown_started = Some(Instant::now());
+            }
+        }
+
+        if let Some(capture) = &mut self.capture {
+            capture.sample(ram, false);
+        }
+
+        let Some(bus) = &mut self.platform.bus else {
+            return Ok(false);
+        };
+        let mut dma = queue::Dma {
+            board: self.board,
+            ram,
+            cache,
+        };
+        bus.poll_net(&mut dma, dist)
+    }
+
     pub(super) fn service_restore(
         &mut self,
         ram: &GuestMemory,
@@ -308,6 +381,11 @@ impl Devices {
             restore_waiting: Arc::default(),
             watch: None,
             disk_boot: false,
+            capture: None,
+            stop: Arc::default(),
+            shutdown_started: None,
+            power_released: false,
+            host_stop: false,
             reference_boot: false,
             user_calls: 0,
             config_read: false,
@@ -990,5 +1068,20 @@ mod tests {
         assert_eq!(ram.read_plain::<u64>(addr).unwrap(), 0x9876);
         let addr = map.offset(RESET, 4, Access::Fetch).unwrap();
         assert_eq!(ram.read_plain::<u32>(addr).unwrap(), 0x04030201);
+    }
+
+    #[test]
+    fn host_stop_respects_power_button_grace() {
+        let mut dev = Devices::new(1 << 20, 7, false);
+        let mut vp = Vp::for_test(RESET, 0);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        dev.stop.store(true, Ordering::Release);
+
+        dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
+        assert!(dev.shutdown_started.is_some() && !dev.host_stop && !dev.power_released);
+
+        dev.shutdown_started = Some(Instant::now() - SHUTDOWN_GRACE - Duration::from_secs(1));
+        dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
+        assert!(dev.host_stop && dev.power_released);
     }
 }

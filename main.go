@@ -28,6 +28,8 @@ type options struct {
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
 	timeout                                                          time.Duration
+	network                                                          bool
+	captureDir                                                       string
 }
 
 type exitCode int
@@ -275,6 +277,16 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "boot",
 		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
 	}, &cli.BoolFlag{
+		Name:  "network",
+		Usage: "With --boot, enable VirtIO networking via user-mode NAT (outbound host network access)",
+	}, &cli.StringFlag{
+		Name:  "capture-dir",
+		Usage: "With --boot, save changed boot framebuffer PNGs in a new subdirectory",
+	}, &cli.DurationFlag{
+		Name:  "boot-timeout",
+		Value: 30 * time.Minute,
+		Usage: "With --boot, request shutdown after this duration (e.g. 45m, 0 disables)",
+	}, &cli.BoolFlag{
 		Name:  "inspect-isc",
 		Usage: "With --boot, inspect iSCPreboot read-only and exit without starting firmware",
 	}, &cli.StringFlag{
@@ -326,6 +338,9 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			firmware:   cmd.String("firmware"),
 			restore:    cmd.String("restore"),
 			boot:       cmd.String("boot"),
+			timeout:    cmd.Duration("boot-timeout"),
+			network:    cmd.Bool("network"),
+			captureDir: cmd.String("capture-dir"),
 			repairBoot: cmd.Bool("repair-boot"),
 			inspectISC: cmd.Bool("inspect-isc"),
 			nvramFrom:  cmd.String("nvram-from"),
@@ -348,8 +363,15 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootSet := cmd.IsSet("boot")
 		restoreOptions := opts.install || opts.license || opts.mode == "watch"
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
+		liveBootOptions := cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 
 		switch {
+		case liveBootOptions && (!bootSet || opts.inspectISC):
+			return options{}, errors.New("--network, --capture-dir and --boot-timeout require a live --boot")
+		case cmd.IsSet("capture-dir") && strings.TrimSpace(opts.captureDir) == "":
+			return options{}, errors.New("--capture-dir needs a directory")
+		case opts.timeout < 0:
+			return options{}, errors.New("--boot-timeout must be nonnegative")
 		case (opts.inspectISC || cmd.IsSet("nvram-from")) && !bootSet:
 			return options{}, errors.New("--inspect-isc and --nvram-from require --boot")
 		case cmd.IsSet("nvram-from") && strings.TrimSpace(opts.nvramFrom) == "":
@@ -552,18 +574,21 @@ func execute(ctx context.Context, opts options) error {
 
 	if opts.action == "arm64" {
 		return arm64.Run(ctx, arm64.Options{
-			Firmware:   opts.firmware,
-			Restore:    opts.restore,
-			Boot:       opts.boot,
-			RepairBoot: opts.repairBoot,
-			InspectISC: opts.inspectISC,
-			NVRAMFrom:  opts.nvramFrom,
-			Install:    opts.install,
-			Watch:      opts.mode == "watch",
-			Kernel:     opts.kernel,
-			Initrd:     opts.initrd,
-			Iterations: opts.iterations,
-			Version:    version,
+			Firmware:    opts.firmware,
+			Restore:     opts.restore,
+			Boot:        opts.boot,
+			BootTimeout: opts.timeout,
+			Network:     opts.network,
+			CaptureDir:  opts.captureDir,
+			RepairBoot:  opts.repairBoot,
+			InspectISC:  opts.inspectISC,
+			NVRAMFrom:   opts.nvramFrom,
+			Install:     opts.install,
+			Watch:       opts.mode == "watch",
+			Kernel:      opts.kernel,
+			Initrd:      opts.initrd,
+			Iterations:  opts.iterations,
+			Version:     version,
 		})
 	}
 

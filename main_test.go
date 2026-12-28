@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coalaura/mago/internal/host"
 )
@@ -331,6 +332,13 @@ func TestARM64BootCLI(t *testing.T) {
 		"--repair-boot",
 		"--inspect-isc",
 		"--nvram-from a",
+		"--network",
+		"--capture-dir a",
+		"--boot-timeout 5m",
+		boot + " --inspect-isc --network",
+		boot + " --inspect-isc --capture-dir a",
+		boot + " --boot-timeout -1s",
+		boot + " --capture-dir=",
 		boot + " --inspect-isc --repair-boot",
 		boot + " --inspect-isc --firmware installed",
 		boot + " --nvram-from=",
@@ -359,6 +367,15 @@ func TestARM64BootCLI(t *testing.T) {
 	err = cliRun([]string{"mago", "arm64", "--boot", name, "--inspect-isc", "--nvram-from", "aux-before-boot-1.img"}, run)
 	if err != nil || !parsed.inspectISC || parsed.nvramFrom != "aux-before-boot-1.img" {
 		t.Fatal(parsed, err)
+	}
+
+	timeouts := map[string]time.Duration{"0": 0, "45m": 45 * time.Minute}
+
+	for value, want := range timeouts {
+		err = cliRun([]string{"mago", "arm64", "--boot", name, "--capture-dir", "my captures", "--network", "--boot-timeout", value}, run)
+		if err != nil || parsed.timeout != want || !parsed.network || parsed.captureDir != "my captures" {
+			t.Fatal(parsed, err)
+		}
 	}
 
 	err = cliRun([]string{"mago", "arm64", "--boot", name, "--repair-boot"}, run)

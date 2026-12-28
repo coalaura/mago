@@ -326,21 +326,30 @@ impl Vp {
         if let Target::Xnu(dev) = &self.boot.target {
             dev.finish_storage()?;
             if dev.disk_boot {
-                ensure!(
-                    dev.config_read && apple::installed_userspace(&serial),
-                    "cold boot exited without evidence of macOS 27 userspace on disk"
-                );
+                if dev.host_stop {
+                    eprintln!(
+                        "VMApple | host stopped VP after shutdown grace, both disks flushed, guest poweroff unconfirmed"
+                    );
+                } else {
+                    eprintln!("VMApple | guest powered off, both disks flushed");
+                }
+
+                if !dev.shutdown_requested() {
+                    ensure!(
+                        dev.config_read && apple::installed_userspace(&serial),
+                        "cold boot exited without evidence of macOS 27 userspace on disk"
+                    );
+                }
             } else {
                 ensure!(
                     dev.config_read && apple::booted(&serial),
                     "restore boot ended without the expected restored_external readiness sequence"
                 );
             }
+
+            let userspace_ready = dev.user_calls >= 2 && self.mmu.sctlr & 1 != 0 && self.mmu.tcr >> 30 & 3 == 1 && self.mmu.tcr >> 14 & 3 == 2;
             ensure!(
-                dev.user_calls >= 2
-                    && self.mmu.sctlr & 1 != 0
-                    && self.mmu.tcr >> 30 & 3 == 1
-                    && self.mmu.tcr >> 14 & 3 == 2,
+                dev.shutdown_requested() || userspace_ready,
                 "missing EL0 syscall activity or unexpected XNU translation state"
             );
             if self.boot.verbose {
@@ -591,9 +600,10 @@ impl Vp {
         if let Target::Apple(dev) = &self.boot.target {
             dev.summary();
         }
-        if let Target::Xnu(dev) = &self.boot.target
+        if let Target::Xnu(dev) = &mut self.boot.target
             && dev.disk_boot
         {
+            dev.finish_diagnostics(ram);
             if self.boot.verbose {
                 eprintln!(
                     "VMApple | cold boot stopped at PC={:#x} after {} instructions, {}",
@@ -689,6 +699,20 @@ impl Vp {
             // have an inactivity watchdog covering execution and WFI alike.
             if let Target::Xnu(dev) = &mut self.boot.target {
                 if dev.disk_boot {
+                    if dev.user_calls <= 1 {
+                        dev.observe_video(ram, self.frame.x[0]);
+                    }
+
+                    if self.entries.is_multiple_of(1024) {
+                        if dev.service_boot(ram, &mut self.cache, &self.gic.dist)? {
+                            self.frame.exclusive_size = 0;
+                            irq_poll = 0;
+                        }
+                        if dev.host_stop {
+                            return Ok(());
+                        }
+                    }
+
                     // This marks execution in RAM without identifying the image.
                     if trace_first_ram_dispatch && dev.board.ram(self.frame.pc, 4).is_some() {
                         trace_first_ram_dispatch = false;
@@ -736,6 +760,9 @@ impl Vp {
 
                 if let Some(trace) = &self.userspace_trace {
                     trace.progress(&self.frame);
+                    if let Target::Xnu(dev) = &self.boot.target {
+                        dev.net_report();
+                    }
                 }
 
                 progress = Instant::now();
@@ -919,7 +946,7 @@ impl Vp {
                 {
                     dev.user_calls += 1;
                     if let Some(trace) = &mut self.userspace_trace {
-                        trace.record_svc(&self.frame);
+                        trace.record_svc(&self.frame, ram, &self.mmu);
                     }
                 }
                 if let Target::Xnu(dev) = &mut self.boot.target {

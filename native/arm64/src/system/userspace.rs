@@ -12,6 +12,7 @@ const MAX_RECENT_CALLS: usize = 24;
 const MAX_STACK_ENTRIES: u64 = 256;
 const MAX_STARTUP_ENTRY_BYTES: usize = 256;
 const SYS_EXIT: i32 = 1;
+const SYS_GETPID: i32 = 20;
 const SYS_EXECVE: i32 = 59;
 const SYS_SOCKET: i32 = 97;
 const SYS_CONNECT: i32 = 98;
@@ -21,6 +22,7 @@ const SYS_CONNECT_NOCANCEL: i32 = 409;
 const SYS_CONNECTX: i32 = 447;
 const SYS_TERMINATE_WITH_PAYLOAD: i32 = 520;
 const SYS_ABORT_WITH_PAYLOAD: i32 = 521;
+const AF_UNIX: u32 = 1;
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 30;
 const KNOWN_IMAGES: &[&str] = &[
@@ -66,11 +68,29 @@ const KNOWN_IMAGES: &[&str] = &[
     "ReportCrash",
     "diagnosticd",
     "Finder",
+    "Recovery",
+    "RecoveryUIService",
+    "macOS Recovery",
+    "ActivationUI",
+    "bootpolicyhelper",
+    "networkserviceproxy",
+    "nesessionmanager",
+    "symptomsd",
+    "airportd",
+    "diskmanagementstartup",
+    "cfprefsd",
+    "powerd",
+    "usbd",
+    "containermanagerd",
+    "syslogd",
+    "securityagent",
+    "SystemUIServer",
 ];
 
 #[derive(Clone, Copy, Default)]
 struct AddressSpace {
     id: u64,
+    pid: Option<u32>,
     startup_image: Option<&'static str>,
 }
 
@@ -85,17 +105,20 @@ struct Trap {
     space: AddressSpace,
     pc: u64,
     selector: i32,
+    detail: Detail,
 }
 
 impl Trap {
     fn log(self, kind: &str) {
         eprintln!(
-            "VMApple | {kind} EL0 SVC80 space={} startup_hint={} PC={:#x} x16={} call={}",
+            "VMApple | {kind} EL0 SVC80 space={} startup_hint={} PC={:#x} x16={} call={} pid_hint={}{}",
             self.space.id,
             self.space.startup_hint(),
             self.pc,
             self.selector,
-            trap_name(self.selector)
+            trap_name(self.selector),
+            self.space.pid.unwrap_or(0),
+            self.detail
         );
     }
 }
@@ -104,6 +127,35 @@ struct PendingReturn {
     trap: Trap,
     stack_pointer: u64,
     thread_pointer: u64,
+    logged: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Detail {
+    None,
+    Exit(u8),
+    Image(&'static str),
+    Socket(u8, u8),
+    Connect(u8, u16),
+}
+
+impl std::fmt::Display for Detail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let family_name = |family| match u32::from(family) {
+            AF_UNIX => "unix",
+            AF_INET => "ipv4",
+            AF_INET6 => "ipv6",
+            _ => "unknown",
+        };
+
+        match *self {
+            Self::None => Ok(()),
+            Self::Exit(status) => write!(formatter, " status={status}"),
+            Self::Image(name) => write!(formatter, " target_hint={name}"),
+            Self::Socket(family, kind) => write!(formatter, " family={} type={kind}", family_name(family)),
+            Self::Connect(family, port) => write!(formatter, " family={} port={port}", family_name(family)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -122,7 +174,16 @@ pub(super) struct UserspaceTrace {
     inet_sockets: u64,
     connects: u64,
     lifecycle_lines: usize,
-    network_lines: usize,
+    socket_lines: usize,
+    connect_lines: usize,
+    exit_lines: usize,
+    pid_lines: usize,
+    inet_connects: u64,
+    local_connects: u64,
+    connect_ok: u64,
+    connect_errors: u64,
+    spawns: u64,
+    nonzero_exits: u64,
 }
 
 impl UserspaceTrace {
@@ -155,53 +216,99 @@ impl UserspaceTrace {
         self.dit_writes += 1;
     }
 
-    pub fn record_svc(&mut self, frame: &Frame) {
+    pub fn record_svc(&mut self, frame: &Frame, ram: &GuestMemory, live: &Mmu) {
         self.svc_calls += 1;
         if self.recent_calls.len() == MAX_RECENT_CALLS {
             self.recent_calls.pop_front();
         }
 
-        let trap = Trap {
+        let selector = frame.x[16] as i32;
+        let mut trap = Trap {
             space: self.current_space,
             pc: frame.pc,
-            selector: frame.x[16] as i32,
+            selector,
+            detail: Detail::None,
         };
+        // Avoid page walks for ordinary system calls. Use independent MMU
+        // bookkeeping and only print approved basenames, families and ports.
+        let lines = match selector {
+            SYS_GETPID if self.current_space.pid.is_none() => &mut self.pid_lines,
+            SYS_EXIT => {
+                self.exits += 1;
+                let status = frame.x[0] as u8;
+                self.nonzero_exits += u64::from(status != 0);
+                trap.detail = Detail::Exit(status);
+                // XNU may reuse a translation root for a completely different task.
+                if let Some(root) = self.current_root.take() {
+                    self.roots.remove(&root);
+                    self.root_order.retain(|&entry| entry != root);
+                }
+
+                self.pending.retain(|pending| pending.trap.space.id != trap.space.id);
+                &mut self.exit_lines
+            }
+            SYS_ABORT_WITH_PAYLOAD => {
+                self.aborts += 1;
+                &mut self.lifecycle_lines
+            }
+            SYS_TERMINATE_WITH_PAYLOAD => &mut self.lifecycle_lines,
+            SYS_SOCKET if matches!(frame.x[0] as u32, AF_INET | AF_INET6) => {
+                self.inet_sockets += 1;
+                trap.detail = Detail::Socket(frame.x[0] as u8, frame.x[1] as u8);
+                &mut self.socket_lines
+            }
+            SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX => {
+                self.connects += 1;
+                let (family, port) =
+                    destination(ram, &diagnostic_mmu(live), frame, selector).unwrap_or_default();
+                if matches!(u32::from(family), AF_INET | AF_INET6) {
+                    self.inet_connects += 1;
+                }
+                if u32::from(family) == AF_UNIX {
+                    self.local_connects += 1;
+                }
+
+                trap.detail = Detail::Connect(family, port);
+                &mut self.connect_lines
+            }
+            SYS_EXECVE | SYS_MAC_EXECVE | SYS_POSIX_SPAWN => {
+                let spawn = selector == SYS_POSIX_SPAWN;
+                self.spawns += u64::from(spawn);
+                let path = frame.x[usize::from(spawn)];
+                trap.detail = Detail::Image(
+                    target_hint(ram, &diagnostic_mmu(live), path).unwrap_or("unknown"),
+                );
+                &mut self.lifecycle_lines
+            }
+            _ => {
+                self.recent_calls.push_back(trap);
+                return;
+            }
+        };
+
         self.recent_calls.push_back(trap);
-
-        // These are requests. A connect may target a local socket. Do not
-        // read socket addresses, paths, arguments or termination payloads.
-        match trap.selector {
-            SYS_EXIT => self.exits += 1,
-            SYS_ABORT_WITH_PAYLOAD => self.aborts += 1,
-            SYS_SOCKET if matches!(frame.x[0] as u32, AF_INET | AF_INET6) => self.inet_sockets += 1,
-            SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX => self.connects += 1,
-            SYS_EXECVE | SYS_POSIX_SPAWN | SYS_MAC_EXECVE | SYS_TERMINATE_WITH_PAYLOAD => {}
-            _ => return,
+        let logged = *lines < MAX_DETAIL_LINES;
+        if logged {
+            *lines += 1;
+            if selector != SYS_GETPID {
+                trap.log("request");
+            }
         }
 
-        // Startup activity must not exhaust the network event budget.
-        let network_call = matches!(trap.selector, SYS_SOCKET | SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX);
-        let lines = if network_call {
-            &mut self.network_lines
-        } else {
-            &mut self.lifecycle_lines
-        };
-        if *lines >= MAX_DETAIL_LINES {
-            return;
-        }
-
-        trap.log("request");
-        *lines += 1;
-
-        if network_call || trap.selector == SYS_POSIX_SPAWN {
+        // Keep matching connection outcomes beyond the detail limit.
+        if matches!(
+            selector,
+            SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX | SYS_GETPID
+        ) || logged && matches!(selector, SYS_SOCKET | SYS_POSIX_SPAWN)
+        {
             if self.pending.len() == MAX_PENDING {
                 self.pending.pop_front();
             }
-
             self.pending.push_back(PendingReturn {
                 trap,
                 stack_pointer: frame.x[31],
                 thread_pointer: frame.tpidrro_el0,
+                logged,
             });
         }
     }
@@ -209,7 +316,7 @@ impl UserspaceTrace {
     pub fn progress(&self, frame: &Frame) {
         if !self.roots.is_empty() {
             eprintln!(
-                "VMApple | EL0 tracked_spaces={} seen={} last_space={} startup_hint={} SVC80={} DIT_imm_writes={} SB={} exit_requests={} abort_requests={} inet_socket_requests={} connect_requests={}",
+                "VMApple | EL0 tracked_spaces={} seen={} last_space={} startup_hint={} SVC80={} DIT_imm_writes={} SB={} exit_requests={} abort_requests={} inet_socket_requests={} connect_requests={} inet_connects={} unix_connects={} connect_ok={} connect_errors={} spawn_requests={} nonzero_exit_requests={}",
                 self.roots.len(),
                 self.spaces_seen,
                 self.current_space.id,
@@ -220,7 +327,13 @@ impl UserspaceTrace {
                 self.exits,
                 self.aborts,
                 self.inet_sockets,
-                self.connects
+                self.connects,
+                self.inet_connects,
+                self.local_connects,
+                self.connect_ok,
+                self.connect_errors,
+                self.spawns,
+                self.nonzero_exits
             );
         }
     }
@@ -262,6 +375,7 @@ impl UserspaceTrace {
         self.spaces_seen += 1;
         let space = AddressSpace {
             id: self.spaces_seen,
+            pid: None,
             startup_image: startup_image_hint(ram, mmu, frame.x[31]),
         };
         self.roots.insert(root, space);
@@ -290,7 +404,8 @@ impl UserspaceTrace {
                 && pending.stack_pointer == frame.x[31]
                 && pending.thread_pointer == frame.tpidrro_el0
         })?;
-        let trap = self.pending.remove(pending_index)?.trap;
+        let pending = self.pending.remove(pending_index)?;
+        let trap = pending.trap;
         let errno = if frame.nzcv[2] == 0 {
             0
         } else {
@@ -302,12 +417,32 @@ impl UserspaceTrace {
             value
         };
 
-        eprintln!(
-            "VMApple | EL0 return hint space={} startup_hint={} call={} errno={errno}",
-            self.current_space.id,
-            self.current_space.startup_hint(),
-            trap_name(trap.selector)
-        );
+        if trap.selector == SYS_GETPID && errno == 0 && (1..=99999).contains(&frame.x[0]) {
+            self.current_space.pid = Some(frame.x[0] as u32);
+            if let Some(space) = self.current_root.and_then(|root| self.roots.get_mut(&root)) {
+                *space = self.current_space;
+            }
+        }
+
+        if matches!(trap.detail, Detail::Connect(..)) {
+            if errno == 0 {
+                self.connect_ok += 1;
+            } else {
+                self.connect_errors += 1;
+            }
+        }
+
+        if pending.logged {
+            eprintln!(
+                "VMApple | EL0 return hint space={} startup_hint={} call={} errno={errno} pid_hint={}{}",
+                self.current_space.id,
+                self.current_space.startup_hint(),
+                trap_name(trap.selector),
+                self.current_space.pid.unwrap_or(0),
+                trap.detail
+            );
+        }
+
         Some(errno)
     }
 }
@@ -325,7 +460,7 @@ fn trap_name(selector: i32) -> &'static str {
         4 => "write",
         5 => "open",
         6 => "close",
-        20 => "getpid",
+        SYS_GETPID => "getpid",
         24 => "getuid",
         47 => "getgid",
         SYS_EXECVE => "execve",
@@ -346,19 +481,76 @@ fn trap_name(selector: i32) -> &'static str {
     }
 }
 
-// XNU's dynamic executable stack starts with the Mach header pointer, argc,
-// argv[], envp[], then apple[]. Look for executable_path in apple[0].
-fn startup_image_hint(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<&'static str> {
-    // Use independent translation bookkeeping so a diagnostic walk cannot
-    // populate the running VP's wide mapping filter. Never invoke MMIO.
-    let mmu = Mmu {
+fn diagnostic_mmu(live: &Mmu) -> Mmu {
+    // Keep diagnostic page walks out of the running VP's wide mapping filter.
+    Mmu {
         board: live.board,
         ttbr: live.ttbr,
         tcr: live.tcr,
         sctlr: live.sctlr,
         ..Default::default()
+    }
+}
+
+// Darwin sockaddr starts with u8 length, u8 family, then network-order
+// port for IP sockets. Never retain addresses or Unix socket paths.
+fn destination(ram: &GuestMemory, mmu: &Mmu, frame: &Frame, selector: i32) -> Option<(u8, u16)> {
+    let (address, length) = if selector == SYS_CONNECTX {
+        // sa_endpoints_t on Darwin LP64.
+        let mut endpoint = [0; 12];
+        read_ram(ram, mmu, frame.x[1].checked_add(24)?, &mut endpoint)?;
+        (
+            u64::from_le_bytes(endpoint[..8].try_into().ok()?),
+            u32::from_le_bytes(endpoint[8..].try_into().ok()?),
+        )
+    } else {
+        (frame.x[1], frame.x[2] as u32)
     };
 
+    if length < 2 {
+        return None;
+    }
+
+    let mut header = [0; 2];
+    read_ram(ram, mmu, address, &mut header)?;
+    let family = header[1];
+    if !matches!(u32::from(family), AF_INET | AF_INET6) {
+        return Some((family, 0));
+    }
+    if length < 4 {
+        return None;
+    }
+
+    let mut port = [0; 2];
+    read_ram(ram, mmu, address.checked_add(2)?, &mut port)?;
+    Some((family, u16::from_be_bytes(port)))
+}
+
+fn target_hint(ram: &GuestMemory, mmu: &Mmu, address: u64) -> Option<&'static str> {
+    let mut path = [0; MAX_STARTUP_ENTRY_BYTES];
+    let mut used = 0;
+
+    while used < path.len() {
+        let chunk_address = address.checked_add(used as u64)?;
+        let chunk_size = (path.len() - used).min((PAGE - chunk_address % PAGE) as usize);
+        let chunk_end = used + chunk_size;
+        read_ram(ram, mmu, chunk_address, &mut path[used..chunk_end])?;
+
+        if let Some(end) = path[..chunk_end].iter().position(|&byte| byte == 0) {
+            let name = path[..end].rsplit(|&byte| byte == b'/').next()?;
+            return KNOWN_IMAGES.iter().copied().find(|image| image.as_bytes() == name);
+        }
+
+        used = chunk_end;
+    }
+
+    None
+}
+
+// XNU's dynamic executable stack starts with the Mach header pointer, argc,
+// argv[], envp[], then apple[]. Look for executable_path in apple[0].
+fn startup_image_hint(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<&'static str> {
+    let mmu = diagnostic_mmu(live);
     let slot = |index: u64| {
         let mut bytes = [0; 8];
         read_ram(ram, &mmu, sp.checked_add(index * 8)?, &mut bytes)?;
@@ -458,7 +650,7 @@ mod tests {
         frame.x[16] = (-31i64) as u64;
         for pc in 0..MAX_RECENT_CALLS as u64 + 2 {
             frame.pc = pc;
-            trace.record_svc(&frame);
+            trace.record_svc(&frame, &ram, &mmu);
         }
         assert_eq!(trace.recent_calls.len(), MAX_RECENT_CALLS);
         let first = trace.recent_calls[0];
@@ -484,10 +676,12 @@ mod tests {
     fn pairs_bsd_returns_only_in_matching_context() {
         let mut trace = UserspaceTrace::default();
         let mut frame = Frame::default();
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mmu = Mmu::default();
         trace.current_space.id = 7;
         frame.x[16] = SYS_CONNECT as u64;
         frame.pc = BASE;
-        trace.record_svc(&frame);
+        trace.record_svc(&frame, &ram, &mmu);
         assert_eq!(trace.connects, 1);
         assert_eq!(trace.observe_return(&frame), None);
 
@@ -512,7 +706,7 @@ mod tests {
         frame.x[16] = SYS_SOCKET as u64;
         for domain in [1, AF_INET, AF_INET6] {
             frame.x[0] = u64::from(domain);
-            trace.record_svc(&frame);
+            trace.record_svc(&frame, &ram, &mmu);
         }
 
         assert_eq!(trace.inet_sockets, 2);
@@ -521,7 +715,7 @@ mod tests {
         assert_eq!(trace.observe_return(&frame), Some(0));
 
         frame.x[16] = SYS_CONNECT as u64;
-        trace.record_svc(&frame);
+        trace.record_svc(&frame, &ram, &mmu);
         frame.pc += 4;
         frame.nzcv[2] = 1;
         frame.x[0] = u64::MAX;
@@ -532,21 +726,84 @@ mod tests {
     fn bounds_pending_and_continues_counting_after_detail_limit() {
         let mut trace = UserspaceTrace::default();
         let mut frame = Frame::default();
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mmu = Mmu::default();
         frame.x[16] = SYS_CONNECT_NOCANCEL as u64;
         for _ in 0..MAX_DETAIL_LINES + 10 {
-            trace.record_svc(&frame);
+            trace.record_svc(&frame, &ram, &mmu);
         }
 
         assert_eq!(trace.pending.len(), MAX_PENDING);
         assert_eq!(trace.connects, MAX_DETAIL_LINES as u64 + 10);
-        assert_eq!(trace.network_lines, MAX_DETAIL_LINES);
+        assert_eq!(trace.connect_lines, MAX_DETAIL_LINES);
 
         for selector in [SYS_EXIT, SYS_TERMINATE_WITH_PAYLOAD, SYS_ABORT_WITH_PAYLOAD] {
             frame.x[16] = selector as u64;
-            trace.record_svc(&frame);
+            trace.record_svc(&frame, &ram, &mmu);
         }
 
-        assert_eq!(trace.lifecycle_lines, 3);
+        assert_eq!(trace.lifecycle_lines, 2);
+        assert_eq!(trace.exit_lines, 1);
         assert_eq!((trace.exits, trace.aborts), (1, 1));
+    }
+
+    #[test]
+    fn socket_noise_does_not_hide_connect_or_its_result() {
+        let mut trace = UserspaceTrace::default();
+        let mut frame = Frame::default();
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mmu = Mmu::default();
+        frame.x[16] = SYS_SOCKET as u64;
+        frame.x[0] = 2;
+        for _ in 0..188 {
+            trace.record_svc(&frame, &ram, &mmu);
+        }
+        frame.x[16] = SYS_CONNECTX as u64;
+        frame.x[1] = BASE;
+        ram.write_plain(24, &(BASE + 128)).unwrap();
+        ram.write_plain(32, &16u32).unwrap();
+        ram.write_at(128, &[16, 2, 1, 187]).unwrap();
+        assert_eq!(
+            destination(&ram, &mmu, &frame, SYS_CONNECTX),
+            Some((2, 443))
+        );
+        trace.record_svc(&frame, &ram, &mmu);
+        assert_eq!((trace.inet_connects, trace.connect_lines), (1, 1));
+        frame.pc += 4;
+        frame.nzcv[2] = 1;
+        frame.x[0] = 51;
+        assert_eq!(trace.observe_return(&frame), Some(51));
+        assert_eq!(trace.connect_errors, 1);
+        frame.x[1] = BASE + 128;
+        frame.x[2] = 6;
+        ram.write_at(128, &[6, 1, 1, 2]).unwrap();
+        assert_eq!(destination(&ram, &mmu, &frame, SYS_CONNECT), Some((1, 0)));
+        frame.x[1] = u64::MAX;
+        assert!(destination(&ram, &mmu, &frame, SYS_CONNECTX).is_none());
+    }
+    #[test]
+    fn pid_and_exit_retire_recycled_roots() {
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mut frame = Frame::default();
+        let mmu = Mmu::default();
+        let mut t = UserspaceTrace::default();
+        t.enter(&ram, &mmu, &frame, 0);
+        frame.x[16] = SYS_GETPID as u64;
+        t.record_svc(&frame, &ram, &mmu);
+        frame.pc += 4;
+        frame.x[0] = 42;
+        t.enter(&ram, &mmu, &frame, 1);
+        assert_eq!(t.current_space.pid, Some(42));
+        frame.x[16] = SYS_EXIT as u64;
+        t.record_svc(&frame, &ram, &mmu);
+        t.enter(&ram, &mmu, &frame, 2);
+        assert_eq!(
+            (t.current_space.id, t.current_space.pid, t.nonzero_exits),
+            (2, None, 1)
+        );
+        ram.write_at(0, b"/system/Recovery Assistant\0").unwrap();
+        assert_eq!(target_hint(&ram, &mmu, BASE), Some("Recovery Assistant"));
+        ram.write_at(0, b"/private/secret\0").unwrap();
+        assert!(target_hint(&ram, &mmu, BASE).is_none());
     }
 }

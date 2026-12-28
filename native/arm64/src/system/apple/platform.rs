@@ -10,6 +10,8 @@ use std::time::SystemTime;
 
 const MSI: u64 = 0x1fff_0000;
 const RTC: u64 = 0x2005_0000;
+const POWER: u8 = 1 << 3;
+const GPIO_IRQ: u32 = 32 + 5;
 const GPIO: u64 = 0x2006_0000;
 const GFX: u64 = 0x3020_0000;
 const IOSFC: u64 = 0x3021_0000;
@@ -25,6 +27,8 @@ pub(super) struct Platform {
     rtc_load: u32,
     rtc_mask: u32,
     gpio: [u8; 9],
+    power_pressed: bool,
+    power_edge: bool,
     surface: [u64; 5],
     pub aes: Engine,
     pub bus: Option<Bus>,
@@ -74,11 +78,55 @@ impl Vp {
             self.frame.exclusive_size = 0;
             return Ok(());
         }
-        dev.platform.access(pa, bytes, load)
+
+        dev.platform.access(pa, bytes, load)?;
+        if pa & !0xffff == GPIO {
+            self.gic.dist.set_spi_irq(GPIO_IRQ, dev.platform.power_irq());
+        }
+
+        Ok(())
     }
 }
 
 impl Platform {
+    // VMApple PL061 input 3. GPIOIS, GPIOIBE, GPIOIEV and GPIOIE
+    // determine level/edge, polarity and whether the interrupt is masked.
+    fn power_raw(&self) -> bool {
+        if self.gpio[0] & POWER != 0 {
+            return false;
+        }
+
+        if self.gpio[1] & POWER != 0 {
+            self.power_pressed == (self.gpio[3] & POWER != 0)
+        } else {
+            self.power_edge
+        }
+    }
+
+    fn power_irq(&self) -> bool {
+        self.gpio[4] & POWER != 0 && self.power_raw()
+    }
+
+    fn drive_power(&mut self, pressed: bool) {
+        if self.power_pressed != pressed
+            && self.gpio[1] & POWER == 0
+            && (self.gpio[2] & POWER != 0 || pressed == (self.gpio[3] & POWER != 0))
+        {
+            self.power_edge = true;
+        }
+
+        self.power_pressed = pressed;
+    }
+
+    pub fn power(&mut self, pressed: bool, dist: &virt_support_gic::Distributor) {
+        self.drive_power(pressed);
+        dist.set_spi_irq(GPIO_IRQ, self.power_irq());
+        eprintln!(
+            "VMApple | power key pressed={pressed} interrupt_enabled={}",
+            self.gpio[4] & POWER != 0
+        );
+    }
+
     fn access(&mut self, pa: u64, bytes: &mut [u8], read: bool) -> Result<()> {
         ensure!(
             handles(pa, bytes.len()),
@@ -135,8 +183,34 @@ impl Platform {
                 *reg
             }
             (AVP_RTC, 0x40, 4, true) => 0xf001,
-            (GPIO, 0..=0x3fc, 1, true) => 0,
-            (GPIO, 0x400..=0x420, 1, _) if off.is_multiple_of(4) => {
+            (GPIO, 0..=0x3fc, 1 | 4, _) => {
+                if self.power_pressed && off & (4 * POWER as usize) != 0 {
+                    POWER.into()
+                } else {
+                    0
+                }
+            }
+            (GPIO, 0x414, 1 | 4, true) => {
+                if self.power_raw() {
+                    POWER.into()
+                } else {
+                    0
+                }
+            }
+            (GPIO, 0x418, 1 | 4, true) => {
+                if self.power_irq() {
+                    POWER.into()
+                } else {
+                    0
+                }
+            }
+            (GPIO, 0x41c, 1 | 4, false) => {
+                if data as u8 & POWER != 0 {
+                    self.power_edge = false;
+                }
+                0
+            }
+            (GPIO, 0x400..=0x420, 1 | 4, _) if off.is_multiple_of(4) => {
                 let reg = &mut self.gpio[(off - 0x400) / 4];
                 if !read && !matches!(off, 0x414 | 0x418 | 0x41c) {
                     *reg = data as u8;
@@ -169,6 +243,26 @@ impl Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pl061_power_edge_mask_clear_and_level() {
+        let mut platform = Platform::default();
+        platform.access(GPIO + 0x40c, &mut [POWER], false).unwrap();
+        platform.drive_power(true);
+        assert!(platform.power_raw() && !platform.power_irq());
+
+        platform.access(GPIO + 0x410, &mut [POWER], false).unwrap();
+        assert!(platform.power_irq());
+
+        platform.access(GPIO + 0x41c, &mut [POWER], false).unwrap();
+        assert!(!platform.power_irq());
+
+        platform.access(GPIO + 0x404, &mut [POWER], false).unwrap();
+        assert!(platform.power_irq());
+
+        platform.drive_power(false);
+        assert!(!platform.power_irq());
+    }
 
     #[test]
     fn probe_windows_are_bounded_and_unpopulated() {
