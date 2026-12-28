@@ -635,7 +635,7 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool) -> Result<()> {
             Ok("0") => false,
             _ => verbose && retry_without_writes,
         };
-        dev.platform.bus = Some(super::pci::Bus::open(state, verbose)?);
+        dev.platform.bus = Some(super::pci::Bus::open(state, verbose, false)?);
         dev.platform.aes = super::engine::Engine::from_keys(&keys)?;
 
         if verbose {
@@ -708,7 +708,7 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
     );
     let id = super::read_identity(state)?;
     let mut dev = Devices::new(RAM, id, verbose);
-    let mut bus = super::pci::Bus::open(state, verbose)?;
+    let mut bus = super::pci::Bus::open(state, verbose, true)?;
     let mut bank = vec![0; NVRAM_BANK_SIZE as usize];
     bus.nvram(&mut bank)?;
     let bank = restore_bank(bank)?;

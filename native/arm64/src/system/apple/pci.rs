@@ -22,16 +22,18 @@ const USB_SLOT: usize = 3;
 
 pub(super) struct Bus {
     functions: [Function; 3],
+    restore_usb: bool,
 }
 
 impl Bus {
-    pub fn open(dir: &Path, verbose: bool) -> Result<Self> {
+    pub fn open(dir: &Path, verbose: bool, restore_usb: bool) -> Result<Self> {
         Ok(Self {
             functions: [
                 Function::new(Some(Disk::open(dir, 1, verbose)?), verbose),
                 Function::new(Some(Disk::open(dir, 0, verbose)?), verbose),
                 Function::new(None, verbose),
             ],
+            restore_usb,
         })
     }
 
@@ -64,6 +66,11 @@ impl Bus {
                 return Ok(());
             }
             let slot = (devfn >> 3) as usize;
+            // The USB mux host only exists during restore. Advertising it to
+            // installed XNU starts a restore handshake on a normal boot.
+            if slot == USB_SLOT && !self.restore_usb {
+                return Ok(());
+            }
             let Some(func) = self.functions.get_mut(slot - 1) else {
                 return Ok(());
             };
@@ -457,6 +464,35 @@ fn feature_word(features: u64, index: u32) -> [u8; 4] {
 mod tests {
     use super::super::{Cache, Devices};
     use super::*;
+
+    #[test]
+    fn only_restore_enumerates_the_usb_mux() {
+        let devices = Devices::new(1 << 20, 7, false);
+        let ram = devices.memory(&[0; 4]).unwrap();
+        let mut dma = Dma {
+            board: devices.board,
+            ram: &ram,
+            cache: &mut Cache::default(),
+        };
+        let vp = crate::system::Vp::for_test(devices.board.base, 0);
+        let address = ECAM + ((USB_SLOT as u64) << 15);
+        for restore_usb in [true, false] {
+            let mut bus = Bus {
+                functions: std::array::from_fn(|_| Function::new(None, false)),
+                restore_usb,
+            };
+            let mut id = [0; 4];
+            bus.access(&mut dma, &vp.gic.dist, address, &mut id, true)
+                .unwrap();
+            assert_eq!(
+                u32::from_le_bytes(id),
+                if restore_usb { 0x1a01106b } else { u32::MAX }
+            );
+            bus.access(&mut dma, &vp.gic.dist, address + 4, &mut [2, 0], false)
+                .unwrap();
+            assert_eq!(bus.functions[USB_SLOT - 1].command & 2 != 0, restore_usb);
+        }
+    }
 
     #[test]
     fn bar_sizing_status_negotiation_and_interrupt_ack() {

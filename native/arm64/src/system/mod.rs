@@ -6,6 +6,7 @@ mod board;
 mod bti;
 mod cache;
 mod console;
+mod ctrr;
 mod image;
 mod memory;
 mod mmu;
@@ -880,6 +881,17 @@ impl Vp {
                     0x5600_0000 | u64::from(w >> 5 & 65535),
                     self.frame.pc.wrapping_add(4),
                 );
+                return Ok(false);
+            }
+            0xe7ffdefe | 0xe7ffdeff if self.mmu.board.apple && !self.user() => {
+                // XNU's TRAP_DEBUGGER deliberately uses an undefined word.
+                if self.boot.verbose {
+                    eprintln!(
+                        "VMApple | XNU debugger trap at PC={:#x}, delivering synchronous exception",
+                        self.frame.pc
+                    );
+                }
+                self.exception(false, 0x0200_0000, self.frame.pc);
                 return Ok(false);
             }
             _ if w & 0xffe0001f == 0xd4200000 && self.user() => {

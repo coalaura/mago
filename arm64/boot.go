@@ -278,6 +278,18 @@ func bootVariables(bank []byte) string {
 		}
 
 		switch name {
+		case "boot-command":
+			if crc32.ChecksumIEEE(data) != crc {
+				continue
+			}
+
+			// Only log known recovery commands.
+			command := bytes.TrimSuffix(data, []byte{0})
+
+			switch string(command) {
+			case "recover-system", "recover":
+				values = append(values, name+"="+string(command))
+			}
 		case "auto-boot", "boot-fail-count", "iboot-failure-reason", "recovery-boot-mode", "bootdelay":
 			var value string
 

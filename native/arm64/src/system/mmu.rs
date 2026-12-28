@@ -80,6 +80,7 @@ impl WideRegions {
 #[derive(Default)]
 pub struct Mmu {
     pub board: Board,
+    pub(super) ctrr: super::ctrr::Ctrr,
     pub pan: bool,
     pub sctlr: u64,
     pub tcr: u64,
@@ -122,7 +123,11 @@ impl Mmu {
         user: bool,
         access: Access,
     ) -> Result<u64, Fault> {
-        self.resolve(ram, va, user, access).map(|(pa, _)| pa)
+        let (pa, _) = self.resolve(ram, va, user, access)?;
+        if access == Access::Write && self.ctrr.protects(pa) {
+            return Err(Fault::external(va, access));
+        }
+        Ok(pa)
     }
 
     // GP is a leaf attribute of the virtual mapping, never of the cached

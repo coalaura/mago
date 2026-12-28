@@ -566,41 +566,38 @@ impl Devices {
         let flags = size(28)?;
         let target = ptr(data, len)?;
         let capacity = DISKS[index].1;
+        let valid_size = len != 0 && (flags == BDIF_READ || len <= MAX_REQUEST);
         ensure!(
-            (1..=MAX_REQUEST).contains(&len) && offset + len as u64 <= capacity,
+            valid_size && offset + len as u64 <= capacity,
             "invalid boot transfer offset={offset:#x} size={len}"
         );
         let device = if index == 0 { "root" } else { "AUX" };
         let status_byte = match flags {
             BDIF_READ => {
-                self.buffer.resize(len, 0);
-                if self.disk_boot {
-                    self.boot_io(index, offset, false)?;
-                } else if let Some(file) = &mut self.disks[index] {
-                    file.seek(SeekFrom::Start(offset))?;
-                    file.read_exact(&mut self.buffer)?;
-                } else {
-                    // A missing disk must not expose bytes from the previous transfer.
-                    self.buffer.fill(0);
-                }
-                for page in data / PAGE..=(data + len as u64 - 1) / PAGE {
-                    cache.written(page * PAGE);
-                }
-                ram.write_at(target, &self.buffer)?;
-                if self.disk_boot && self.verbose {
-                    let mut readback = [0u8; 4096];
-                    for (index, expected) in self.buffer.chunks(readback.len()).enumerate() {
-                        let position = (index * readback.len()) as u64;
-                        let actual = &mut readback[..expected.len()];
-                        ram.read_at(target + position, actual)?;
-                        ensure!(
-                            actual == expected,
-                            "{device} DMA mismatch at disk offset {:#x}, guest address {:#x}",
-                            offset + position,
-                            data + position
-                        );
+                // Stage 2 can request an entire kernel collection in one descriptor.
+                for start in (0..len).step_by(MAX_REQUEST) {
+                    let count = (len - start).min(MAX_REQUEST);
+                    let position = start as u64;
+                    let disk_offset = offset + position;
+                    let guest_address = data + position;
+                    let ram_offset = target + position;
+                    self.buffer.resize(count, 0);
+                    if self.disk_boot {
+                        self.boot_io(index, disk_offset, false)?;
+                    } else if let Some(file) = &mut self.disks[index] {
+                        file.seek(SeekFrom::Start(disk_offset))?;
+                        file.read_exact(&mut self.buffer)?;
+                    } else {
+                        // A missing disk must not expose bytes from the previous transfer.
+                        self.buffer.fill(0);
                     }
-                    self.trace.verified += len as u64;
+                    for page in guest_address / PAGE..=(guest_address + count as u64 - 1) / PAGE {
+                        cache.written(page * PAGE);
+                    }
+                    ram.write_at(ram_offset, &self.buffer)?;
+                    if self.disk_boot && self.verbose {
+                        self.verify_boot_read(ram, device, disk_offset, guest_address, ram_offset)?;
+                    }
                 }
                 if !self.disk_boot
                     && self.verbose
@@ -635,6 +632,30 @@ impl Devices {
         }
         cache.written(result);
         ram.write_plain(status, &status_byte)?;
+        Ok(())
+    }
+
+    fn verify_boot_read(
+        &mut self,
+        ram: &GuestMemory,
+        device: &str,
+        disk_offset: u64,
+        guest_address: u64,
+        ram_offset: u64,
+    ) -> Result<()> {
+        let mut readback = [0u8; 4096];
+        for (index, expected) in self.buffer.chunks(readback.len()).enumerate() {
+            let position = (index * readback.len()) as u64;
+            let actual = &mut readback[..expected.len()];
+            ram.read_at(ram_offset + position, actual)?;
+            ensure!(
+                actual == expected,
+                "{device} DMA mismatch at disk offset {:#x}, guest address {:#x}",
+                disk_offset + position,
+                guest_address + position
+            );
+        }
+        self.trace.verified += self.buffer.len() as u64;
         Ok(())
     }
 
@@ -746,6 +767,7 @@ pub(super) fn check(verbose: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::system::{Access, board::CFG};
+    use std::io::Write;
 
     #[test]
     fn disk_boot_rejects_restore_or_partial_output() {
@@ -853,6 +875,82 @@ mod tests {
         ram.write_plain(512, &u64::MAX).unwrap();
         devices.request(&ram, &mut cache, 0, base).unwrap();
         assert_eq!(ram.read_plain::<u64>(512).unwrap(), 0);
+        assert_eq!(devices.reads, 1);
+    }
+
+    #[test]
+    fn large_boot_read_is_one_descriptor_with_bounded_staging() {
+        // Size of the first kernel collection read by 26C91 iBootStage2.
+        const LEN: usize = 23_330_304;
+        let mut devices = Devices::new(24 << 20, 7, false);
+        let ram = devices.memory(&[0; 4]).unwrap();
+        let base = devices.board.base;
+        let mut cache = Cache::default();
+        let target = 4096u64;
+        for (offset, value) in [
+            (0, base + 64),
+            (8, 16),
+            (16, base + target),
+            (24, LEN as u64 | (u64::from(BDIF_READ) << 32)),
+            (32, base + 80),
+            (40, 1),
+        ] {
+            ram.write_plain(offset, &value).unwrap();
+        }
+        ram.write_plain(72, &1u32).unwrap();
+        ram.write_plain(80, &0xffu8).unwrap();
+        ram.write_plain(target + LEN as u64, &0xaau8).unwrap();
+
+        // A nonzero disk offset and distinct markers on both sides of
+        // each chunk boundary catch repeated reads and misplaced DMA.
+        let path =
+            std::env::temp_dir().join(format!("mago-bdif-{:016x}", getrandom::u64().unwrap()));
+        let mut file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let markers = [
+            0,
+            MAX_REQUEST - 1,
+            MAX_REQUEST,
+            2 * MAX_REQUEST - 1,
+            2 * MAX_REQUEST,
+            LEN - 1,
+        ];
+        for (index, position) in markers.into_iter().enumerate() {
+            file.seek(SeekFrom::Start(SECTOR_SIZE + position as u64))
+                .unwrap();
+            file.write_all(&[1 + index as u8]).unwrap();
+        }
+        devices.disks[0] = Some(file);
+        let result = devices.request(&ram, &mut cache, 0, base);
+        drop(devices.disks[0].take());
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+        for (index, position) in markers.into_iter().enumerate() {
+            assert_eq!(
+                ram.read_plain::<u8>(target + position as u64).unwrap(),
+                1 + index as u8
+            );
+        }
+        assert_eq!(ram.read_plain::<u8>(80).unwrap(), 0);
+        assert_eq!(ram.read_plain::<u8>(target + LEN as u64).unwrap(), 0xaa);
+        assert_eq!(devices.reads, 1);
+        assert!(devices.buffer.capacity() <= MAX_REQUEST);
+
+        // A bad tail must be rejected before the first byte is copied.
+        ram.write_plain(80, &0xffu8).unwrap();
+        ram.write_plain(72, &((ROOT_SIZE / SECTOR_SIZE) as u32 - 1))
+            .unwrap();
+        assert!(devices.request(&ram, &mut cache, 0, base).is_err());
+        assert_eq!(ram.read_plain::<u8>(target).unwrap(), 1);
+        ram.write_plain(72, &0u32).unwrap();
+        let invalid_target = base + devices.board.size as u64 - LEN as u64 + 1;
+        ram.write_plain(16, &invalid_target).unwrap();
+        assert!(devices.request(&ram, &mut cache, 0, base).is_err());
+        assert_eq!(ram.read_plain::<u8>(80).unwrap(), 0xff);
         assert_eq!(devices.reads, 1);
     }
 

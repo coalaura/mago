@@ -89,6 +89,33 @@ fn sha256_rounds(second: bool, dst: u128, src: u128, schedule: u128) -> u128 {
     }
 }
 
+// The two rounds in SHA512H and SHA512H2 run high lane first. The low
+// lane depends on that result, even when the operand registers overlap.
+fn sha512_rounds(second: bool, dst: u128, src_n: u128, src_m: u128) -> u128 {
+    let (dst_low, dst_high) = (dst as u64, (dst >> 64) as u64);
+    let (m_low, m_high) = (src_m as u64, (src_m >> 64) as u64);
+    let n_low = src_n as u64;
+    let (low, high) = if second {
+        let round = |a: u64, b: u64, c: u64, w: u64| {
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let sum = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            w.wrapping_add(majority).wrapping_add(sum)
+        };
+        let high = round(m_low, m_high, n_low, dst_high);
+        (round(high, m_low, m_high, dst_low), high)
+    } else {
+        let round = |e: u64, f: u64, g: u64, w: u64| {
+            let choice = (e & f) ^ (!e & g);
+            let sum = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            w.wrapping_add(choice).wrapping_add(sum)
+        };
+        let n_high = (src_n >> 64) as u64;
+        let high = round(m_high, n_low, n_high, dst_high);
+        (round(high.wrapping_add(m_low), m_high, n_low, dst_low), high)
+    };
+    (u128::from(high) << 64) | u128::from(low)
+}
+
 fn repeat(value: u128, bits: u32) -> u128 {
     let mask = (1u128 << bits) - 1;
     (value & mask) * (u128::MAX / mask)
@@ -433,6 +460,31 @@ impl Vp {
                     a ^ (b & !c)
                 }
             }
+            _ if w & 0xffe0f800 == 0xce608000 => {
+                // SHA512H, SHA512H2
+                sha512_rounds(w & 0x400 != 0, self.frame.vectors[rd as usize], a, b)
+            }
+            0xcec08000 => {
+                // SHA512SU0
+                let dst = self.frame.vectors[rd as usize];
+                let sigma = |x: u64| x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7);
+                let dst_high = (dst >> 64) as u64;
+                let low = (dst as u64).wrapping_add(sigma(dst_high));
+                let high = dst_high.wrapping_add(sigma(a as u64));
+                (u128::from(high) << 64) | u128::from(low)
+            }
+            _ if w & 0xffe0fc00 == 0xce608800 => {
+                // SHA512SU1
+                let dst = self.frame.vectors[rd as usize];
+                let lane = |shift: u32| {
+                    let x = (a >> shift) as u64;
+                    let sigma = x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6);
+                    ((dst >> shift) as u64)
+                        .wrapping_add(sigma)
+                        .wrapping_add((b >> shift) as u64)
+                };
+                (u128::from(lane(64)) << 64) | u128::from(lane(0))
+            }
             _ if w & 0xffe0fc00 == 0xce608c00 => a ^ rotate_lanes_right(b, 63), // RAX1
             _ if w & 0xffe00000 == 0xce800000 => rotate_lanes_right(a ^ b, w >> 10 & 63), // XAR
             _ if w & 0x9f20f400 == 0x0e206400 => {
@@ -632,6 +684,34 @@ impl Vp {
 mod tests {
     use super::*;
     use crate::system::BASE;
+
+    #[test]
+    fn sha512_first_two_rounds() {
+        // SHA-512("abc"), with K + W already added to the G/H pair.
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.frame.vectors[27] = 0xffcd6031eaa6cf9b_90bb1e3d1f312338;
+        vp.frame.vectors[29] = 0x1f83d9abfb41bd6b_9b05688c2b3e6c1f;
+        vp.frame.vectors[28] = 0x510e527fade682d1_a54ff53a5f1d36f1;
+        vp.simd(0xce7c83bb).unwrap(); // sha512h q27, q29, v28.2d
+        assert_eq!(vp.frame.vectors[27], 0xb37b0cfa1b97e8a0_8765f88a49d017cf);
+
+        vp.frame.vectors[25] = 0xa54ff53a5f1d36f1_3c6ef372fe94f82b;
+        vp.frame.vectors[24] = 0xbb67ae8584caa73b_6a09e667f3bcc908;
+        vp.simd(0xce78873b).unwrap(); // sha512h2 q27, q25, v24.2d
+        assert_eq!(vp.frame.vectors[27], 0xf6afceb8bcfcddf5_1320f8c9fb872cc0);
+    }
+
+    #[test]
+    fn sha512_schedule_reads_both_lanes_before_writeback() {
+        let mut vp = Vp::for_test(BASE, 0);
+        let input = 0x0123456789abcdef_fedcba9876543210;
+        vp.frame.vectors[0] = input;
+        vp.simd(0xcec08000).unwrap(); // sha512su0 v0.2d, v0.2d
+        assert_eq!(vp.frame.vectors[0], 0x6f907deb1d5cb34d_6e6f8214e2a34cb1);
+        vp.frame.vectors[0] = input;
+        vp.simd(0xce608800).unwrap(); // sha512su1 v0.2d, v0.2d, v0.2d
+        assert_eq!(vp.frame.vectors[0], 0x72e9d0dccf2bcd58_71162f2330d432a5);
+    }
 
     #[test]
     fn fp_access_follows_cpacr() {

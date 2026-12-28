@@ -366,14 +366,10 @@ impl Vp {
                 }
             } else if map.ctrr(pa, len) {
                 self.record_mmio(pa);
-                // Direct kernel entry has no firmware-programmed read-only regions.
-                let value: u64 = match (pa - board::CTRR, len, transfer.load) {
-                    (0, 4, true) => 0x63747272,
-                    (4, 4, true) => 1,
-                    (0xa0, 8, true) => 0,
-                    _ => bail!("unsupported AVP CTRR access at {pa:#x}"),
-                };
-                bytes.copy_from_slice(&value.to_le_bytes()[..len]);
+                if self.mmu.ctrr.access(map, pa, bytes, transfer.load)? {
+                    self.cache.flush();
+                    self.frame.exclusive_size = 0;
+                }
             } else if map.apple && pa == board::PANIC {
                 self.record_mmio(pa);
                 ensure!(transfer.load, "VMApple guest panic {:#x}", bytes[0]);

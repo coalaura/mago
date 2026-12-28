@@ -29,6 +29,8 @@ pub(super) struct Disk {
     pub flushes: u64,
     pub barriers: u64,
     pub unsupported: u64,
+    seen_virtio_read: bool,
+    seen_virtio_write: bool,
     verbose: bool,
 }
 
@@ -64,6 +66,8 @@ impl Disk {
             flushes: 0,
             barriers: 0,
             unsupported: 0,
+            seen_virtio_read: false,
+            seen_virtio_write: false,
             verbose,
         })
     }
@@ -170,11 +174,20 @@ impl Disk {
             return Ok(IO_ERROR);
         };
 
-        if self.verbose && (self.reads + self.writes == 0 || op == WRITE && self.writes == 0) {
-            let operation = if op == READ { "read" } else { "write" };
-            eprintln!("VMApple | {} {operation} sector={sector} bytes={len}", self.name);
+        // The shared disk's totals also include firmware I/O through BDIF.
+        let (seen, operation) = if op == READ {
+            (&mut self.seen_virtio_read, "read")
+        } else {
+            (&mut self.seen_virtio_write, "write")
+        };
+        if self.verbose && !*seen {
+            eprintln!(
+                "VMApple | VirtIO {} {operation} sector={sector} bytes={len}",
+                self.name
+            );
         }
 
+        *seen = true;
         self.file.seek(SeekFrom::Start(offset))?;
         if op == READ {
             self.file.read_exact(data)?;

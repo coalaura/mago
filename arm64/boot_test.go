@@ -188,13 +188,22 @@ func TestBootVariables(t *testing.T) {
 	add("auto-boot", "false", 0x3c)
 	add("auto-boot", "true", 0x7f)
 	add("private", "secret", 0x7f)
+	add("boot-command", "recover", 0x3c)
+	add("boot-command", "secret", 0x7f)
+	add("boot-command", "recover-system", 0x7f)
+	add("boot-command", "recover\x00", 0x7f)
+	invalidCRC := rest[32:]
+	add("boot-command", "recover", 0x7f)
+	invalidCRC[0] ^= 1
 	add("iboot-failure-reason", "\x11\x22", 0x7f)
 	add("bootdelay", "\x01", 0x7f)
 	bank[len(bank)-len(rest)-1] ^= 1
 
+	want := "generation=9 auto-boot=true boot-command=recover-system boot-command=recover iboot-failure-reason=0x1122 bootdelay=invalid CRC"
 	got := bootVariables(bank)
-	if got != "generation=9 auto-boot=true iboot-failure-reason=0x1122 bootdelay=invalid CRC" {
-		t.Fatal(got)
+
+	if got != want {
+		t.Fatalf("bootVariables = %q, want %q", got, want)
 	}
 
 	order.PutUint16(rest, 0x55aa)

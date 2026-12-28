@@ -232,7 +232,10 @@ impl Vp {
                 Reg::ID_AA64DFR0_EL1 => 0x103006,
                 Reg::ID_AA64PFR1_EL1 if self.mmu.board.apple => 1, // BTI
                 Reg::ID_AA64MMFR1_EL1 if self.mmu.board.apple => 1 << 20, // PAN
-                Reg::ID_AA64ISAR0_EL1 if self.mmu.board.apple => 2 << 20, // LSE
+                Reg::ID_AA64ISAR0_EL1 if self.mmu.board.apple => {
+                    // SHA3, LSE, SHA256 + SHA512, SHA1
+                    (1 << 32) | (2 << 20) | (2 << 12) | (1 << 8)
+                }
                 Reg::ID_AA64ISAR1_EL1 if self.mmu.board.apple => (1 << 24) | (1 << 4), // GPA, APA
                 Reg::CTR_EL0 => 0x8444c004,
                 Reg::CNTFRQ_EL0 => HZ,
@@ -317,6 +320,18 @@ mod tests {
     use crate::system::{BASE, FIQ, GICD, GICR, IRQ, Vp};
 
     const ISR: u32 = 0xd538c109; // MRS X9, ISR_EL1
+
+    #[test]
+    fn apple_reports_sha_extensions_and_atomics() {
+        let mut vp = Vp::for_test(BASE, 0);
+        vp.mmu.board.apple = true;
+        vp.register(0xd5380600).unwrap(); // MRS X0, ID_AA64ISAR0_EL1
+        let isar = vp.frame.x[0];
+        assert_eq!((isar >> 8) & 15, 1); // SHA1
+        assert_eq!((isar >> 12) & 15, 2); // SHA256 + SHA512
+        assert_eq!((isar >> 20) & 15, 2); // LSE
+        assert_eq!((isar >> 32) & 15, 1); // SHA3
+    }
 
     fn timer_vp() -> Vp {
         let mut vp = Vp::for_test(BASE, 0);
