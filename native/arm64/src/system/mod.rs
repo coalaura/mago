@@ -190,6 +190,7 @@ pub struct Vp {
     far: u64,
     instructions: u64,
     idle_ticks: u64,
+    wall_clock: bool,
     entries: u64,
     assists: u64,
     breakdown: AssistCounts,
@@ -234,6 +235,11 @@ impl Vp {
 
         let xnu_disk_boot = matches!(&boot.target, Target::Xnu(dev) if dev.disk_boot);
         let trace_userspace = boot.verbose && xnu_disk_boot;
+        let wall_clock = matches!(&boot.target, Target::Xnu(_))
+            && std::env::var("MAGO_ARM64_WALL_CLOCK").as_deref() == Ok("true");
+        if matches!(&boot.target, Target::Xnu(_)) {
+            eprintln!("VMApple | clock host_monotonic={wall_clock}");
+        }
 
         Ok(Self {
             frame,
@@ -263,6 +269,7 @@ impl Vp {
             far: 0,
             instructions: 0,
             idle_ticks: 0,
+            wall_clock,
             entries: 0,
             assists: 0,
             breakdown: AssistCounts::default(),
@@ -363,7 +370,10 @@ impl Vp {
                 );
             }
 
-            let userspace_ready = dev.user_calls >= 2 && self.mmu.sctlr & 1 != 0 && self.mmu.tcr >> 30 & 3 == 1 && self.mmu.tcr >> 14 & 3 == 2;
+            let userspace_ready = dev.user_calls >= 2
+                && self.mmu.sctlr & 1 != 0
+                && self.mmu.tcr >> 30 & 3 == 1
+                && self.mmu.tcr >> 14 & 3 == 2;
             ensure!(
                 dev.shutdown_requested() || userspace_ready,
                 "missing EL0 syscall activity or unexpected XNU translation state"
@@ -508,7 +518,7 @@ impl Vp {
         // host if the generic timer follows wall time. Use 10 instructions
         // per 24 MHz tick for this isolated single-VP boot. The supervisor
         // and the boot watchdog still use the host monotonic clock.
-        if matches!(self.boot.target, Target::Xnu(_)) {
+        if !self.wall_clock && matches!(self.boot.target, Target::Xnu(_)) {
             return self.idle_ticks.saturating_add(self.instructions / 10);
         }
         (self.start.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64
@@ -609,7 +619,7 @@ impl Vp {
                 break;
             }
 
-            if matches!(self.boot.target, Target::Xnu(_)) {
+            if !self.wall_clock && matches!(self.boot.target, Target::Xnu(_)) {
                 let delta = if pace {
                     let step = delta.min(PACED_STEP_TICKS);
                     if step >= MIN_SLEEP_TICKS {
@@ -626,8 +636,16 @@ impl Vp {
                 poll();
                 break;
             }
-            let nanos = delta.min(UART_POLL_TICKS) * 1_000_000_000 / HZ;
-            std::thread::sleep(Duration::from_nanos(nanos));
+            let step = delta.min(if pace {
+                PACED_STEP_TICKS
+            } else {
+                UART_POLL_TICKS
+            });
+            if self.wall_clock && step < MIN_SLEEP_TICKS {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_nanos(step * 1_000_000_000 / HZ));
+            }
             poll();
         }
         Ok(())
@@ -814,6 +832,14 @@ impl Vp {
                 && self.entries.is_multiple_of(4096)
                 && progress.elapsed().as_secs() >= 5
             {
+                if matches!(self.boot.target, Target::Xnu(_)) {
+                    let guest = self.ticks() / (HZ / 1000);
+                    let host = self.start.elapsed().as_millis() as i128;
+                    eprintln!(
+                        "VMApple | clock guest_ms={guest} host_ms={host} guest_minus_host_ms={}",
+                        i128::from(guest) - host
+                    );
+                }
                 if self.svc == 0 || self.mmu.board.apple {
                     eprintln!(
                         "PC={:#x}, {} instructions, {} blocks compiled",
@@ -1101,6 +1127,17 @@ impl Vp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn xnu_wall_clock_ignores_virtual_idle_and_instruction_cost() {
+        let mut vp = Vp::for_test(0, 0);
+        vp.boot.target = Target::Xnu(Box::new(apple::Devices::new(1 << 20, 7, false)));
+        vp.idle_ticks = HZ * 3600;
+        vp.instructions = 10 * HZ;
+        assert_eq!(vp.ticks(), HZ * 3601);
+        vp.wall_clock = true;
+        vp.start = Instant::now() - Duration::from_secs(2);
+        assert!((HZ * 2..HZ * 10).contains(&vp.ticks()));
+    }
     #[test]
     fn boot_both_granules() {
         check(false).unwrap();

@@ -331,6 +331,10 @@ func TestARM64BootCLI(t *testing.T) {
 		"--boot=",
 		"--repair-boot",
 		"--repair-boot-only",
+		boot + " --input",
+		boot + " --restore-local-policy",
+		boot + " --wall-clock --inspect-preboot",
+		boot + " --repair-boot-only --wall-clock",
 		boot + " --repair-boot-only --network",
 		boot + " --repair-boot-only --inspect-preboot",
 		boot + " --repair-boot-only --repair-boot",
@@ -389,8 +393,8 @@ func TestARM64BootCLI(t *testing.T) {
 		t.Fatal(parsed, err)
 	}
 
-	err = cliRun([]string{"mago", "-v", "arm64", "--restore", "apple", "--install", "--accept-license", "--capture-dir", "frames", "--network", "--boot-timeout", "15m"}, run)
-	if err != nil || parsed.timeout != 15*time.Minute || !parsed.install || !parsed.network || parsed.captureDir != "frames" || parsed.boot != "" {
+	err = cliRun([]string{"mago", "-v", "arm64", "--restore", "apple", "--install", "--accept-license", "--restore-local-policy", "--wall-clock", "--watch", "--input", "--capture-dir", "frames", "--network", "--boot-timeout", "15m"}, run)
+	if err != nil || parsed.timeout != 15*time.Minute || !parsed.input || !parsed.wallClock || !parsed.restorePolicy || !parsed.install || !parsed.network || parsed.captureDir != "frames" || parsed.boot != "" {
 		t.Fatal(parsed, err)
 	}
 

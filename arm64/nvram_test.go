@@ -246,3 +246,69 @@ func TestFreshMigrationTrial(t *testing.T) {
 		t.Fatal("accepted corrupt second bank")
 	}
 }
+
+func TestFreshPolicyGate(t *testing.T) {
+	dir := t.TempDir()
+	aux := make([]byte, restoreDisks[0].size)
+
+	bank, _, err := convertNVV3(testStore(t, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert a command before the common data and preserve all other records.
+	part := bank[48:systemStart]
+	cmd := "boot-command=recover\x00"
+	copy(part[len(cmd):], part)
+	copy(part, cmd)
+
+	le.PutUint32(bank[16:], adler32.Checksum(bank[20:]))
+
+	before, err := parseCHRP(bank)
+	if err != nil || before.command != "recover" {
+		t.Fatal(before, err)
+	}
+
+	copy(bankPair(aux), bank)
+
+	err = os.WriteFile(filepath.Join(dir, "aux.img"), aux, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state := bootGroup{system: 1, data: 1, active: 1, paired: true}
+	if selectFreshMacOS(dir, before, state) == nil {
+		t.Fatal("paired recovery alone passed policy gate")
+	}
+
+	state.normal = true
+
+	err = selectFreshMacOS(dir, before, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	saved, err := filepath.Glob(filepath.Join(dir, "aux-before-first-boot-*.img"))
+	if err != nil || len(saved) != 1 {
+		t.Fatal(saved, err)
+	}
+
+	backup, err := os.ReadFile(saved[0])
+	if err != nil || !bytes.Equal(aux, backup) {
+		t.Fatal("missing original AUX", err)
+	}
+
+	after, err := readAux(dir, "aux.img")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := currentCHRP(bankPair(after), false)
+	if err != nil || info.volume != before.volume || info.command != "" || info.gen != before.gen {
+		t.Fatal(info, err)
+	}
+
+	if selectFreshMacOS(dir, before, state) == nil {
+		t.Fatal("accepted stale inventory")
+	}
+}

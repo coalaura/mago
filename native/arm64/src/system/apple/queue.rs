@@ -40,6 +40,7 @@ struct Segment {
 
 #[derive(Default)]
 pub(super) struct Chain {
+    pub head: u16,
     input: Vec<Segment>,
     output: Vec<Segment>,
     pub readable: usize,
@@ -98,6 +99,7 @@ impl Queue {
     fn load_chain(&mut self, dma: &Dma<'_>, mut index: u16) -> Result<()> {
         // Synchronous completion lets each queue reuse its descriptor buffers.
         let chain = &mut self.chain;
+        chain.head = index;
         chain.input.clear();
         chain.output.clear();
         chain.readable = 0;
@@ -109,7 +111,10 @@ impl Queue {
             let pa = u64::from_le_bytes(desc[..8].try_into()?);
             let len = u32::from_le_bytes(desc[8..12].try_into()?) as usize;
             let flags = u16::from_le_bytes(desc[12..14].try_into()?);
-            ensure!(flags & !(NEXT | WRITE) == 0, "unsupported VirtIO descriptor flags");
+            ensure!(
+                flags & !(NEXT | WRITE) == 0,
+                "unsupported VirtIO descriptor flags"
+            );
             ensure!(
                 chain.readable + chain.writable + len <= MAX_REQUEST + 32,
                 "oversize VirtIO request"
@@ -200,6 +205,40 @@ mod tests {
         dma.store(pa + 16 * u64::from(index), &d).unwrap();
     }
 
+    #[test]
+    fn keyboard_power_report_survives_queue_starvation() {
+        use super::super::input::{Input, PreviewInput};
+        let dev = Devices::new(1 << 20, 7, false);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        let base = dev.board.base;
+        let mut dma = Dma {
+            board: dev.board,
+            ram: &ram,
+            cache: &mut Cache::default(),
+        };
+        let mut queues = [queue(base), Queue::new()];
+        let source = PreviewInput::new(Default::default());
+        let mut keyboard = Input::new(&source, false);
+        keyboard.power(true);
+        assert!(!keyboard.service(&mut dma, &mut queues, false).unwrap());
+        for i in 0..4u16 {
+            descriptor(&mut dma, i, 1024 + 8 * u64::from(i), 8, WRITE, 0);
+            dma.store(base + 260 + u64::from(i) * 2, &i.to_le_bytes())
+                .unwrap();
+        }
+        for (n, pressed) in [(2u16, 1u8), (4, 0)] {
+            keyboard.power(pressed != 0);
+            dma.store(base + 258, &n.to_le_bytes()).unwrap();
+            assert!(keyboard.service(&mut dma, &mut queues, false).unwrap());
+            let report = base + 1024 + 8 * u64::from(n - 2);
+            assert_eq!(
+                dma.fetch::<8>(report).unwrap(),
+                [1, 0, 116, 0, pressed, 0, 0, 0]
+            );
+            assert_eq!(dma.fetch::<8>(report + 8).unwrap(), [0; 8]);
+            assert_eq!(dma.fetch::<2>(base + 514).unwrap(), n.to_le_bytes());
+        }
+    }
     #[test]
     fn ring_rejects_bad_dma_and_cycles_before_io() {
         let dev = Devices::new(1 << 20, 7, false);

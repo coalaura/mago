@@ -23,6 +23,7 @@ type options struct {
 	args                                                             []string
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
+	restorePolicy, wallClock, input                                  bool
 	repairOnly, repairBoot, inspectISC, tryMacOS                     bool
 	nvramFrom, restoreLog                                            string
 	cpus, memory, disk, iterations                                   int
@@ -309,6 +310,15 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "restore",
 		Usage: "Boot macOS 27.3.1 restore services (apple or local " + arm64.IPSWBuild + " IPSW). Probe only by default",
 	}, &cli.BoolFlag{
+		Name:  "restore-local-policy",
+		Usage: "Experimental fresh install. Request normal policy, require its entry, back up AUX before clearing a recovery command and check login or setup",
+	}, &cli.BoolFlag{
+		Name:  "wall-clock",
+		Usage: "Use host monotonic time for the ARM timer during installation and disk boot",
+	}, &cli.BoolFlag{
+		Name:  "input",
+		Usage: "With --watch, attach experimental VirtIO keyboard and tablet during disk boot",
+	}, &cli.BoolFlag{
 		Name:  "install",
 		Usage: "Start experimental erase restore on a fresh 64 GiB sparse disk. Requires Apple signing online and enables a restore-only Apple HTTPS relay",
 	}, &cli.BoolFlag{
@@ -316,7 +326,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Accept Apple's macOS license for this installation",
 	}, &cli.BoolFlag{
 		Name:  "watch",
-		Usage: "Show the guest boot framebuffer in a view-only window",
+		Usage: "Show the guest framebuffer (view only unless --input is set for disk boot)",
 	}, &cli.StringFlag{
 		Name:  "firmware",
 		Usage: "VMApple ROM (apple, local raw image, or installed with --boot). Disk boots prefer installed firmware",
@@ -344,24 +354,27 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		}
 
 		opts := options{
-			action:     cmd.Name,
-			firmware:   cmd.String("firmware"),
-			restore:    cmd.String("restore"),
-			boot:       cmd.String("boot"),
-			timeout:    cmd.Duration("boot-timeout"),
-			network:    cmd.Bool("network"),
-			tryMacOS:   cmd.Bool("try-macos"),
-			captureDir: cmd.String("capture-dir"),
-			repairOnly: cmd.Bool("repair-boot-only"),
-			repairBoot: cmd.Bool("repair-boot"),
-			inspectISC: cmd.Bool("inspect-isc"),
-			restoreLog: cmd.String("restore-log"),
-			nvramFrom:  cmd.String("nvram-from"),
-			install:    cmd.Bool("install"),
-			license:    cmd.Bool("accept-license"),
-			kernel:     cmd.String("kernel"),
-			initrd:     cmd.String("initrd"),
-			iterations: cmd.Int("bench"),
+			action:        cmd.Name,
+			firmware:      cmd.String("firmware"),
+			restore:       cmd.String("restore"),
+			boot:          cmd.String("boot"),
+			timeout:       cmd.Duration("boot-timeout"),
+			network:       cmd.Bool("network"),
+			restorePolicy: cmd.Bool("restore-local-policy"),
+			wallClock:     cmd.Bool("wall-clock"),
+			input:         cmd.Bool("input"),
+			tryMacOS:      cmd.Bool("try-macos"),
+			captureDir:    cmd.String("capture-dir"),
+			repairOnly:    cmd.Bool("repair-boot-only"),
+			repairBoot:    cmd.Bool("repair-boot"),
+			inspectISC:    cmd.Bool("inspect-isc"),
+			restoreLog:    cmd.String("restore-log"),
+			nvramFrom:     cmd.String("nvram-from"),
+			install:       cmd.Bool("install"),
+			license:       cmd.Bool("accept-license"),
+			kernel:        cmd.String("kernel"),
+			initrd:        cmd.String("initrd"),
+			iterations:    cmd.Int("bench"),
 		}
 
 		if cmd.Bool("watch") {
@@ -376,10 +389,14 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootSet := cmd.IsSet("boot")
 		restoreOptions := opts.install || opts.license || (!bootSet && opts.mode == "watch")
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
-		liveBootOptions := (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
+		liveBootOptions := opts.wallClock || opts.input || (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 		bootModeConflict := opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")
 
 		switch {
+		case opts.restorePolicy && !opts.install:
+			return options{}, errors.New("--restore-local-policy requires --install")
+		case opts.input && opts.mode != "watch":
+			return options{}, errors.New("--input requires --watch")
 		case opts.repairOnly && (!bootSet || bootModeConflict || liveBootOptions || opts.tryMacOS || firmwareSet):
 			return options{}, errors.New("--repair-boot-only requires --boot without inspection, migration, firmware or live boot options")
 		case cmd.IsSet("restore-log") && (!opts.inspectISC || strings.TrimSpace(opts.restoreLog) == ""):
@@ -594,24 +611,27 @@ func execute(ctx context.Context, opts options) error {
 
 	if opts.action == "arm64" {
 		return arm64.Run(ctx, arm64.Options{
-			Firmware:    opts.firmware,
-			Restore:     opts.restore,
-			Boot:        opts.boot,
-			BootTimeout: opts.timeout,
-			Network:     opts.network,
-			TryMacOS:    opts.tryMacOS,
-			CaptureDir:  opts.captureDir,
-			RepairOnly:  opts.repairOnly,
-			RepairBoot:  opts.repairBoot,
-			InspectISC:  opts.inspectISC,
-			NVRAMFrom:   opts.nvramFrom,
-			RestoreLog:  opts.restoreLog,
-			Install:     opts.install,
-			Watch:       opts.mode == "watch",
-			Kernel:      opts.kernel,
-			Initrd:      opts.initrd,
-			Iterations:  opts.iterations,
-			Version:     version,
+			Firmware:           opts.firmware,
+			Restore:            opts.restore,
+			Boot:               opts.boot,
+			BootTimeout:        opts.timeout,
+			Network:            opts.network,
+			RestoreLocalPolicy: opts.restorePolicy,
+			WallClock:          opts.wallClock,
+			Input:              opts.input,
+			TryMacOS:           opts.tryMacOS,
+			CaptureDir:         opts.captureDir,
+			RepairOnly:         opts.repairOnly,
+			RepairBoot:         opts.repairBoot,
+			InspectISC:         opts.inspectISC,
+			NVRAMFrom:          opts.nvramFrom,
+			RestoreLog:         opts.restoreLog,
+			Install:            opts.install,
+			Watch:              opts.mode == "watch",
+			Kernel:             opts.kernel,
+			Initrd:             opts.initrd,
+			Iterations:         opts.iterations,
+			Version:            version,
 		})
 	}
 

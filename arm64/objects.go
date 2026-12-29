@@ -185,9 +185,13 @@ func (session *restoreSession) openBootObject(kind, name string, recovery bool) 
 }
 
 func (session *restoreSession) policyRequest(args dict) (dict, []byte, error) {
+	return session.boundPolicyRequest(args, "Ap,RecoveryOSPolicyNonceHash")
+}
+
+func (session *restoreSession) boundPolicyRequest(args dict, nonceKey string) (dict, []byte, error) {
 	volumeID, ok := args["Ap,VolumeUUID"].(string)
 	if !ok || len(volumeID) != 36 || volumeID[8] != '-' || volumeID[13] != '-' || volumeID[18] != '-' || volumeID[23] != '-' {
-		return nil, nil, errors.New("missing or invalid recovery volume UUID")
+		return nil, nil, errors.New("missing or invalid policy volume UUID")
 	}
 
 	volume, err := hex.DecodeString(volumeID[:8] + volumeID[9:13] + volumeID[14:18] + volumeID[19:23] + volumeID[24:])
@@ -200,7 +204,7 @@ func (session *restoreSession) policyRequest(args dict) (dict, []byte, error) {
 		return nil, nil, err
 	}
 
-	// Recovery policy requests sign the volume and next-stage binding
+	// Policy requests sign the volume and next-stage binding
 	// provided by restored, without reusing the root ticket's nonce.
 	payload, err := asn1.Marshal(im4p{"IM4P", "lpol", "1.0", []byte{0}})
 	if err != nil {
@@ -213,7 +217,7 @@ func (session *restoreSession) policyRequest(args dict) (dict, []byte, error) {
 	data["Ap,LocalPolicy"] = dict{"Digest": hash[:], "Trusted": true}
 	data["Ap,VolumeUUID"] = volume
 
-	hashes := [...]string{"Ap,NextStageIM4MHash", "Ap,RecoveryOSPolicyNonceHash"}
+	hashes := [...]string{"Ap,NextStageIM4MHash", nonceKey}
 
 	for _, key := range hashes {
 		value, _ := args[key].([]byte)

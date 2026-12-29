@@ -46,6 +46,8 @@ type restoreMedia struct {
 type restoreSession struct {
 	trace                                    *provisioningTrace
 	dcrtComplete, dcrtDetail, cleanupWarning bool
+	experimentalPolicy                       bool
+	normalReplies                            int
 	normalRequests, recoveryRequests         int
 
 	purple                       *purpleProxy
@@ -100,6 +102,10 @@ func (session *restoreSession) start(response dict) (dict, error) {
 
 	info := session.media.erase["Info"].(dict)
 	dataTypes := restoreDataTypes()
+
+	if session.experimentalPolicy {
+		dataTypes["RestoreLocalPolicy"] = true
+	}
 
 	// Protocol 15 marks optional types with true. Required types must
 	// also be present, including the status and provisioning vocabulary.
@@ -409,8 +415,7 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 
 	switch name {
 	case "RestoreLocalPolicy":
-		// No verified normal-policy signing contract. Report only known
-		// argument shapes and never answer with the recoveryOS ticket.
+		// Keep identifiers and nonce contents out of the diagnostics.
 		session.normalRequests++
 		_, hasVolumeUUID := args["Ap,VolumeUUID"].(string)
 		nextStageHash, _ := args["Ap,NextStageIM4MHash"].([]byte)
@@ -418,7 +423,13 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 		localNonceHash, _ := args["Ap,LocalPolicyNonceHash"].([]byte)
 		ui.Debug("VMApple | RestoreLocalPolicy schema arguments=%d volume_uuid=%t next_hash_bytes=%d recovery_nonce_bytes=%d local_nonce_bytes=%d", len(args), hasVolumeUUID, len(nextStageHash), len(recoveryNonceHash), len(localNonceHash))
 
-		return nil, errors.New(`unsupported restore request "RestoreLocalPolicy": normal policy provisioning requires a verified request format`)
+		if !session.experimentalPolicy {
+			return nil, errors.New(`unsupported restore request "RestoreLocalPolicy": experimental provisioning disabled`)
+		}
+
+		if kind != "DataRequestMsg" {
+			return nil, errors.New("RestoreLocalPolicy requires a synchronous request")
+		}
 	case "RecoveryOSLocalPolicy":
 		session.recoveryRequests++
 	case "SystemImageData", "RecoveryOSASRImage", "URLAsset", "BootabilityBundle", "BootabilityBundleV2":
@@ -475,6 +486,8 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 		return norData(args, ticket, session.object)
 	case "SourceBootObjectV4", "SourceBootObjectV5", "PersonalizedBootObjectV3":
 		return session.bootObject(name, args)
+	case "RestoreLocalPolicy":
+		return session.normalPolicy(args)
 	case "RecoveryOSLocalPolicy":
 		return session.recoveryPolicy(args)
 	case "KernelCache", "DeviceTree", "SystemImageRootHash", "SystemImageCanonicalMetadata":

@@ -24,6 +24,7 @@ type restoreLogMarker struct {
 // Child stderr and the USB restore transport are independent streams. Match
 // fixed markers without retaining complete logs or logging identity values.
 type provisioningTrace struct {
+	clock                               ucrtClock
 	warnings                            io.Writer
 	pending                             []byte
 	oversized                           bool
@@ -42,6 +43,8 @@ type bootExtents struct {
 type bootReads map[uint64]string
 
 var restoreLogMarkers = [...]restoreLogMarker{
+	{"StartRestore capabilities RestoreLocalPolicy=true", "normal_policy_offered"},
+	{"RestoreLocalPolicy signed reply prepared", "normal_policy_reply_prepared"},
 	{"(optional): RestoreLocalPolicy", "optional_RestoreLocalPolicy_missing"},
 	{"PurpleReverseProxy control ready version=2", "host_proxy_ready"},
 	{"PurpleReverseProxy SOCKS greeting accepted", "proxy_method_selected"},
@@ -111,6 +114,8 @@ func (trace *provisioningTrace) Write(data []byte) (int, error) {
 }
 
 func (trace *provisioningTrace) observe(line []byte) {
+	trace.clock.observe(line, trace.warnings)
+
 	switch {
 	case bytes.HasPrefix(line, []byte("Failed to issue DCRT:")) && bytes.Contains(line, []byte("Unsupported certificate type: 1.")):
 		trace.unsupported = true
@@ -212,6 +217,7 @@ func ucrtBadRequest(line []byte) bool {
 func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []bootExtents, w io.Writer) error {
 	var (
 		exchange ucrtExchange
+		clock    ucrtClock
 		boot     bootReads
 	)
 
@@ -234,6 +240,7 @@ func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []boot
 
 		data = bytes.TrimSuffix(data, []byte{'\r'})
 		exchange.observe(data, ecid, w)
+		clock.observe(data, w)
 		boot.observe(data)
 
 		if seen["UCRT_http_400"] == 0 && ucrtBadRequest(data) {
@@ -286,7 +293,9 @@ func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []boot
 		fmt.Fprintf(w, "Last boot attempt iBoot+kernel offset match=%s (read evidence only, execution unverified)\n", boot.match(payloads))
 	}
 
-	if (seen["optional_RestoreLocalPolicy_missing"] != 0 || seen["host_recovery_policy_only"] != 0) && seen["normal_policy_request"] == 0 {
+	if seen["normal_policy_offered"] != 0 && seen["normal_policy_request"] == 0 {
+		fmt.Fprintln(w, "Normal policy capability advertised. No synchronous provisioning request observed in this log.")
+	} else if (seen["optional_RestoreLocalPolicy_missing"] != 0 || seen["host_recovery_policy_only"] != 0) && seen["normal_policy_request"] == 0 {
 		fmt.Fprintln(w, "RestoreLocalPolicy was optional and unadvertised. No normal policy request was logged.")
 	}
 

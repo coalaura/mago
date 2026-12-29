@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"howett.net/plist"
 )
@@ -37,6 +39,13 @@ type ucrtInfo struct {
 	DeviceID         ucrtDeviceID
 	DeviceInfo       ucrtDeviceInfo
 	UIKCertification map[string]any
+}
+
+// Compare two observations in the same exchange. This includes scheduling
+// and network delay, so it is not an authoritative clock measurement.
+type ucrtClock struct {
+	guest             time.Time
+	request, response bool
 }
 
 func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
@@ -134,4 +143,40 @@ func (u *ucrtExchange) report(machine uint64, w io.Writer) {
 	same := err1 == nil && err2 == nil && c == cpid && ecid != 0 && ecid == device.UniqueChipID
 	model := board == 0x20 && cpid == 0xfe00 && device.ProductType == "VirtualMac2,1" && device.BuildVersion == IPSWBuild
 	fmt.Fprintf(w, "UCRT request xml_bytes=%d declared_length_match=%t device_id_consistent=%t model_build_match=%t remote_nonce_hash_bytes=%d RK_cert_bytes=%d RK_signature_bytes=%d UIK_cert_bytes=%d serial_consistent=%t machine_ecid_match=%s (field checks only, signatures unchecked)\n", len(u.body), len(u.body) == u.length, same, model, len(nonce), len(envelope.RKCertification), len(envelope.RKSignature), len(uik), serialOK, localMatch)
+}
+
+func (c *ucrtClock) observe(line []byte, w io.Writer) {
+	v, ok := bytes.CutPrefix(line, []byte("com.apple.xpc.launchd|"))
+	if ok && len(v) >= 19 {
+		stamp, err := time.Parse(time.DateTime, string(v[:19]))
+		if err == nil {
+			c.guest = stamp
+		}
+	}
+
+	switch string(line) {
+	case "---------REQUEST START---------":
+		c.request = false
+		c.response = false
+	case "URL: https://tbsc.apple.com/ucrt/vend2":
+		c.request = true
+	case "---------RESPONSE START---------":
+		c.response = c.request
+		c.request = false
+	case "----------RESPONSE END----------":
+		*c = ucrtClock{}
+	default:
+		if !c.response || c.guest.IsZero() {
+			return
+		}
+
+		date, ok := bytes.CutPrefix(line, []byte("Date: "))
+		if ok {
+			server, err := http.ParseTime(string(date))
+			if err == nil {
+				fmt.Fprintf(w, "VMApple | UCRT server_date_minus_last_guest_log=%s (assumes UTC, includes request delay)\n", server.Sub(c.guest))
+				c.response = false
+			}
+		}
+	}
 }

@@ -25,6 +25,8 @@ type Options struct {
 	RepairOnly                             bool
 	NVRAMFrom, RestoreLog                  string
 	BootTimeout                            time.Duration
+	bootEvidence                           []bootExtents
+	RestoreLocalPolicy, WallClock, Input   bool
 	Network, TryMacOS                      bool
 	CaptureDir                             string
 	Iterations                             int
@@ -43,8 +45,20 @@ func (bootConsole) Write(data []byte) (int, error) {
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
 func Run(ctx context.Context, opts Options) error {
 	otherBootMode := opts.TryMacOS || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != ""
-	liveOptions := opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
+	liveOptions := opts.WallClock || opts.Input || opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
 	restoreRequested := opts.Install || opts.Restore != ""
+
+	if opts.RestoreLocalPolicy && (!opts.Install || opts.Boot != "" || opts.Restore == "") {
+		return errors.New("normal policy negotiation requires a fresh restore installation")
+	}
+
+	if opts.Input && !opts.Watch {
+		return errors.New("input requires a preview window")
+	}
+
+	if (opts.Input || opts.WallClock) && (opts.InspectISC || (!opts.Install && opts.Boot == "")) {
+		return errors.New("input and wall clock require a live boot or install")
+	}
 
 	if opts.Watch && opts.InspectISC {
 		return errors.New("cannot watch read-only inspection")
@@ -167,6 +181,8 @@ func Run(ctx context.Context, opts Options) error {
 			return err
 		}
 
+		session.experimentalPolicy = opts.RestoreLocalPolicy
+
 		if !ui.Quiet {
 			ui.Log.Subf("Private restore disks in %s (64 GiB sparse system, 32 MiB AUX)\n", machine.dir)
 		}
@@ -270,7 +286,7 @@ func Run(ctx context.Context, opts Options) error {
 		session.ctx = child
 
 		if opts.Install {
-			cmd.Env = append(cmd.Environ(), "MAGO_ARM64_RESTORE_CAPTURE="+restoreCapture)
+			cmd.Env = append(cmd.Environ(), "MAGO_ARM64_WALL_CLOCK="+strconv.FormatBool(opts.WallClock), "MAGO_ARM64_RESTORE_CAPTURE="+restoreCapture)
 			session.purple = &purpleProxy{ctx: child, dial: dialPurple}
 			session.trace = &provisioningTrace{warnings: os.Stderr}
 			cmd.Stderr = io.MultiWriter(bootConsole{}, session.trace)
@@ -372,7 +388,7 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 			ui.Log.Stepln("macOS restore services verified | APFS ramdisk, launchd, VirtIO storage, restored_external QueryType")
 			ui.Log.Subln("Stopped before installation. Private restore disks retained.")
 		} else {
-			ui.Log.Stepln("Restore completed and both disks were flushed")
+			ui.Log.Stepln("Restore transport completed and both disks were flushed. Startup remains unverified.")
 		}
 	}
 
@@ -411,7 +427,23 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 		if fresh != nil {
 			// The restore checkpoint can succeed even when policy generation was skipped.
-			inventoryErr := inspectISC(dir, volumeGroup(info.volume), os.Stderr)
+			inventory, inventoryErr := inspectBootGroup(dir, volumeGroup(info.volume), os.Stderr)
+
+			if fresh.experimentalPolicy {
+				fmt.Fprintf(os.Stderr, "VMApple | policy checkpoint install=%s requests=%d signed_replies=%d matching_group=%t normal_entry=%t paired_entry=%t\n", filepath.Base(dir), fresh.normalRequests, fresh.normalReplies, inventory.matches(), inventory.normal, inventory.paired)
+
+				if inventoryErr != nil {
+					return fmt.Errorf("install %s preserved, cannot check policy: %w", filepath.Base(dir), inventoryErr)
+				}
+
+				err := selectFreshMacOS(dir, info, inventory)
+				if err != nil {
+					return fmt.Errorf("install %s preserved, automatic boot withheld: %w. Use --boot %s --inspect-preboot", filepath.Base(dir), err, filepath.Base(dir))
+				}
+
+				opts.bootEvidence = inventory.payloads
+			}
+
 			if inventoryErr != nil {
 				fmt.Fprintf(os.Stderr, "VMApple | post-restore inventory incomplete: %v\n", inventoryErr)
 			}
@@ -438,7 +470,7 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 	args := []string{"--single-process", "--ovm-arm64"}
 
-	if ui.Verbose {
+	if ui.Verbose || opts.RestoreLocalPolicy || opts.Input {
 		args = append(args, "--verbose")
 	}
 
@@ -528,14 +560,38 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	}
 
 	if opts.TryMacOS {
-		trialBanks, err = prepareStartupTrial(dir, report)
+		trialBanks, opts.bootEvidence, err = prepareStartupTrial(dir, report)
 		if err != nil {
 			return err
 		}
 	}
 
+	// Inspect the same selected group after a persistent interactive
+	// recovery session, even if recovery changes the next startup selection.
+	if opts.Input && !opts.TryMacOS {
+		group, err := sessionGroup(dir)
+		if err != nil {
+			fmt.Fprintf(report, "VMApple | interactive policy inventory unavailable: %v\n", err)
+		} else {
+			if !opts.RestoreLocalPolicy {
+				opts.bootEvidence = inspectSessionGroup(dir, group, "before", report)
+			}
+
+			defer inspectSessionGroup(dir, group, "after", report)
+		}
+	}
+
+	var evidence bootEvidence
+
+	track := opts.RestoreLocalPolicy || opts.Input || opts.TryMacOS && ui.Verbose
+	if track {
+		cmd.Stderr = io.MultiWriter(report, &evidence)
+		cmd.Stdout = cmd.Stderr
+	}
+
 	fmt.Fprintf(report, "VMApple | boot trial=%t network=%t timeout=%s\n", opts.TryMacOS, opts.Network, opts.BootTimeout)
-	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_WATCH="+strconv.FormatBool(opts.Watch), "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
+
+	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_WALL_CLOCK="+strconv.FormatBool(opts.WallClock), "MAGO_ARM64_INPUT="+strconv.FormatBool(opts.Input), "MAGO_ARM64_WATCH="+strconv.FormatBool(opts.Watch), "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -587,6 +643,13 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	// exec.CommandContext can return DeadlineExceeded even when the child
 	// handled EOF, finalized storage and exited successfully. Only our own
 	// timer can complete the session this way. Preserve parent cancellation.
+	if track {
+		confirmed := evidence.report(opts.bootEvidence, report)
+		if opts.RestoreLocalPolicy && !confirmed && (err == nil || bootLimitCompleted(ctx, cmd.ProcessState.Success(), err)) {
+			return errors.New("install preserved, installed macOS login or setup unconfirmed. Check boot evidence before retrying")
+		}
+	}
+
 	if bootLimitCompleted(ctx, cmd.ProcessState.Success(), err) {
 		fmt.Fprintln(report, "VMApple | boot limit reached, engine completed storage cleanup. Check the shutdown summary for guest poweroff.")
 
@@ -605,15 +668,42 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	return err
 }
 
-func prepareStartupTrial(dir string, report io.Writer) ([]byte, error) {
+func sessionGroup(dir string) (string, error) {
 	aux, err := readAux(dir, "aux.img")
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+
+	info, err := currentCHRP(bankPair(aux), false)
+	if err != nil {
+		return "", err
+	}
+
+	return volumeGroup(info.volume), nil
+}
+
+func inspectSessionGroup(dir, group, stage string, report io.Writer) []bootExtents {
+	state, err := inspectBootGroup(dir, group, report)
+	if err != nil {
+		fmt.Fprintf(report, "VMApple | %s inventory incomplete: %v\n", stage, err)
+
+		return nil
+	}
+
+	fmt.Fprintf(report, "VMApple | session policy stage=%s group=%s matching=%t normal_entry=%t paired_entry=%t (entry checks only)\n", stage, group, state.matches(), state.normal, state.paired)
+
+	return state.payloads
+}
+
+func prepareStartupTrial(dir string, report io.Writer) ([]byte, []bootExtents, error) {
+	aux, err := readAux(dir, "aux.img")
+	if err != nil {
+		return nil, nil, err
 	}
 
 	trialBanks, err := startupTrial(bankPair(aux))
 	if err != nil {
-		return nil, fmt.Errorf("normal startup trial: %w", err)
+		return nil, nil, fmt.Errorf("normal startup trial: %w", err)
 	}
 
 	var group string
@@ -629,7 +719,7 @@ func prepareStartupTrial(dir string, report io.Writer) ([]byte, error) {
 
 		info, err := parseCHRP(bank)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		group = volumeGroup(info.volume)
@@ -637,12 +727,7 @@ func prepareStartupTrial(dir string, report io.Writer) ([]byte, error) {
 	}
 
 	// Log the baseline with the trial results even if capture is disabled.
-	err = inspectISC(dir, group, report)
-	if err != nil {
-		fmt.Fprintf(report, "VMApple | preflight inventory incomplete: %v\n", err)
-	}
-
-	return trialBanks, nil
+	return trialBanks, inspectSessionGroup(dir, group, "preflight", report), nil
 }
 
 func bootLimitCompleted(ctx context.Context, success bool, err error) bool {

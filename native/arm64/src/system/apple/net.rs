@@ -396,7 +396,38 @@ fn worker(
     }));
 }
 
+// Track descriptor reuse separately from interrupt acknowledgement.
+// Neither proves the guest TCP stack accepted a reply.
+#[derive(Default)]
+struct RxDelivery {
+    synack_heads: [u64; 4],
+    synack: u64,
+    recycled: u64,
+    invalid: u64,
+    mac_mismatch: u64,
+    interrupts: u64,
+    suppressed: u64,
+    isr_reads: u64,
+    isr_pending: u64,
+}
+impl RxDelivery {
+    fn recycle(&mut self, head: u16) {
+        let word = &mut self.synack_heads[usize::from(head / 64)];
+        let bit = 1u64 << (head % 64);
+        if *word & bit != 0 {
+            self.recycled += 1;
+            *word &= !bit;
+        }
+    }
+    fn delivered(&mut self, head: u16, frame: &[u8], mac: &[u8]) {
+        self.synack += 1;
+        self.synack_heads[usize::from(head / 64)] |= 1u64 << (head % 64);
+        self.invalid += u64::from(handshake(frame, false).is_none());
+        self.mac_mismatch += u64::from(frame.get(..6) != Some(mac));
+    }
+}
 pub(super) struct Net {
+    delivery: RxDelivery,
     pub config: [u8; 8],
     tx: mpsc::Sender<Vec<u8>>,
     rx: sync_mpsc::Receiver<Vec<u8>>,
@@ -453,6 +484,7 @@ impl Net {
             traffic: Traffic::default(),
             last_tcp: None,
             validated_rx: 0,
+            delivery: RxDelivery::default(),
             dhcp_tx: 0,
             dhcp_rx: 0,
             dns_tx: 0,
@@ -460,6 +492,13 @@ impl Net {
         })
     }
 
+    pub fn isr(&mut self, pending: bool) {
+        self.delivery.isr_reads += 1;
+        self.delivery.isr_pending += u64::from(pending);
+    }
+    pub fn reset_rx(&mut self) {
+        self.delivery.synack_heads.fill(0);
+    }
     pub fn pace_tcp(&self) -> bool {
         self.last_tcp
             .is_some_and(|last| last.elapsed() < TCP_PACE_WINDOW)
@@ -486,6 +525,18 @@ impl Net {
                 self.drops.unmatched.load(Ordering::Relaxed),
                 self.drops.completed.load(Ordering::Relaxed),
                 self.validated_rx
+            );
+            let rx = &self.delivery;
+            eprintln!(
+                "VMApple | VirtIO RX SYNACK_dma={} head_reused={} invalid={} mac_mismatch={} irq_batches={} suppressed_batches={} isr_reads={} pending_reads={}",
+                rx.synack,
+                rx.recycled,
+                rx.invalid,
+                rx.mac_mismatch,
+                rx.interrupts,
+                rx.suppressed,
+                rx.isr_reads,
+                rx.isr_pending
             );
             let traffic = &self.traffic;
             eprintln!(
@@ -555,7 +606,9 @@ impl Net {
             })?;
         }
 
-        irq |= queues[0].drain(dma, |dma, chain| {
+        let before = self.delivered;
+        let rx_irq = queues[0].drain(dma, |dma, chain| {
+            self.delivery.recycle(chain.head);
             ensure!(chain.readable == 0, "readable network RX descriptor");
             let mut frame = match self.rx.try_recv() {
                 Ok(frame) => frame,
@@ -573,7 +626,10 @@ impl Net {
             let packet = Packet::parse(&frame[HEADER..], false);
             if matches!(packet, Some(Packet::Tcp(..))) {
                 self.last_tcp = Some(WallInstant::now());
-                if mark_tcp_valid(&mut frame, guest_csum) {
+                // Pass handshake segments through the guest's complete software
+                // validation path. They already have full wire checksums.
+                let syn = matches!(packet, Some(Packet::Tcp(_, flags, _)) if flags & TCP_SYN != 0);
+                if !syn && mark_tcp_valid(&mut frame, guest_csum) {
                     self.validated_rx += 1;
                 }
                 // Pad short control segments outside the IP datagram.
@@ -582,6 +638,11 @@ impl Net {
                 }
             }
             let written = chain.write(dma, &frame)?;
+            if matches!(packet, Some(Packet::Tcp(_, flags, _)) if flags & TCP_CONTROL_MASK == TCP_SYN_ACK)
+            {
+                self.delivery
+                    .delivered(chain.head, &frame[HEADER..], &self.config[..6]);
+            }
             let port = self.traffic.observe(packet, false);
             self.dhcp_rx += u64::from(port == Some(DHCP_SERVER_PORT));
             self.dns_rx += u64::from(port == Some(DNS_PORT));
@@ -589,7 +650,14 @@ impl Net {
             Ok(Some(written))
         })?;
 
-        Ok(irq)
+        if self.delivered != before {
+            if rx_irq {
+                self.delivery.interrupts += 1;
+            } else {
+                self.delivery.suppressed += 1;
+            }
+        }
+        Ok(irq || rx_irq)
     }
 }
 
@@ -828,6 +896,23 @@ mod tests {
             assert!(!a.repeat_syn_ack(&segment(port, 1, 0, TCP_SYN, &[])[HEADER..]));
         }
         assert_eq!(a.pending_syn.len(), 64);
+    }
+
+    #[test]
+    fn descriptor_recycling_is_counted_once() {
+        let frame = segment(443, 101, 32, TCP_SYN_ACK, &[]);
+        let eth = &frame[HEADER..];
+        let mut d = RxDelivery::default();
+        for head in [0, 63, 64, 255] {
+            d.delivered(head, eth, &eth[..6]);
+        }
+        d.recycle(255);
+        d.recycle(255);
+        d.recycle(0);
+        assert_eq!(
+            (d.synack, d.recycled, d.invalid, d.mac_mismatch),
+            (4, 2, 0, 0)
+        );
     }
 
     #[test]

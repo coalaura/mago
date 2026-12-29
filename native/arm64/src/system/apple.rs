@@ -4,6 +4,7 @@ mod block;
 mod capture;
 mod dfu;
 mod engine;
+mod input;
 mod net;
 mod pci;
 pub(super) mod platform;
@@ -350,12 +351,18 @@ impl Devices {
         {
             if expired || press.elapsed() >= POWER_PRESS {
                 self.platform.power(false, dist);
+                if let Some(bus) = &mut self.platform.bus {
+                    bus.power_key(false);
+                }
                 self.power_released = true;
                 return true;
             }
         } else if !expired && (self.power_pressed_at.is_none() || armed && !self.power_armed_pulse)
         {
             self.platform.power(true, dist);
+            if let Some(bus) = &mut self.platform.bus {
+                bus.power_key(true);
+            }
             self.power_pressed_at = Some(Instant::now());
             self.power_armed_pulse = armed;
             self.power_released = false;
@@ -386,6 +393,11 @@ impl Devices {
             // Only a disposable trial may shorten the grace for a masked GPIO.
             let pulse_sent = self.power_pressed_at.is_some();
             let masked_trial = self.trial
+                && !self
+                    .platform
+                    .bus
+                    .as_ref()
+                    .is_some_and(pci::Bus::keyboard_ready)
                 && !armed
                 && !self.power_armed_pulse
                 && !self.platform.power_polled

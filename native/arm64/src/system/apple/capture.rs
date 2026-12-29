@@ -93,10 +93,10 @@ impl Video {
 }
 
 // The window owns at most one queued RGB snapshot. It never references guest
-// RAM, and closing it or losing the display does not stop disk execution.
+// RAM. Closing an interactive window requests a supervised shutdown.
 type Preview = std::sync::mpsc::SyncSender<Vec<u8>>;
 
-fn preview(video: Video) -> std::io::Result<Preview> {
+fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::Result<Preview> {
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
     std::thread::Builder::new()
         .name("boot-video".into())
@@ -107,7 +107,11 @@ fn preview(video: Video) -> std::io::Result<Preview> {
                 let (width, height) = (video.width, video.height);
                 let scale = (1024.0 / width as f64).min(768.0 / height as f64).min(1.0);
                 let mut window = Window::new(
-                    "mago | ARM64 | Boot framebuffer (view only)",
+                    if input.is_some() {
+                        "mago | ARM64 | Experimental guest input"
+                    } else {
+                        "mago | ARM64 | Boot framebuffer (view only)"
+                    },
                     ((width as f64 * scale) as usize).max(1),
                     ((height as f64 * scale) as usize).max(1),
                     WindowOptions {
@@ -134,10 +138,19 @@ fn preview(video: Video) -> std::io::Result<Preview> {
                         Err(RecvTimeoutError::Timeout) => window.update(),
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
+                    if let Some(input) = &input {
+                        input.update(&mut window, (width, height));
+                    }
+                }
+                if let Some(input) = &input {
+                    input.finish(!window.is_open());
                 }
                 Ok(())
             };
             if let Err(err) = run() {
+                if let Some(input) = &input {
+                    input.finish(false);
+                }
                 eprintln!("VMApple | boot framebuffer window unavailable: {err:#}");
             }
         })?;
@@ -146,6 +159,7 @@ fn preview(video: Video) -> std::io::Result<Preview> {
 
 pub(super) struct Capture {
     pub watch: bool,
+    pub input: Option<super::input::PreviewInput>,
     preview: Option<Preview>,
     next_preview: Instant,
     dir: PathBuf,
@@ -172,6 +186,7 @@ impl Capture {
             kernel_seen: false,
             candidate: None,
             watch: false,
+            input: None,
             preview: None,
             next_preview: Instant::now(),
             next: Instant::now(),
@@ -346,7 +361,8 @@ impl Capture {
             self.next = now + SAMPLE_INTERVAL;
         }
         if show {
-            self.next_preview = now + Duration::from_millis(200);
+            self.next_preview =
+                now + Duration::from_millis(if self.input.is_some() { 80 } else { 200 });
         }
         let rgb = match video.image(ram) {
             Ok(rgb) => rgb,
@@ -360,7 +376,7 @@ impl Capture {
         };
         if show {
             if self.preview.is_none() {
-                match preview(video) {
+                match preview(video, self.input.clone()) {
                     Ok(sender) => self.preview = Some(sender),
                     Err(err) => {
                         self.watch = false;

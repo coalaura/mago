@@ -570,3 +570,51 @@ func removeRecoveryCommand(bank []byte) error {
 
 	return nil
 }
+
+// Called exclusively after an opted-in fresh restore. Clear a restore-time
+// recovery request only for a complete group with a normal policy entry.
+// This does not write iSC or authenticate a policy. iBoot does the latter.
+func selectFreshMacOS(dir string, expected bankInfo, state bootGroup) error {
+	if !state.matches() || !state.normal || volumeGroup(expected.volume) == "" {
+		return errors.New("no matching provisioned startup group")
+	}
+
+	if expected.command == "" {
+		return nil
+	}
+
+	original, err := readAux(dir, "aux.img")
+	if err != nil {
+		return err
+	}
+
+	banks := bankPair(original)
+
+	current, err := currentCHRP(banks, false)
+	if err != nil {
+		return err
+	}
+
+	if current.volume != expected.volume || current.gen != expected.gen || current.command != expected.command {
+		return errors.New("startup selection changed during inventory")
+	}
+
+	next, err := startupTrial(banks)
+	if err != nil {
+		return err
+	}
+
+	file, err := os.OpenFile(filepath.Join(dir, "aux.img"), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+
+	defer file.Close()
+
+	err = commitAux(file, original, "aux-before-first-boot-*.img", []auxChange{{offset: bootBankOffset, data: next}})
+	if err == nil {
+		ui.Debug("VMApple | fresh install recovery command cleared after policy inventory")
+	}
+
+	return err
+}

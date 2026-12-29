@@ -535,11 +535,6 @@ func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool)
 	return errors.New("no iSCPreboot volume located")
 }
 
-func inspectISC(dir, group string, w io.Writer) error {
-	_, err := inspectBootGroup(dir, group, w)
-	return err
-}
-
 func inspectBootGroup(dir, group string, w io.Writer) (bootGroup, error) {
 	var state bootGroup
 

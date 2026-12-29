@@ -26,7 +26,7 @@ const NET_MAC: u64 = 1 << 5;
 const NET_STATUS: u64 = 1 << 16;
 
 pub(super) struct Bus {
-    functions: [Function; 3],
+    functions: Vec<Function>,
     restore_usb: bool,
 }
 
@@ -46,7 +46,7 @@ impl Bus {
             Disk::open(dir, index, verbose, overlay)
         };
         Ok(Self {
-            functions: [
+            functions: vec![
                 Function::new(Some(disk(1)?), verbose),
                 Function::new(Some(disk(0)?), verbose),
                 Function::new(None, verbose),
@@ -116,7 +116,41 @@ impl Bus {
         Ok(())
     }
 
+    pub fn enable_input(&mut self, source: &super::input::PreviewInput) {
+        for tablet in [false, true] {
+            let mut f = Function::new(None, true);
+            f.input = Some(super::input::Input::new(source, tablet));
+            self.functions.push(f);
+        }
+        eprintln!("VMApple | VirtIO keyboard and tablet offered, guest drivers required");
+    }
+
+    pub fn keyboard_ready(&self) -> bool {
+        self.functions.get(3).is_some_and(Function::ready)
+    }
+
+    pub fn power_key(&mut self, pressed: bool) {
+        if let Some(f) = self.functions.get_mut(3)
+            && f.ready()
+            && let Some(input) = &mut f.input
+        {
+            input.power(pressed);
+            eprintln!("VMApple | VirtIO power key pressed={pressed}");
+        }
+    }
+
     pub fn poll_net(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
+        let mut notified = false;
+        for (i, f) in self.functions.iter_mut().enumerate().skip(3) {
+            if f.ready()
+                && let Some(input) = &mut f.input
+                && input.service(dma, &mut f.queues, false)?
+            {
+                f.pending = true;
+                f.update_irq(dist, i + 1);
+                notified = true;
+            }
+        }
         let function = &mut self.functions[AUXILIARY_INDEX];
         if function.ready()
             && let Some(net) = &mut function.net
@@ -132,7 +166,7 @@ impl Bus {
             return Ok(true);
         }
 
-        Ok(false)
+        Ok(notified)
     }
 
     pub fn pace_tcp(&self) -> bool {
@@ -143,6 +177,16 @@ impl Bus {
     }
 
     pub fn report_net(&self) {
+        for f in self.functions.iter().skip(3) {
+            if let Some(input) = &f.input {
+                eprintln!(
+                    "VMApple | {} ready={} events={}",
+                    input.name(),
+                    f.ready(),
+                    input.delivered
+                );
+            }
+        }
         let function = &self.functions[AUXILIARY_INDEX];
         if let Some(net) = &function.net {
             net.report(function.ready());
@@ -190,7 +234,7 @@ impl Bus {
     }
 
     pub fn profile(&self) -> IoProfile {
-        let [aux, root, usb] = &self.functions;
+        let [aux, root, usb] = [0, 1, 2].map(|i| &self.functions[i]);
         IoProfile {
             queue_time: [
                 aux.service_time[0],
@@ -205,7 +249,7 @@ impl Bus {
     }
 
     pub fn disk_activity(&self) -> [(u64, u64); 2] {
-        let [aux, root, _] = &self.functions;
+        let [aux, root] = [0, 1].map(|i| &self.functions[i]);
         [aux, root].map(|function| {
             let disk = function.disk.as_ref();
             disk.map_or((0, 0), |disk| (disk.reads, disk.written_bytes))
@@ -289,6 +333,7 @@ struct Function {
     verbose: bool,
     usb: super::usb::Usb,
     net: Option<Net>,
+    input: Option<super::input::Input>,
     service_time: [Duration; 2],
 }
 
@@ -310,6 +355,7 @@ impl Function {
             verbose,
             usb: Default::default(),
             net: None,
+            input: None,
             service_time: [Duration::ZERO; 2],
         }
     }
@@ -343,13 +389,29 @@ impl Function {
             b[8..12].copy_from_slice(&0x02000001u32.to_le_bytes());
             b[44..48].copy_from_slice(&0x00011af4u32.to_le_bytes());
         }
+        if self.input.is_some() {
+            b[..4].copy_from_slice(&0x10521af4u32.to_le_bytes());
+            b[8..12].copy_from_slice(&0x09800001u32.to_le_bytes());
+            b[44..48].copy_from_slice(&0x00121af4u32.to_le_bytes());
+        }
         b[52] = 0x40;
         b[60] = self.line;
         b[61] = 1;
         for (start, kind, next, len) in [
             (0x40, 1, 0x50, 56u32),
             (0x50, 3, 0x60, 1),
-            (0x60, 4, 0x70, if self.net.is_some() { 8 } else { 96 }),
+            (
+                0x60,
+                4,
+                0x70,
+                if self.net.is_some() {
+                    8
+                } else if self.input.is_some() {
+                    136
+                } else {
+                    96
+                },
+            ),
             (0x70, 2, if block { 0x88 } else { 0 }, 8),
         ] {
             b[start..start + 5].copy_from_slice(&[
@@ -391,6 +453,12 @@ impl Function {
     }
 
     fn mmio(&mut self, dma: &mut Dma<'_>, off: usize, data: &mut [u8], read: bool) -> Result<()> {
+        if (0x2000..0x2088).contains(&off)
+            && let Some(input) = &mut self.input
+        {
+            input.config(off - 0x2000, data, read);
+            return Ok(());
+        }
         if read {
             data.fill(0);
             match off {
@@ -415,7 +483,12 @@ impl Function {
                     }
                     data.copy_from_slice(&b[off..off + data.len()]);
                 }
-                0x1000 => data[0] = u8::from(std::mem::take(&mut self.pending)),
+                0x1000 => {
+                    if let Some(net) = &mut self.net {
+                        net.isr(self.pending);
+                    }
+                    data[0] = u8::from(std::mem::take(&mut self.pending));
+                }
                 0x2000..0x2060 => {
                     if let Some(disk) = &self.disk {
                         let start = off - 0x2000;
@@ -453,18 +526,26 @@ impl Function {
                     self.selected = 0;
                     self.queues.fill_with(Queue::new);
                     self.usb = Default::default();
+                    if let Some(input) = &mut self.input {
+                        input.reset();
+                    }
+                    if let Some(net) = &mut self.net {
+                        net.reset_rx();
+                    }
                 } else if self.driver_features & !self.features() != 0
                     || self.driver_features & VERSION_1 == 0
                 {
                     self.status &= !(DRIVER_OK | FEATURES_OK);
                 }
                 if !driver_was_ready && self.status & DRIVER_OK != 0 {
-                    if self.disk.is_none() && self.net.is_none() {
+                    if self.disk.is_none() && self.net.is_none() && self.input.is_none() {
                         self.usb.start();
                     }
                     if self.verbose {
                         let name = if let Some(disk) = &self.disk {
                             disk.name
+                        } else if let Some(input) = &self.input {
+                            input.name()
                         } else if self.net.is_some() {
                             "net"
                         } else {
@@ -512,6 +593,10 @@ impl Function {
     }
 
     fn service(&mut self, dma: &mut Dma<'_>) -> Result<()> {
+        if let Some(input) = &mut self.input {
+            self.pending |= input.service(dma, &mut self.queues, true)?;
+            return Ok(());
+        }
         if let Some(net) = &mut self.net {
             self.pending |= net.service(
                 dma,
@@ -578,7 +663,7 @@ mod tests {
         let address = ECAM + ((AUXILIARY_SLOT as u64) << 15);
         for restore_usb in [true, false] {
             let mut bus = Bus {
-                functions: std::array::from_fn(|_| Function::new(None, false)),
+                functions: (0..3).map(|_| Function::new(None, false)).collect(),
                 restore_usb,
             };
             let mut id = [0; 4];
@@ -607,6 +692,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn input_devices_only_enumerate_on_request() {
+        let mut bus = Bus {
+            functions: (0..3).map(|_| Function::new(None, false)).collect(),
+            restore_usb: false,
+        };
+        let source = super::super::input::PreviewInput::new(Default::default());
+        bus.enable_input(&source);
+        assert!(!bus.keyboard_ready());
+        assert_eq!(bus.functions.len(), 5);
+        for f in &mut bus.functions[3..] {
+            let mut cfg = [0u8; 256];
+            f.config(0, &mut cfg, true);
+            assert_eq!(&cfg[..4], &0x10521af4u32.to_le_bytes());
+            assert_eq!(&cfg[0x6c..0x70], &136u32.to_le_bytes());
+            assert_eq!(f.features(), VERSION_1);
+            assert_eq!(f.queues.len(), 2);
+        }
+    }
     #[test]
     fn bar_sizing_status_negotiation_and_interrupt_ack() {
         let dev = Devices::new(1 << 20, 7, false);

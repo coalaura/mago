@@ -52,7 +52,9 @@ func TestDiskBootFirmware(t *testing.T) {
 	}
 }
 
-func TestTicketIdentitySummary(t *testing.T) {
+func testBoundManifest(t *testing.T, ecid uint64) []byte {
+	t.Helper()
+
 	encode := func(value any) []byte {
 		t.Helper()
 
@@ -75,11 +77,15 @@ func TestTicketIdentitySummary(t *testing.T) {
 		return encode(asn1.RawValue{Class: asn1.ClassPrivate, Tag: tag, IsCompound: true, Bytes: inner})
 	}
 
-	ecid := uint64(1<<63 | 7)
 	properties := set(field("ECID", new(big.Int).SetUint64(ecid)), field("CHIP", 0xfe00), field("BORD", 0x20), field("SDOM", 1))
 	body := set(field("MANB", set(field("MANP", properties))))
 
-	ticket := encode(manifestBody{Magic: "IM4M", Body: body})
+	return encode(manifestBody{Magic: "IM4M", Body: body})
+}
+
+func TestTicketIdentitySummary(t *testing.T) {
+	ecid := uint64(1<<63 | 7)
+	ticket := testBoundManifest(t, ecid)
 
 	summary := ticketIdentitySummary(ticket, ecid)
 	if summary != "ECID=match CHIP=match BORD=match SDOM=match" {

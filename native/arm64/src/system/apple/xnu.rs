@@ -695,6 +695,14 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
             _ => verbose && retry_without_writes,
         };
         let mut bus = super::pci::Bus::with_disks(state, verbose, false, trial.as_ref())?;
+        if watch
+            && std::env::var("MAGO_ARM64_INPUT").as_deref() == Ok("true")
+            && let Some(video) = &mut dev.capture
+        {
+            let source = super::input::PreviewInput::new(Arc::clone(&stop));
+            bus.enable_input(&source);
+            video.input = Some(source);
+        }
         if network {
             // Fixed local MAC on a private single-guest segment.
             bus.enable_nat([0x02, 0x4d, 0x41, 0x47, 0x4f, 0x01])?;

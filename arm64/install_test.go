@@ -1570,3 +1570,150 @@ func TestProvisioningSerial(t *testing.T) {
 		t.Fatal("missing cleanup warning")
 	}
 }
+
+func TestNormalPolicyOptIn(t *testing.T) {
+	probe := restoreSession{experimentalPolicy: true, serial: "VM0123456789", media: testRestoreMedia(t)}
+
+	start, err := probe.handle(queryResponse())
+	if err != nil || start["RestoreOptions"].(dict)["SupportedDataTypes"].(dict)["RestoreLocalPolicy"] != true {
+		t.Fatal("missing policy capability", err)
+	}
+
+	session, _ := testSigningSession(t, firmwareNonces{ap: make([]byte, 32), sep: make([]byte, 20), epoch: 2, cpfm: productionCPFM})
+	session.experimentalPolicy = true
+
+	next := bytes.Repeat([]byte{1}, 48)
+	nonce := bytes.Repeat([]byte{2}, 32)
+
+	args := dict{"Ap,VolumeUUID": host.UUID(), "Ap,NextStageIM4MHash": next, "Ap,LocalPolicyNonceHash": nonce}
+	msg := dict{"MsgType": "DataRequestMsg", "DataType": "RestoreLocalPolicy", "Arguments": args}
+
+	badRequests := []dict{
+		{},
+		{"Ap,VolumeUUID": host.UUID(), "Ap,NextStageIM4MHash": next, "Ap,RecoveryOSPolicyNonceHash": nonce},
+		{"Ap,VolumeUUID": host.UUID(), "Ap,NextStageIM4MHash": next, "Ap,LocalPolicyNonceHash": make([]byte, 32)},
+		{"Ap,VolumeUUID": "00000000-0000-0000-0000-000000000000", "Ap,NextStageIM4MHash": next, "Ap,LocalPolicyNonceHash": nonce},
+		{"Ap,VolumeUUID": host.UUID(), "Ap,NextStageIM4MHash": next, "Ap,LocalPolicyNonceHash": nonce, "extra": true},
+	}
+
+	for _, bad := range badRequests {
+		msg["Arguments"] = bad
+
+		_, err := session.dataRequest(msg)
+		if err == nil {
+			t.Fatal("signed invalid request")
+		}
+	}
+
+	msg["Arguments"] = args
+	msg["DataPort"] = uint64(4)
+
+	_, err = session.dataRequest(msg)
+	if err == nil {
+		t.Fatal("accepted separate service")
+	}
+
+	delete(msg, "DataPort")
+
+	id := session.ecid + 1
+
+	session.signing = &http.Client{Transport: restoreTransport(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var data dict
+
+		_, err = plist.Unmarshal(body, &data)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if data["Ap,RecoveryOSPolicyNonceHash"] != nil || data["ApNonce"] != nil || !bytes.Equal(data["Ap,LocalPolicyNonceHash"].([]byte), nonce) || !bytes.Equal(data["Ap,NextStageIM4MHash"].([]byte), next) || data["ApECID"] != session.ecid {
+			t.Fatal("wrong policy binding")
+		}
+
+		reply := testTicketReply(t, testBoundManifest(t, id))
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})}
+
+	_, err = session.dataRequest(msg)
+	if err == nil || !strings.Contains(err.Error(), "ECID=mismatch") {
+		t.Fatal("identity mismatch", err)
+	}
+
+	id = session.ecid
+
+	reply, err := session.dataRequest(msg)
+	if err != nil || len(reply["Ap,LocalPolicy"].([]byte)) == 0 || session.normalReplies != 1 {
+		t.Fatal("normal policy reply", err)
+	}
+}
+
+func TestBootProofBoundaries(t *testing.T) {
+	var b bootEvidence
+
+	candidates := []bootExtents{{"main", "Preboot", 0x1000, 0x2000}, {"recovery", "Recovery", 0x3000, 0x4000}}
+
+	write := func(line string) {
+		for _, v := range []byte("VMApple | " + line + "\r\n") {
+			b.Write([]byte{v})
+		}
+	}
+
+	write("boot payload partition=main offset=0x1000 bytes=262144")
+	write("boot attempt=2")
+	write("boot payload partition=main offset=0x2000 bytes=262144")
+	write("boot process hint=launchd instructions=1")
+	write("boot process hint=WindowServer instructions=2")
+
+	if b.report(candidates, io.Discard) {
+		t.Fatal("combined separate attempts")
+	}
+
+	write("boot payload partition=main offset=0x1000 bytes=262144")
+
+	if b.report(candidates, io.Discard) {
+		t.Fatal("WindowServer alone cannot prove login")
+	}
+
+	write("boot process hint=Setup Assistant instructions=3")
+
+	if !b.report(candidates, io.Discard) {
+		t.Fatal("missed main Preboot")
+	}
+
+	write("boot process hint=recoveryosd instructions=3")
+
+	if b.report(candidates, io.Discard) {
+		t.Fatal("accepted recovery")
+	}
+}
+
+func TestUCRTClockScope(t *testing.T) {
+	var (
+		c ucrtClock
+		w bytes.Buffer
+	)
+
+	lines := []string{
+		"com.apple.xpc.launchd|2026-12-29 03:44:47.643575",
+		"Date: Tue, 29 Dec 2026 03:59:08 GMT",
+		"URL: https://tbsc.apple.com/ucrt/vend2",
+		"---------RESPONSE START---------",
+		"Date: Tue, 29 Dec 2026 03:59:08 GMT",
+		"----------RESPONSE END----------",
+		"Date: Tue, 29 Dec 2026 03:59:08 GMT",
+	}
+
+	for _, s := range lines {
+		c.observe([]byte(s), &w)
+	}
+
+	if strings.Count(w.String(), "14m21s") != 1 {
+		t.Fatal(w.String())
+	}
+}
