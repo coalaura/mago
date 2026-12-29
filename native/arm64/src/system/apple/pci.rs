@@ -273,6 +273,10 @@ impl Bus {
             .read_nvram(data)
     }
 
+    pub fn mux_active(&self) -> bool {
+        self.restore_usb && self.functions[AUXILIARY_INDEX].usb.in_session()
+    }
+
     pub fn waiting_on_host(&self) -> bool {
         self.functions[AUXILIARY_INDEX].usb.waiting_on_host()
     }

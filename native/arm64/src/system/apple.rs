@@ -144,6 +144,7 @@ pub(super) struct Devices {
     verbose: bool,
     pub(super) restore_waiting: Arc<AtomicBool>,
     pub(super) watch: Option<RestoreWatch>,
+    pub(super) install: bool,
     pub(super) disk_boot: bool,
     pub(super) trial: bool,
     boot_ranges: Vec<BootRange>,
@@ -430,6 +431,10 @@ impl Devices {
         Ok(bus.poll_net(&mut dma, dist)? || transition)
     }
 
+    pub(super) fn mux_active(&self) -> bool {
+        self.platform.bus.as_ref().is_some_and(pci::Bus::mux_active)
+    }
+
     pub(super) fn proxy_pending(&self) -> bool {
         self.platform
             .bus
@@ -497,6 +502,7 @@ impl Devices {
             verbose,
             restore_waiting: Arc::default(),
             watch: None,
+            install: false,
             disk_boot: false,
             trial: false,
             boot_ranges: Vec::new(),

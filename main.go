@@ -314,7 +314,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Experimental fresh install. Request normal policy, require its entry, back up AUX before clearing a recovery command and check login or setup",
 	}, &cli.BoolFlag{
 		Name:  "wall-clock",
-		Usage: "Use host monotonic time for the ARM timer during installation and disk boot",
+		Usage: "Use host monotonic time from reset. By default installs switch gradually after USB mux negotiation and disk boots use virtual time",
 	}, &cli.BoolFlag{
 		Name:  "input",
 		Usage: "With --watch, attach experimental VirtIO keyboard and tablet during disk boot",

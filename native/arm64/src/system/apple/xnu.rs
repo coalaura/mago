@@ -795,6 +795,7 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
     );
     let id = super::read_identity(state)?;
     let mut dev = Devices::new(RAM, id, verbose);
+    dev.install = install;
     let mut bus = super::pci::Bus::open(state, verbose, true)?;
     let mut bank = vec![0; NVRAM_BANK_SIZE as usize];
     bus.nvram(&mut bank)?;

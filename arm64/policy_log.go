@@ -25,6 +25,12 @@ type restoreLogMarker struct {
 // fixed markers without retaining complete logs or logging identity values.
 type provisioningTrace struct {
 	clock                               ucrtClock
+	exchange                            ucrtExchange
+	machine                             uint64
+	ucrtHTTP                            int
+	nonceReset, normalWrite             bool
+	pairedWrite, recoveryWrite          bool
+	dcrtFailed                          bool
 	warnings                            io.Writer
 	pending                             []byte
 	oversized                           bool
@@ -43,6 +49,8 @@ type bootExtents struct {
 type bootReads map[uint64]string
 
 var restoreLogMarkers = [...]restoreLogMarker{
+	{"restore clock mux_active=true", "restore_timer_handoff"},
+	{"(optional): HostSystemTime", "host_time_optional_missing"},
 	{"StartRestore capabilities RestoreLocalPolicy=true", "normal_policy_offered"},
 	{"RestoreLocalPolicy signed reply prepared", "normal_policy_reply_prepared"},
 	{"(optional): RestoreLocalPolicy", "optional_RestoreLocalPolicy_missing"},
@@ -102,9 +110,13 @@ func (trace *provisioningTrace) Write(data []byte) (int, error) {
 		}
 
 		if !trace.oversized {
-			trace.observe(bytes.TrimSpace(trace.pending))
+			// Keep the original XML indentation for the Content-Length check.
+			raw := bytes.TrimSuffix(trace.pending, []byte{'\r'})
+			trace.exchange.observe(raw, trace.machine, trace.warnings)
+			trace.observe(bytes.TrimSpace(raw))
 		}
 
+		clear(trace.pending)
 		trace.pending = trace.pending[:0]
 		trace.oversized = false
 		data = tail
@@ -116,11 +128,27 @@ func (trace *provisioningTrace) Write(data []byte) (int, error) {
 func (trace *provisioningTrace) observe(line []byte) {
 	trace.clock.observe(line, trace.warnings)
 
+	if trace.exchange.response && trace.exchange.status != 0 {
+		trace.ucrtHTTP = trace.exchange.status
+	}
+
 	switch {
 	case bytes.HasPrefix(line, []byte("Failed to issue DCRT:")) && bytes.Contains(line, []byte("Unsupported certificate type: 1.")):
 		trace.unsupported = true
-	case trace.unsupported && bytes.Equal(line, []byte("Retrieving production DCRT failed, but proceeding anyways")):
-		trace.continuedDCRT.Store(true)
+	case bytes.Equal(line, []byte("Retrieving production DCRT failed, but proceeding anyways")):
+		trace.dcrtFailed = true
+		if trace.unsupported {
+			trace.continuedDCRT.Store(true)
+			fmt.Fprintln(trace.warnings, "VMApple | DCRT guest reports unsupported certificate type 1. Check DCRT checkpoint relay counters separately from UCRT.")
+		}
+	case bytes.Contains(line, []byte("Remote Policy Reset: Success!")):
+		trace.nonceReset = true
+	case bytes.Contains(line, []byte("writing macOS local policy")):
+		trace.normalWrite = true
+	case bytes.Contains(line, []byte("writing paired recoveryOS local policy")):
+		trace.pairedWrite = true
+	case bytes.Contains(line, []byte("writing system recoveryOS local policy")):
+		trace.recoveryWrite = true
 	case ucrtBadRequest(line):
 		trace.rejectedUCRT = true
 	case !trace.warnedUCRT && bytes.HasPrefix(line, []byte("Retrieving production UCRT failed")):
@@ -134,6 +162,13 @@ func (trace *provisioningTrace) observe(line []byte) {
 		trace.warnedSkip = true
 		fmt.Fprintln(trace.warnings, "VMApple | WARNING normal LocalPolicy generation skipped. Check iSCPreboot before assuming macOS can start.")
 	}
+}
+
+// Call only after cmd.Wait has drained stderr. The serial stream is
+// independent of USB, and a zero checkpoint result can include a skip.
+func (trace *provisioningTrace) summary(w io.Writer) {
+	fmt.Fprintf(w, "VMApple | provisioning UCRT_last_http=%d UCRT_failure_seen=%t remote_nonce_reset_seen=%t DCRT_failure_seen=%t DCRT_unsupported_type_1=%t normal_skip_seen=%t normal_write_seen=%t paired_write_seen=%t recovery_write_seen=%t (serial markers only, zero HTTP means unseen)\n",
+		trace.ucrtHTTP, trace.warnedUCRT, trace.nonceReset, trace.dcrtFailed, trace.unsupported, trace.warnedSkip, trace.normalWrite, trace.pairedWrite, trace.recoveryWrite)
 }
 
 // Never echo arbitrary log lines. Restore logs can contain identity records,

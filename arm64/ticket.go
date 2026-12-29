@@ -401,6 +401,13 @@ func checkSigningTLS(ctx context.Context, client *http.Client) error {
 	resp.Body.Close()
 	ui.Debug("VMApple | TLS verified for %s (HEAD %d)", signingHost, resp.StatusCode)
 
+	// The guest RTC is initially seeded from the host. A time hint from
+	// this existing preflight is diagnostic only, never a clock source.
+	date, err := http.ParseTime(resp.Header.Get("Date"))
+	if err == nil {
+		ui.Debug("VMApple | preflight signing_server_minus_host_ms=%d (HTTP Date includes network delay)", time.Until(date).Milliseconds())
+	}
+
 	return nil
 }
 

@@ -118,6 +118,10 @@ impl Usb {
         self.poll.is_some() && !self.done
     }
 
+    pub fn in_session(&self) -> bool {
+        self.stage == Stage::Session
+    }
+
     pub fn connect(&mut self) -> Result<bool> {
         // The outstanding bulk IN can stay pending while the guest waits
         // for TLS data. A poll can submit OUT transfers without adding a
@@ -315,6 +319,7 @@ mod tests {
         usb.response(&[&[1, 132][..], &version[6..]].concat(), false)
             .unwrap();
         assert_eq!(usb.stage, Stage::Connected);
+        assert!(!usb.in_session());
         assert_eq!(usb.next().unwrap()[22], 7);
 
         let mut frames = vec![1, 0, 0, 0, 16];

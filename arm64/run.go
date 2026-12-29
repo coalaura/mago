@@ -288,7 +288,7 @@ func Run(ctx context.Context, opts Options) error {
 		if opts.Install {
 			cmd.Env = append(cmd.Environ(), "MAGO_ARM64_WALL_CLOCK="+strconv.FormatBool(opts.WallClock), "MAGO_ARM64_RESTORE_CAPTURE="+restoreCapture)
 			session.purple = &purpleProxy{ctx: child, dial: dialPurple}
-			session.trace = &provisioningTrace{warnings: os.Stderr}
+			session.trace = &provisioningTrace{warnings: os.Stderr, machine: session.ecid, clock: ucrtClock{now: time.Now}}
 			cmd.Stderr = io.MultiWriter(bootConsole{}, session.trace)
 		}
 
@@ -377,6 +377,10 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 	output.Close()
 
 	childErr := cmd.Wait()
+
+	if session.trace != nil {
+		session.trace.summary(os.Stderr)
+	}
 
 	err = session.restoreResult(protocolErr, childErr)
 	if err != nil {

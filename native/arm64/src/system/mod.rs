@@ -6,6 +6,7 @@ mod barrier;
 mod board;
 mod bti;
 mod cache;
+mod clock;
 mod console;
 mod ctrr;
 mod image;
@@ -25,6 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use barrier::Barrier;
 use board::Board;
 use cache::{Cache, Stop};
+use clock::Clock;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
 use mmu::{Access, Fault, Mmu};
@@ -190,7 +192,7 @@ pub struct Vp {
     far: u64,
     instructions: u64,
     idle_ticks: u64,
-    wall_clock: bool,
+    clock: Clock,
     entries: u64,
     assists: u64,
     breakdown: AssistCounts,
@@ -240,6 +242,11 @@ impl Vp {
         if matches!(&boot.target, Target::Xnu(_)) {
             eprintln!("VMApple | clock host_monotonic={wall_clock}");
         }
+        let install = matches!(&boot.target, Target::Xnu(dev) if dev.install && !dev.disk_boot);
+        let clock = Clock::new(install, wall_clock);
+        if clock == Clock::AwaitMux {
+            eprintln!("VMApple | restore clock virtual until USB mux session");
+        }
 
         Ok(Self {
             frame,
@@ -269,7 +276,7 @@ impl Vp {
             far: 0,
             instructions: 0,
             idle_ticks: 0,
-            wall_clock,
+            clock,
             entries: 0,
             assists: 0,
             breakdown: AssistCounts::default(),
@@ -518,9 +525,13 @@ impl Vp {
         // host if the generic timer follows wall time. Use 10 instructions
         // per 24 MHz tick for this isolated single-VP boot. The supervisor
         // and the boot watchdog still use the host monotonic clock.
-        if !self.wall_clock && matches!(self.boot.target, Target::Xnu(_)) {
+        if self.clock.virtual_time() && matches!(self.boot.target, Target::Xnu(_)) {
             return self.idle_ticks.saturating_add(self.instructions / 10);
         }
+        self.clock.ticks(self.host_ticks())
+    }
+
+    fn host_ticks(&self) -> u64 {
         (self.start.elapsed().as_nanos() * HZ as u128 / 1_000_000_000) as u64
     }
 
@@ -619,7 +630,7 @@ impl Vp {
                 break;
             }
 
-            if !self.wall_clock && matches!(self.boot.target, Target::Xnu(_)) {
+            if self.clock.virtual_time() && matches!(self.boot.target, Target::Xnu(_)) {
                 let delta = if pace {
                     let step = delta.min(PACED_STEP_TICKS);
                     if step >= MIN_SLEEP_TICKS {
@@ -641,7 +652,7 @@ impl Vp {
             } else {
                 UART_POLL_TICKS
             });
-            if self.wall_clock && step < MIN_SLEEP_TICKS {
+            if !self.clock.virtual_time() && step < MIN_SLEEP_TICKS {
                 std::thread::yield_now();
             } else {
                 std::thread::sleep(Duration::from_nanos(step * 1_000_000_000 / HZ));
@@ -814,6 +825,15 @@ impl Vp {
                     // outside an MMIO instruction. Recheck interrupts after DMA.
                     if dev.service_restore(ram, &mut self.cache, &self.gic.dist)? {
                         return Ok(());
+                    }
+                    if self.clock == Clock::AwaitMux && dev.mux_active() {
+                        let guest = self.ticks();
+                        let host = self.host_ticks();
+                        self.clock = Clock::Slew { host, guest };
+                        eprintln!(
+                            "VMApple | restore clock mux_active=true guest_minus_host_ms={} max_slew_ppm=125000",
+                            (i128::from(guest) - i128::from(host)) / i128::from(HZ / 1000)
+                        );
                     }
                     self.frame.exclusive_size = 0;
                     irq_poll = 0;
@@ -1134,7 +1154,7 @@ mod tests {
         vp.idle_ticks = HZ * 3600;
         vp.instructions = 10 * HZ;
         assert_eq!(vp.ticks(), HZ * 3601);
-        vp.wall_clock = true;
+        vp.clock = Clock::Host;
         vp.start = Instant::now() - Duration::from_secs(2);
         assert!((HZ * 2..HZ * 10).contains(&vp.ticks()));
     }

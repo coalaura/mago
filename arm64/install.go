@@ -320,6 +320,7 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 				break
 			}
 
+			session.purple.provisionEnd(name)
 			session.purple.report(name + "_end")
 			ui.Debug("VMApple | certificate checkpoint %s result=%s detail=%t", name, statusField(message["CHECKPOINT_RESULT"]), message["CHECKPOINT_ERROR"] != nil)
 

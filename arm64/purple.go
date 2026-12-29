@@ -49,9 +49,11 @@ type purpleProxy struct {
 
 	greetings, dials, dialErrors, protocolErrors int
 
-	checkpoints uint8
-	tx, rx      uint64
-	stopped     bool
+	checkpoints     uint8
+	checkpointStage string
+	checkpointStart relaySample
+	tx, rx          uint64
+	stopped         bool
 }
 
 type purpleChannel struct {
@@ -84,6 +86,11 @@ type purpleRelay struct {
 	work   sync.WaitGroup
 }
 
+type relaySample struct {
+	dials, opened, refused, dialErrors, protocolErrors int
+	tx, rx                                             uint64
+}
+
 var (
 	errPurpleProtocol = errors.New("invalid reverse proxy message")
 	errNoPublicIP     = errors.New("no public IPv4 endpoint")
@@ -102,6 +109,21 @@ func (p *purpleProxy) add(port uint16, phase purplePhase) {
 	p.channels = append(p.channels, &restoreMux{replyPort: port, purple: c})
 }
 
+func (p *purpleProxy) sample() relaySample {
+	return relaySample{p.dials, p.opened, p.refused, p.dialErrors, p.protocolErrors, p.tx, p.rx}
+}
+
+func (p *purpleProxy) provisionEnd(stage string) {
+	if p == nil || p.checkpointStage != stage {
+		return
+	}
+
+	before := p.checkpointStart
+	p.checkpointStage = ""
+	ui.Debug("VMApple | certificate relay phase=%s new_dials=%d connected=%d refused=%d dial_errors=%d protocol_errors=%d guest_to_host=%d host_to_guest=%d (all channels during checkpoint)",
+		stage, p.dials-before.dials, p.opened-before.opened, p.refused-before.refused, p.dialErrors-before.dialErrors, p.protocolErrors-before.protocolErrors, p.tx-before.tx, p.rx-before.rx)
+}
+
 // An erase restore may spend hours transferring the OS before the
 // certificate checkpoints. Reserve a fresh attempt at each one, even
 // if launchd rejected all the initial probes.
@@ -109,6 +131,9 @@ func (p *purpleProxy) provision(stage string) {
 	if p == nil {
 		return
 	}
+
+	p.checkpointStage = stage
+	p.checkpointStart = p.sample()
 
 	bit := uint8(1)
 
