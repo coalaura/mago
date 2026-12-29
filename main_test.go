@@ -381,6 +381,11 @@ func TestARM64BootCLI(t *testing.T) {
 		t.Fatal(parsed, err)
 	}
 
+	err = cliRun([]string{"mago", "-v", "arm64", "--restore", "apple", "--install", "--accept-license", "--capture-dir", "frames", "--network", "--boot-timeout", "15m"}, run)
+	if err != nil || parsed.timeout != 15*time.Minute || !parsed.install || !parsed.network || parsed.captureDir != "frames" || parsed.boot != "" {
+		t.Fatal(parsed, err)
+	}
+
 	timeouts := map[string]time.Duration{"0": 0, "45m": 45 * time.Minute}
 
 	for value, want := range timeouts {

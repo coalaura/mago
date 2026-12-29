@@ -216,6 +216,10 @@ impl Bus {
             .read_nvram(data)
     }
 
+    pub fn waiting_on_host(&self) -> bool {
+        self.functions[AUXILIARY_INDEX].usb.waiting_on_host()
+    }
+
     pub fn poll_restore(&mut self, dma: &mut Dma<'_>, dist: &Distributor) -> Result<bool> {
         let controller = &mut self.functions[AUXILIARY_INDEX];
         if controller.usb.connect()? {

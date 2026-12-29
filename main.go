@@ -281,14 +281,14 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "With --boot, try normal startup without the recovery command. Both disk images stay read-only and guest changes are discarded",
 	}, &cli.BoolFlag{
 		Name:  "network",
-		Usage: "With --boot, enable VirtIO networking via user-mode NAT (outbound host network access)",
+		Usage: "On disk boot (including after --install), enable VirtIO networking via user-mode NAT (outbound host network access)",
 	}, &cli.StringFlag{
 		Name:  "capture-dir",
-		Usage: "With --boot, save runtime.log and changed boot framebuffer PNGs in a new subdirectory",
+		Usage: "Save disk runtime.log and changed boot video PNGs (--boot or --install), plus separate restore frames on --install",
 	}, &cli.DurationFlag{
 		Name:  "boot-timeout",
 		Value: 30 * time.Minute,
-		Usage: "With --boot, request shutdown after this duration (e.g. 45m, 0 disables)",
+		Usage: "On disk boot (including after --install), request shutdown after this duration (e.g. 45m, 0 disables)",
 	}, &cli.BoolFlag{
 		Name:    "inspect-isc",
 		Aliases: []string{"inspect-preboot"},
@@ -307,7 +307,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Boot macOS 27.3.1 restore services (apple or local " + arm64.IPSWBuild + " IPSW). Probe only by default",
 	}, &cli.BoolFlag{
 		Name:  "install",
-		Usage: "Start experimental erase restore on a fresh 64 GiB sparse disk. Requires Apple signing online",
+		Usage: "Start experimental erase restore on a fresh 64 GiB sparse disk. Requires Apple signing online and enables a restore-only Apple HTTPS relay",
 	}, &cli.BoolFlag{
 		Name:  "accept-license",
 		Usage: "Accept Apple's macOS license for this installation",
@@ -379,8 +379,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return options{}, errors.New("--restore-log requires a filename and --inspect-isc")
 		case opts.tryMacOS && (!bootSet || opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")):
 			return options{}, errors.New("--try-macos requires --boot and excludes --inspect-isc, --repair-boot and --nvram-from")
-		case liveBootOptions && (!bootSet || opts.inspectISC):
-			return options{}, errors.New("--network, --capture-dir and --boot-timeout require a live --boot")
+		case liveBootOptions && ((!bootSet && !opts.install) || opts.inspectISC):
+			return options{}, errors.New("--network, --capture-dir and --boot-timeout require a live --boot or --install")
 		case cmd.IsSet("capture-dir") && strings.TrimSpace(opts.captureDir) == "":
 			return options{}, errors.New("--capture-dir needs a directory")
 		case opts.timeout < 0:

@@ -5,10 +5,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 // Supervisor pipe framing, shared with arm64/mux.go.
 const CONFIRM_WRITES: u8 = 254;
 const END_SESSION: u8 = 255;
+const POLL_HOST: u8 = 0x80;
 const MAX_TRANSFERS: u8 = 12;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -76,6 +78,7 @@ fn endpoints(mut bytes: &[u8]) -> Result<Endpoints> {
 
 #[derive(Default)]
 pub(super) struct Usb {
+    poll: Option<Instant>,
     stage: Stage,
     requests: VecDeque<Vec<u8>>,
     endpoints: Endpoints,
@@ -111,7 +114,23 @@ impl Usb {
             .push_back(vec![0, 64, 0, 0, self.endpoints.input, 1]);
     }
 
+    pub fn waiting_on_host(&self) -> bool {
+        self.poll.is_some() && !self.done
+    }
+
     pub fn connect(&mut self) -> Result<bool> {
+        // The outstanding bulk IN can stay pending while the guest waits
+        // for TLS data. A poll can submit OUT transfers without adding a
+        // second IN descriptor or disturbing the transfer sequence.
+        if self.stage == Stage::Session
+            && self.requests.is_empty()
+            && self
+                .poll
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(10))
+        {
+            self.exchange_batch(&[], io::stdin().lock(), io::stdout().lock(), false)?;
+            return Ok(!self.requests.is_empty());
+        }
         if self.stage != Stage::Connected {
             return Ok(false);
         }
@@ -123,11 +142,16 @@ impl Usb {
     // Child stdout is a private pipe, never the guest console. Each bulk IN
     // transfer is followed by a bounded batch of OUT transfers. Blocking here
     // pauses the single VP while the supervisor fetches restore components.
-    fn exchange(
+    fn exchange(&mut self, data: &[u8], input: impl Read, output: impl Write) -> Result<()> {
+        self.exchange_batch(data, input, output, true)
+    }
+
+    fn exchange_batch(
         &mut self,
         data: &[u8],
         mut input: impl Read,
         mut output: impl Write,
+        post_read: bool,
     ) -> Result<()> {
         // The guest can complete a larger mux packet than the bulk
         // request size, in particular when returning a failure log.
@@ -146,6 +170,8 @@ impl Usb {
             return Ok(());
         }
 
+        self.poll = (count & POLL_HOST != 0).then(Instant::now);
+        let count = count & !POLL_HOST;
         ensure!(count <= MAX_TRANSFERS, "invalid restore transfer count");
         for _ in 0..count {
             let mut size = [0; 4];
@@ -159,7 +185,9 @@ impl Usb {
             input.read_exact(&mut request[start..])?;
             self.requests.push_back(request);
         }
-        self.receive();
+        if post_read {
+            self.receive();
+        }
         Ok(())
     }
 
@@ -167,9 +195,10 @@ impl Usb {
         let (&[kind, ep], data) = reply
             .split_first_chunk::<2>()
             .context("short USB response")?;
-        // Each batch of OUT transfers queues one trailing bulk IN request.
+        // A poll's OUT transfers can cross the response to the
+        // existing IN. Only the guest response queues another read.
         ensure!(
-            self.requests.len() <= usize::from(MAX_TRANSFERS) + 1,
+            self.requests.len() <= 2 * usize::from(MAX_TRANSFERS) + 1,
             "too many queued USB requests"
         );
         if kind == 4 {
@@ -360,5 +389,20 @@ mod tests {
         bad[27] = 4;
         assert!(endpoints(&bad).is_err());
         assert!(Usb::default().response(&[1], false).is_err());
+    }
+    #[test]
+    fn idle_proxy_poll_keeps_one_outstanding_read() {
+        let mut usb = Usb::default();
+        let mut reply = vec![POLL_HOST | 1, 0, 0, 0, 16];
+        reply.extend([7; 16]);
+        usb.exchange_batch(&[], reply.as_slice(), Vec::new(), false)
+            .unwrap();
+        assert!(usb.poll.is_some());
+        assert_eq!(usb.next().unwrap().len(), 22);
+        assert!(usb.next().is_none());
+        usb.exchange_batch(&[], &[0][..], Vec::new(), false)
+            .unwrap();
+        assert!(usb.poll.is_none());
+        assert!(usb.next().is_none());
     }
 }

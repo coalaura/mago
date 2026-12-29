@@ -55,6 +55,7 @@ type firmwareTransfer struct {
 }
 
 type restoreMux struct {
+	purple                       *purpleChannel
 	bundle                       string // Nonempty only for a raw bootability reply.
 	image                        *asrImage
 	fetch                        *assetFetch
@@ -159,6 +160,10 @@ func (mux *restoreMux) controlChannel() bool {
 }
 
 func (mux *restoreMux) serviceName() string {
+	if mux.purple != nil {
+		return "PurpleReverseProxy"
+	}
+
 	if mux.image != nil {
 		return "ASR"
 	}
@@ -309,7 +314,7 @@ func (mux *restoreMux) recordSentAssets(before uint32, session *restoreSession) 
 func (mux *restoreMux) acknowledge(ack uint32, session *restoreSession) {
 	// Only new ACKs during a transfer count toward the install watchdog.
 	replyOrFirmware := mux.replyPort != 0 || len(mux.firmware) != 0
-	if ack != mux.acknowledged && (replyOrFirmware || mux.controlChannel() && session.fileName != "") {
+	if mux.purple == nil && ack != mux.acknowledged && (replyOrFirmware || mux.controlChannel() && session.fileName != "") {
 		session.monitor.advance()
 	}
 
@@ -356,6 +361,10 @@ func (mux *restoreMux) acknowledgeFirmware(ack uint32) {
 // An IN transfer can contain a partial length, part of a plist, or
 // multiple plists. Only advance the protocol on complete messages.
 func (mux *restoreMux) consume(data []byte, session *restoreSession) error {
+	if mux.purple != nil {
+		return mux.purpleInput(data)
+	}
+
 	if mux.image != nil {
 		return mux.consumeASR(data)
 	}
@@ -423,7 +432,7 @@ func (mux *restoreMux) streamDrained() bool {
 }
 
 func (mux *restoreMux) drained() bool {
-	if !mux.streamDrained() {
+	if mux.purple != nil || !mux.streamDrained() {
 		return false
 	}
 
@@ -503,6 +512,16 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 
 	data := frame[start:]
 
+	if mux.purple != nil {
+		mux.purple.window = int(order.Uint16(frame[30:])) << 8
+
+		if flags&muxRST != 0 {
+			mux.closed = true
+
+			return nil, nil
+		}
+	}
+
 	if flags&muxRST != 0 {
 		return nil, mux.reset(flags, seq, ack, data, session)
 	}
@@ -519,6 +538,13 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 		mux.acknowledged = ack
 
 		packets = append(packets, mux.packet(muxACK, nil))
+
+		if mux.purple != nil {
+			err := mux.purpleHello()
+			if err != nil {
+				return nil, err
+			}
+		}
 
 		if mux.image != nil {
 			return packets, nil
@@ -566,7 +592,7 @@ func (mux *restoreMux) accept(frame []byte, session *restoreSession) ([][]byte, 
 	}
 
 	if flags&muxFIN != 0 {
-		drained := mux.drained() || mux.finalAcknowledged(session)
+		drained := mux.purple != nil || mux.drained() || mux.finalAcknowledged(session)
 
 		if !drained || seq+uint32(len(data)) != mux.received {
 			return nil, errors.New("premature restore disconnect")
@@ -722,6 +748,25 @@ func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byt
 	if len(frame) >= muxHeader && order.Uint32(frame) == muxTCP && order.Uint16(frame[18:]) != restoreLocal {
 		local := order.Uint16(frame[18:])
 
+		channel := session.purple.lookup(local)
+		if channel != nil {
+			channel.tx = link.control.tx
+			channel.rx = link.control.rx
+
+			packets, err := channel.accept(frame, session)
+			if err != nil {
+				ui.Debug("VMApple | PurpleReverseProxy channel closed phase=%d error=%v", channel.purple.phase, err)
+
+				channel.closed = true
+				packets = [][]byte{channel.packet(muxRST, nil)}
+			}
+
+			link.control.tx = channel.tx
+			link.control.rx = channel.rx
+
+			return packets, nil
+		}
+
 		for position, service := range session.services {
 			if local != 0 && service.local == local {
 				index = position
@@ -796,6 +841,10 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 			ui.Debug(restoreStatsFormat, session.asyncRequests, session.asyncWaits, session.assetStats(), len(session.services))
 		}
 
+		if session.purple != nil {
+			session.purple.close()
+		}
+
 		session.closeServices()
 	}()
 
@@ -823,7 +872,7 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 		if first {
 			packets = [][]byte{control.packet(muxSYN, nil)}
 		} else {
-			packets, err = link.receive(frame[:size], session)
+			packets, err = link.exchange(frame[:size], session)
 			if err != nil {
 				return err
 			}
@@ -845,6 +894,10 @@ func serveRestore(reader io.Reader, writer io.Writer, session *restoreSession) e
 
 		batch = batch[:1]
 		batch[0] = byte(len(packets))
+
+		if session.purple.polling() {
+			batch[0] |= purplePoll
+		}
 
 		for _, packet := range packets {
 			batch = binary.BigEndian.AppendUint32(batch, uint32(len(packet)))

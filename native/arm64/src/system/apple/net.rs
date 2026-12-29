@@ -54,12 +54,14 @@ const CHECKSUM: ChecksumState = ChecksumState {
 struct Drops {
     rx: AtomicU64,
     limited_mss: AtomicU64,
+    syn_replies: AtomicU64,
     rejected: AtomicU64,
 }
 
 struct Adapter {
     drops: Arc<Drops>,
     driver: DefaultDriver,
+    pending_syn: Vec<SynReply>,
     rx: sync_mpsc::SyncSender<Vec<u8>>,
 }
 
@@ -135,6 +137,95 @@ fn limit_mss(frame: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+// Consomme treats a duplicate SYN in SYN-RECEIVED as an out-of-window
+// segment and sends an empty ACK. Repeat the actual SYN-ACK instead.
+// Only replay an unexpired, checksum-verified reply for the same tuple
+// and initial sequence. Do not retain any application payload.
+struct SynReply {
+    tuple: [u8; 12],
+    expected: u32,
+    created: WallInstant,
+    frame: Vec<u8>,
+}
+
+fn handshake(frame: &[u8], tx: bool) -> Option<([u8; 12], u32, u8)> {
+    let Some(Packet::Tcp(_, flags, payload)) = Packet::parse(frame, tx) else {
+        return None;
+    };
+    if flags & TCP_SYN != 0 && (payload != 0 || flags & (TCP_RST | 1) != 0) {
+        return None;
+    }
+    let ip = &frame[14..];
+    let length = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let (header, tcp) = ip[..length].split_at(usize::from(ip[0] & 15) * 4);
+    if checksum(header, 0) != 0 || tcp_checksum(header, tcp) != 0 {
+        return None;
+    }
+    let mut tuple = [0; 12];
+    let seq = if tx {
+        tuple[..8].copy_from_slice(&ip[12..20]);
+        tuple[8..].copy_from_slice(&tcp[..4]);
+        u32::from_be_bytes(tcp[4..8].try_into().ok()?).wrapping_add(1)
+    } else {
+        tuple[..4].copy_from_slice(&ip[16..20]);
+        tuple[4..8].copy_from_slice(&ip[12..16]);
+        tuple[8..10].copy_from_slice(&tcp[2..4]);
+        tuple[10..].copy_from_slice(&tcp[..2]);
+        u32::from_be_bytes(tcp[8..12].try_into().ok()?)
+    };
+    Some((tuple, seq, flags & TCP_CONTROL_MASK))
+}
+
+impl Adapter {
+    fn repeat_syn_ack(&mut self, frame: &[u8]) -> bool {
+        if self.pending_syn.is_empty() {
+            return false;
+        }
+        let Some((tuple, expected, flags)) = handshake(frame, true) else {
+            return false;
+        };
+        let Some(i) = self.pending_syn.iter().position(|old| old.tuple == tuple) else {
+            return false;
+        };
+        let old = &self.pending_syn[i];
+        if flags != TCP_SYN
+            || expected != old.expected
+            || old.created.elapsed() >= Duration::from_secs(8)
+        {
+            self.pending_syn.swap_remove(i);
+            return false;
+        }
+        if self.rx.try_send(old.frame.clone()).is_err() {
+            return false;
+        }
+        self.drops.syn_replies.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn remember_syn_ack(&mut self, frame: &[u8]) {
+        if !matches!(Packet::parse(&frame[HEADER..],false),Some(Packet::Tcp(_,flags,0)) if flags&(TCP_RST|TCP_SYN)!=0)
+        {
+            return;
+        }
+        let Some((tuple, expected, flags)) = handshake(&frame[HEADER..], false) else {
+            return;
+        };
+        self.pending_syn
+            .retain(|old| old.tuple != tuple && old.created.elapsed() < Duration::from_secs(8));
+        if flags == TCP_SYN_ACK {
+            if self.pending_syn.len() >= 64 {
+                self.pending_syn.remove(0);
+            }
+            self.pending_syn.push(SynReply {
+                tuple,
+                expected,
+                created: WallInstant::now(),
+                frame: frame.to_vec(),
+            });
+        }
+    }
+}
+
 impl Client for Adapter {
     fn driver(&self) -> &dyn Driver {
         &self.driver
@@ -158,6 +249,7 @@ impl Client for Adapter {
             self.drops.limited_mss.fetch_add(1, Ordering::Relaxed);
         }
 
+        self.remember_syn_ack(&frame);
         if self.rx.try_send(frame).is_err() {
             self.drops.rx.fetch_add(1, Ordering::Relaxed);
         }
@@ -173,6 +265,7 @@ fn worker(
     let mut pool = DefaultPool::new();
     let mut adapter = Adapter {
         driver: pool.driver(),
+        pending_syn: Vec::new(),
         drops: Arc::clone(&drops),
         rx,
     };
@@ -181,12 +274,12 @@ fn worker(
     let mut deadline = Instant::now();
 
     pool.run_until(poll_fn(|cx| {
-        let mut access = stack.access(&mut adapter);
-
         for index in 0..TX_BATCH {
             match Pin::new(&mut tx).poll_next(cx) {
                 Poll::Ready(Some(frame)) => {
-                    if let Err(reason) = access.send(&frame[HEADER..], &CHECKSUM) {
+                    if !adapter.repeat_syn_ack(&frame[HEADER..])
+                        && let Err(reason) = stack.access(&mut adapter).send(&frame[HEADER..], &CHECKSUM)
+                    {
                         let count = drops.rejected.fetch_add(1, Ordering::Relaxed) + 1;
                         if count <= 16 || count.is_power_of_two() {
                             // Do not log the embedded address tuple.
@@ -220,7 +313,7 @@ fn worker(
             }
         }
 
-        access.poll(cx);
+        stack.access(&mut adapter).poll(cx);
         // Retry pending DNS and transport work even without fresh TX.
         if timer.poll_until(cx, deadline).is_ready() {
             deadline = Instant::now().saturating_add(Duration::from_millis(10));
@@ -313,12 +406,13 @@ impl Net {
         if self.sent != 0 || self.delivered != 0 {
             let traffic = &self.traffic;
             eprintln!(
-                "VMApple | TCPv4 ACK_tx/rx={}/{} payload_bytes_tx/rx={}/{} limited_synack_mss={} pacing={}",
+                "VMApple | TCPv4 ACK_tx/rx={}/{} payload_bytes_tx/rx={}/{} limited_synack_mss={} repeated_synack={} pacing={}",
                 traffic.ack[0],
                 traffic.ack[1],
                 traffic.payload[0],
                 traffic.payload[1],
                 self.drops.limited_mss.load(Ordering::Relaxed),
+                self.drops.syn_replies.load(Ordering::Relaxed),
                 self.pace_tcp()
             );
             eprintln!(
@@ -603,7 +697,10 @@ mod tests {
 
     #[test]
     fn tcp_worker_handshake_and_data() {
-        use std::{io::Read, net::TcpListener};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut params = ConsommeParams::new().unwrap();
@@ -624,6 +721,9 @@ mod tests {
         assert_eq!(stats.limited_mss.load(Ordering::Relaxed), 1);
         assert_eq!(&eth[42..46], &101u32.to_be_bytes());
         let ack = u32::from_be_bytes(eth[38..42].try_into().unwrap()).wrapping_add(1);
+        tx.try_send(segment(port, 100, 0, 2, &[])).unwrap();
+        let repeated = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(repeated, reply);
         tx.try_send(segment(port, 101, ack, 0x10, &[])).unwrap();
         tx.try_send(segment(port, 101, ack, 0x18, b"hello"))
             .unwrap();
@@ -633,8 +733,22 @@ mod tests {
         let mut buf = [0; 5];
         stream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hello");
+        stream.write_all(b"reply").unwrap();
+        let mut received = false;
+        for _ in 0..4 {
+            let frame = rx.recv_timeout(timeout).unwrap();
+            let eth = &frame[HEADER..];
+            assert_eq!(tcp_checksum(&eth[14..34], &eth[34..]), 0);
+            if eth.ends_with(b"reply") {
+                assert_eq!(&eth[42..46], &106u32.to_be_bytes());
+                received = true;
+                break;
+            }
+        }
+        assert!(received);
         tx.close_channel();
         task.join().unwrap();
+        assert_eq!(stats.syn_replies.load(Ordering::Relaxed), 1);
         assert_eq!(stats.rejected.load(Ordering::Relaxed), 0);
     }
 

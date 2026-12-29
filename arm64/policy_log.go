@@ -19,6 +19,9 @@ type restoreLogMarker struct {
 
 var restoreLogMarkers = [...]restoreLogMarker{
 	{"(optional): RestoreLocalPolicy", "optional_RestoreLocalPolicy_missing"},
+	{"PurpleReverseProxy control ready version=2", "host_proxy_ready"},
+	{"PurpleReverseProxy HTTPS connected", "proxy_upstream_connected"},
+	{"destination outside Apple HTTPS scope", "proxy_destination_refused"},
 	{"Successfully spawned PurpleReverseProxy", "guest_proxy_spawned"},
 	{"no PurpleReverseProxy service on this transport", "host_proxy_unavailable"},
 	{"Remote Policy Reset: Success!", "remote_policy_reset"},

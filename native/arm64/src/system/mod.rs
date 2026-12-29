@@ -588,6 +588,9 @@ impl Vp {
                 (false, false)
             };
 
+            // While the host is relaying a restore request, avoid
+            // fast-forwarding guest timers past the upstream response.
+            let proxy_pending = matches!(&self.boot.target,Target::Xnu(dev) if !dev.disk_boot && dev.proxy_pending());
             let now = self.ticks();
             let next_interrupt = self
                 .timers
@@ -597,9 +600,9 @@ impl Vp {
                 .min()
                 .or(self.live().then_some(UART_POLL_TICKS));
             let (delta, pace) = match next_interrupt {
-                Some(delta) => (delta, pace_tcp),
+                Some(delta) => (delta, pace_tcp || proxy_pending),
                 // A disk guest can still wake on RX or a shutdown request.
-                None if disk_boot => (DISK_IDLE_POLL_TICKS, true),
+                None if disk_boot || proxy_pending => (DISK_IDLE_POLL_TICKS, true),
                 None => bail!("WFI with no interrupt source"),
             };
             if delta == 0 {
@@ -668,6 +671,11 @@ impl Vp {
                     eprintln!("VMApple | both disks flushed on reset or fault");
                 }
             }
+        }
+        if let Target::Xnu(dev) = &mut self.boot.target
+            && !dev.disk_boot
+        {
+            dev.sample_restore(ram, true);
         }
         result.with_context(|| {
             let location = format!(
@@ -747,12 +755,15 @@ impl Vp {
             // The supervisor bounds both XNU probes and cold boots. Installs
             // have an inactivity watchdog covering execution and WFI alike.
             if let Target::Xnu(dev) = &mut self.boot.target {
+                if !dev.disk_boot && self.entries.is_multiple_of(16384) {
+                    dev.sample_restore(ram, false);
+                }
                 if dev.disk_boot {
                     if !dev.xnu_userspace {
                         if self.frame.pc >> 48 == 0xffff {
                             dev.observe_kernel_entry(ram, &self.mmu, &self.frame.x);
                         }
-                        dev.observe_video(ram, self.frame.x[0]);
+                        dev.observe_video(ram, self.frame.x[0], None);
                     }
 
                     if self.entries.is_multiple_of(1024) {
@@ -1001,7 +1012,7 @@ impl Vp {
                         && !dev.xnu_userspace
                     {
                         dev.xnu_userspace = true;
-                        dev.observe_video(ram, 0);
+                        dev.observe_video(ram, 0, Some(&self.mmu));
                         eprintln!(
                             "VMApple | XNU first EL0 return PC={:#x} instructions={}",
                             self.frame.pc, self.instructions

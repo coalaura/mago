@@ -43,6 +43,7 @@ type restoreMedia struct {
 }
 
 type restoreSession struct {
+	purple                       *purpleProxy
 	fileName                     string
 	fileData                     *bootStream
 	services                     []*restoreMux
@@ -270,7 +271,7 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 		}
 
 		if !complete && (name == "create_production_ucrt" || name == "create_production_dcrt") {
-			ui.Debug("VMApple | %s: no PurpleReverseProxy service on this transport. Guest certificate issuance may be unavailable", name)
+			session.purple.provision(name)
 		}
 
 		if complete && (name == "generate_default_local_policy" || name == "macos_create_recovery_local_policy") {

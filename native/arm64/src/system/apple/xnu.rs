@@ -818,6 +818,12 @@ pub fn xnu(dir: &Path, state: &Path, install: bool, verbose: bool, watch: bool) 
     ram.write_at(TRUST + 8, &trust)?;
     ram.write_at(ARGS, &boot_args(base))?;
     load_disk(dir, &ram)?;
+    if install
+        && let Some(path) = std::env::var_os("MAGO_ARM64_RESTORE_CAPTURE").filter(|p| !p.is_empty())
+    {
+        dev.capture = Some(super::capture::Capture::new(path.into(), 0));
+        dev.observe_video(&ram, base + ARGS, None);
+    }
     if watch {
         let view = ram.clone();
         let title = dev.watch.get_or_insert_default().title.clone();

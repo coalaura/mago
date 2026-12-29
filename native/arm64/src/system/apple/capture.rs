@@ -32,7 +32,9 @@ struct Video {
 impl Video {
     // XNU pexpert/arm64/boot.h, boot_args v2. Depth also packs scale and rotation.
     fn parse(board: Board, args: &[u8; BOOT_ARGS_BYTES]) -> Option<Self> {
-        let base = word(args, 40);
+        // XNU initialize_screen uses bit 0 to mark a physical address.
+        let raw = word(args, 40);
+        let base = if raw & 1 != 0 { raw & !3 } else { raw };
         let stride = word(args, 56) as usize;
         let width = word(args, 64) as usize;
         let height = word(args, 72) as usize;
@@ -162,7 +164,14 @@ impl Capture {
         );
     }
 
-    pub fn observe(&mut self, board: Board, ram: &GuestMemory, x0: u64, userspace: bool) {
+    pub fn observe(
+        &mut self,
+        board: Board,
+        ram: &GuestMemory,
+        x0: u64,
+        userspace: bool,
+        mmu: Option<&Mmu>,
+    ) {
         if self.finished_probe {
             return;
         }
@@ -172,19 +181,29 @@ impl Capture {
             let saved = self.candidate.filter(|&offset| {
                 descriptor(board, ram, offset).is_some_and(|(_, root)| plausible_tree(ram, root))
             });
+            let mut pe_video = None;
             let offset = saved
                 .filter(|&offset| {
                     descriptor(board, ram, offset)
                         .is_some_and(|(args, _)| Video::parse(board, &args).is_some())
                 })
-                .or_else(|| find_descriptor(board, ram))
+                .or_else(|| scan_handoff(board, ram, mmu, &mut pe_video))
                 .or(saved);
             if let Some(offset) = offset {
                 self.handoff(board, ram, offset);
-            } else {
-                eprintln!(
-                    "VMApple | framebuffer unavailable: no unique validated boot_args by XNU userspace"
-                );
+            }
+            if self.video.is_none() {
+                if let Some(video) = pe_video {
+                    eprintln!(
+                        "VMApple | framebuffer source=PE_Video {}x{} stride={} depth={}",
+                        video.width, video.height, video.stride, video.depth
+                    );
+                    self.video = Some(video);
+                } else {
+                    eprintln!(
+                        "VMApple | framebuffer unavailable: no unique mapped boot video or PE_Video by XNU userspace"
+                    );
+                }
             }
             return;
         }
@@ -283,7 +302,11 @@ impl Capture {
         } else {
             format!("{:03}", self.count)
         };
-        let name = format!("boot-{}-{suffix}.png", self.attempt);
+        let name = if self.attempt == 0 {
+            format!("restore-{suffix}.png")
+        } else {
+            format!("boot-{}-{suffix}.png", self.attempt)
+        };
         let file = File::create_new(self.dir.join(&name))?;
         let mut output = BufWriter::new(file);
         {
@@ -345,10 +368,75 @@ fn plausible_tree(ram: &GuestMemory, root: u64) -> bool {
         && matches!(ram.read_plain::<u32>(root + 4), Ok(1..=4096))
 }
 
+// ARM PE_init_platform copies Boot_Video into PE_state with reordered
+// fields and this fixed pixel-format string. This survives the iBoot
+// handoff even if XNU has already reclaimed the original boot arguments.
+const PE_FORMAT: &[u8] = b"BBBBBBBBGGGGGGGGRRRRRRRR\0";
+fn platform_video(
+    board: Board,
+    ram: &GuestMemory,
+    mmu: Option<&Mmu>,
+    marker: u64,
+) -> Option<Video> {
+    let start = marker.checked_sub(48)?;
+    board.ram(board.base.checked_add(start)?, 144)?;
+    let mut pe = [0u8; 144];
+    ram.read_at(start, &mut pe).ok()?;
+    if !pe[48..].starts_with(PE_FORMAT) || pe[128] > 3 || !(1..=4).contains(&pe[129]) {
+        return None;
+    }
+    let field = |at: usize| u64::from_le_bytes(pe[at..at + 8].try_into().unwrap());
+    if !matches!(field(32), 30 | 32) || field(112) != 0 {
+        return None;
+    }
+    let len = usize::try_from(field(8).checked_mul(field(24))?).ok()?;
+    if len == 0 || len > MAX_FRAME_BYTES || (field(120) != 0 && field(120) < len as u64) {
+        return None;
+    }
+    let mut args = [0; BOOT_ARGS_BYTES];
+    let base = field(0);
+    let physical = if base >> 48 == 0xffff {
+        let mmu = mmu?;
+        let first = mmu.walk(ram, base, false, Access::Read).ok()?;
+        board.ram(first, len)?;
+        // A PE virtual mapping is usable by the linear image reader only
+        // if every page is present and physically consecutive.
+        let mut delta = 4096 - (base & 4095);
+        while delta < len as u64 {
+            if mmu
+                .walk(ram, base.checked_add(delta)?, false, Access::Read)
+                .ok()?
+                != first + delta
+            {
+                return None;
+            }
+            delta += 4096;
+        }
+        first
+    } else {
+        base
+    };
+    args[40..48].copy_from_slice(&physical.to_le_bytes());
+    args[56..88].copy_from_slice(&pe[8..40]);
+    Video::parse(board, &args)
+}
+
+#[cfg(test)]
+fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
+    scan_handoff(board, ram, None, &mut None)
+}
+
 // boot_args is naturally aligned, not necessarily page aligned. Scan chunks
 // once, at the first return to userspace. Reject conflicting video descriptors.
 // Only look for ABI headers, never pixel patterns.
-fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
+fn scan_handoff(
+    board: Board,
+    ram: &GuestMemory,
+    mmu: Option<&Mmu>,
+    pe_video: &mut Option<Video>,
+) -> Option<u64> {
+    let mut pe_count = 0;
+    let mut pe_conflict = false;
     let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
     let mut found = None;
     let mut video = None;
@@ -361,6 +449,17 @@ fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
         let bytes = chunk.len().min(board.size - base);
         ram.read_at(base as u64, &mut chunk[..bytes]).ok()?;
         for (index, header) in chunk[..bytes].chunks_exact(BOOT_ARGS_ALIGN).enumerate() {
+            if header == &PE_FORMAT[..8] && pe_count < 4096 {
+                pe_count += 1;
+                if let Some(current) =
+                    platform_video(board, ram, mmu, (base + index * BOOT_ARGS_ALIGN) as u64)
+                {
+                    if pe_video.is_some_and(|prior| prior != current) {
+                        pe_conflict = true
+                    }
+                    *pe_video = Some(current);
+                }
+            }
             if !matches!(header[..4], [1 | 2, 0, 1 | 2, 0]) {
                 continue;
             }
@@ -370,6 +469,7 @@ fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
             }
             candidates += 1;
             if candidates > SCAN_HEADER_LIMIT {
+                *pe_video = None;
                 eprintln!("VMApple | boot_args scan header limit exceeded");
                 return None;
             }
@@ -395,6 +495,14 @@ fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
         "VMApple | boot_args scan headers={candidates} tree_rejected={tree_rejected} validated={valid} video={} conflict={conflicting}",
         video.is_some()
     );
+    if pe_conflict || pe_count >= 4096 || conflicting {
+        *pe_video = None;
+    }
+    eprintln!(
+        "VMApple | PE_Video scan mapped={} conflict={pe_conflict} limit={}",
+        pe_video.is_some(),
+        pe_count >= 4096
+    );
     match video {
         Some((offset, _)) if !conflicting => Some(offset),
         None if valid == 1 => found,
@@ -409,6 +517,36 @@ fn word(args: &[u8; BOOT_ARGS_BYTES], start: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_video_fallback_requires_unique_mapped_surface() {
+        let board = Board::apple(65536);
+        let ram = GuestMemory::allocate(board.size);
+        let mut pe = [0u8; 144];
+        for (off, n) in [
+            (0, board.base + 32769),
+            (8, 64),
+            (16, 16),
+            (24, 16),
+            (32, 32),
+        ] {
+            pe[off..off + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        pe[48..48 + PE_FORMAT.len()].copy_from_slice(PE_FORMAT);
+        pe[129] = 1;
+        ram.write_at(4096, &pe).unwrap();
+        let mut capture = Capture::new(PathBuf::new(), 1);
+        capture.observe(board, &ram, 0, true, None);
+        assert_eq!(capture.video.unwrap().offset, 32768);
+        pe[..8].copy_from_slice(&(board.base + 40960).to_le_bytes());
+        ram.write_at(8192, &pe).unwrap();
+        let mut ambiguous = Capture::new(PathBuf::new(), 1);
+        ambiguous.observe(board, &ram, 0, true, None);
+        assert!(ambiguous.video.is_none());
+        pe[49] = 0;
+        ram.write_at(8192, &pe).unwrap();
+        assert!(platform_video(board, &ram, None, 8192 + 48).is_none());
+    }
 
     #[test]
     fn padded_boot_video_and_invalid_ranges() {
@@ -470,11 +608,11 @@ mod tests {
         ram.write_at(4088, &[0; BOOT_ARGS_BYTES]).unwrap();
         ram.write_at(4096, &partial).unwrap();
         let mut probe = Capture::new(PathBuf::new(), 1);
-        probe.observe(board, &ram, board.base + 4096, false);
+        probe.observe(board, &ram, board.base + 4096, false, None);
         assert!(probe.video.is_none() && !probe.finished_probe);
 
         ram.write_at(4096, &args).unwrap();
-        probe.observe(board, &ram, 0, true);
+        probe.observe(board, &ram, 0, true, None);
         assert_eq!(probe.video.unwrap().offset, 32768);
         assert_eq!(find_descriptor(board, &ram), Some(4096));
         ram.write_at(8192, &args).unwrap();
@@ -489,7 +627,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mago-capture-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let mut capture = Capture::new(dir.clone(), 1);
-        capture.observe(board, &ram, board.base + 4096, false);
+        capture.observe(board, &ram, board.base + 4096, false, None);
         capture.sample(&ram, false);
         capture.sample(&ram, true);
         assert_eq!(capture.count, 1);

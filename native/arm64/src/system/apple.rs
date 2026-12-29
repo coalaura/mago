@@ -152,6 +152,7 @@ pub(super) struct Devices {
     shutdown_started: Option<Instant>,
     power_pressed_at: Option<Instant>,
     power_released: bool,
+    power_armed_pulse: bool,
     pub(super) host_stop: bool,
     pub(super) reference_boot: bool,
     pub(super) user_calls: u64,
@@ -275,14 +276,26 @@ impl Devices {
             .unwrap_or_default()
     }
 
-    pub(super) fn observe_video(&mut self, ram: &GuestMemory, x0: u64) {
+    pub(super) fn observe_video(&mut self, ram: &GuestMemory, x0: u64, mmu: Option<&Mmu>) {
         if let Some(capture) = &mut self.capture {
-            capture.observe(self.board, ram, x0, self.xnu_userspace);
+            capture.observe(self.board, ram, x0, self.xnu_userspace, mmu);
         }
     }
     pub(super) fn observe_kernel_entry(&mut self, ram: &GuestMemory, mmu: &Mmu, registers: &[u64]) {
         if let Some(capture) = &mut self.capture {
             capture.kernel_entry(ram, mmu, registers);
+        }
+    }
+
+    pub(super) fn sample_restore(&mut self, ram: &GuestMemory, finish: bool) {
+        if let Some(capture) = &mut self.capture {
+            capture.sample(ram, finish);
+            if finish {
+                eprintln!(
+                    "VMApple | restore framebuffer summary pngs={}",
+                    capture.count()
+                );
+            }
         }
     }
 
@@ -326,16 +339,23 @@ impl Devices {
     }
 
     fn update_power_pulse(&mut self, dist: &Distributor, armed: bool, expired: bool) -> bool {
-        // Do not lose the edge before the guest unmasks the input.
-        if let Some(press) = self.power_pressed_at {
-            if !self.power_released && (expired || press.elapsed() >= POWER_PRESS) {
+        // A masked pin can still be polled through GPIODATA. If the
+        // driver arms the pin later, give it one complete additional
+        // pulse. Never force the interrupt past GPIOIE.
+        if let Some(press) = self.power_pressed_at
+            && !self.power_released
+        {
+            if expired || press.elapsed() >= POWER_PRESS {
                 self.platform.power(false, dist);
                 self.power_released = true;
                 return true;
             }
-        } else if armed && !expired {
+        } else if !expired && (self.power_pressed_at.is_none() || armed && !self.power_armed_pulse)
+        {
             self.platform.power(true, dist);
             self.power_pressed_at = Some(Instant::now());
+            self.power_armed_pulse = armed;
+            self.power_released = false;
             return true;
         }
         false
@@ -362,7 +382,11 @@ impl Devices {
 
             // Only a disposable trial may shorten the grace for a masked GPIO.
             let pulse_sent = self.power_pressed_at.is_some();
-            let masked_trial = self.trial && !pulse_sent && start.elapsed() >= MASKED_TRIAL_GRACE;
+            let masked_trial = self.trial
+                && !armed
+                && !self.power_armed_pulse
+                && self.power_released
+                && start.elapsed() >= MASKED_TRIAL_GRACE;
             if expired || masked_trial {
                 eprintln!(
                     "VMApple | shutdown grace ended armed={armed} pulse_sent={pulse_sent} masked_trial={masked_trial}"
@@ -388,6 +412,13 @@ impl Devices {
             cache,
         };
         Ok(bus.poll_net(&mut dma, dist)? || transition)
+    }
+
+    pub(super) fn proxy_pending(&self) -> bool {
+        self.platform
+            .bus
+            .as_ref()
+            .is_some_and(pci::Bus::waiting_on_host)
     }
 
     pub(super) fn service_restore(
@@ -459,6 +490,7 @@ impl Devices {
             shutdown_started: None,
             power_pressed_at: None,
             power_released: false,
+            power_armed_pulse: false,
             host_stop: false,
             reference_boot: false,
             user_calls: 0,
@@ -1208,7 +1240,7 @@ mod tests {
 
         dev.shutdown_started = Some(Instant::now() - SHUTDOWN_GRACE - Duration::from_secs(1));
         dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
-        assert!(dev.host_stop && dev.power_pressed_at.is_none());
+        assert!(dev.host_stop && dev.power_released);
     }
 
     #[test]
@@ -1218,8 +1250,11 @@ mod tests {
         let ram = dev.memory(&[0; 4]).unwrap();
         dev.stop.store(true, Ordering::Release);
         dev.shutdown_started = Some(Instant::now() - Duration::from_secs(3));
-        assert!(!dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
-        assert!(!dev.host_stop && dev.power_pressed_at.is_none());
+        assert!(dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(!dev.host_stop && !dev.power_armed_pulse);
+        dev.power_pressed_at = Some(Instant::now() - POWER_PRESS);
+        assert!(dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(dev.power_released);
         dev.platform.enable_power_button();
         assert!(dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
         assert!(dev.power_pressed_at.is_some() && !dev.power_released);
@@ -1236,8 +1271,11 @@ mod tests {
         let ram = dev.memory(&[0; 4]).unwrap();
         dev.trial = true;
         dev.stop.store(true, Ordering::Release);
+        dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
+        assert!(!dev.power_released && !dev.power_armed_pulse);
+        dev.power_pressed_at = Some(Instant::now() - POWER_PRESS);
         dev.shutdown_started = Some(Instant::now() - Duration::from_secs(3));
         dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
-        assert!(dev.host_stop && dev.power_pressed_at.is_none());
+        assert!(dev.host_stop && dev.power_released);
     }
 }

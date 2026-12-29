@@ -211,6 +211,24 @@ func Run(ctx context.Context, opts Options) error {
 		ui.Log.Stepln(message)
 	}
 
+	var restoreCapture string
+
+	if opts.Install && opts.CaptureDir != "" {
+		err := os.MkdirAll(opts.CaptureDir, 0700)
+		if err != nil {
+			return err
+		}
+
+		path, err := os.MkdirTemp(opts.CaptureDir, "restore-")
+		if err != nil {
+			return err
+		}
+
+		restoreCapture = path
+
+		fmt.Fprintf(os.Stderr, "VMApple | restore framebuffer capture directory %s\n", path)
+	}
+
 	var stopMonitor func()
 
 	child := ctx
@@ -229,6 +247,11 @@ func Run(ctx context.Context, opts Options) error {
 
 	if session != nil {
 		session.ctx = child
+
+		if opts.Install {
+			cmd.Env = append(cmd.Environ(), "MAGO_ARM64_RESTORE_CAPTURE="+restoreCapture)
+			session.purple = &purpleProxy{ctx: child, dial: dialPurple}
+		}
 
 		err = runRestoreChild(cmd, session)
 
@@ -337,10 +360,6 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 // across both stages. No restore media is passed to the second process.
 func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fresh *restoreSession) error {
 	timeout := opts.BootTimeout
-
-	if fresh != nil {
-		timeout = 30 * time.Minute
-	}
 
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -505,7 +524,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	cmd.WaitDelay = 45 * time.Second
 
 	cmd.Cancel = func() error {
-		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (20s grace)\n", ctx.Err())
+		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (up to 20s grace)\n", ctx.Err())
 
 		return writer.Close()
 	}

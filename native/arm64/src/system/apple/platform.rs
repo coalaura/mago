@@ -122,7 +122,8 @@ impl Platform {
     }
 
     fn drive_power(&mut self, pressed: bool) {
-        if self.power_pressed != pressed
+        if self.gpio[0] & POWER == 0
+            && self.power_pressed != pressed
             && self.gpio[1] & POWER == 0
             && (self.gpio[2] & POWER != 0 || pressed == (self.gpio[3] & POWER != 0))
         {
@@ -208,7 +209,10 @@ impl Platform {
                 PL061_ID[(off - GPIO_ID_START) / 4]
             }
             (GPIO, 0..=0x3fc, 1 | 4, _) => {
-                if self.power_pressed && off & (4 * POWER as usize) != 0 {
+                if self.gpio[0] & POWER == 0
+                    && self.power_pressed
+                    && off & (4 * POWER as usize) != 0
+                {
                     POWER.into()
                 } else {
                     0
@@ -274,6 +278,11 @@ mod tests {
         platform.access(GPIO + 0x40c, &mut [POWER], false).unwrap();
         platform.drive_power(true);
         assert!(platform.power_raw() && !platform.power_irq());
+        let mut data = [0u8; 4];
+        platform.access(GPIO + 0x20, &mut data, true).unwrap();
+        assert_eq!(data[0], POWER);
+        platform.access(GPIO + 0x418, &mut data, true).unwrap();
+        assert_eq!(data[0], 0);
 
         platform.access(GPIO + 0x410, &mut [POWER], false).unwrap();
         assert!(platform.power_irq());
