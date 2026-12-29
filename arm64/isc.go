@@ -30,9 +30,10 @@ const (
 
 // bootGroup records directory entries without checking signatures.
 type bootGroup struct {
-	system, data, active int
-	normal, paired       bool
-	payloads             []bootExtents
+	system, data, active                  int
+	normal, paired                        bool
+	normalFile, pairFiles, systemRecovery bool
+	payloads                              []bootExtents
 }
 
 // iscReader inspects APFS boot volumes without mounting them or reading policy file contents.
@@ -41,6 +42,7 @@ type iscReader struct {
 	base, blocks, xid uint64
 	remaining         int
 	selected          bootGroup
+	recoveryGroups    map[string]bool
 }
 
 type iscMapping struct {
@@ -520,10 +522,14 @@ func (reader *iscReader) volumes(group string, w io.Writer, inspectPreboot bool)
 			continue
 		}
 
-		dirs, err := reader.directory(volume, nil)
+		files := newPrebootFiles()
+
+		dirs, err := reader.directory(volume, files)
 		if err != nil {
 			return fmt.Errorf("iSCPreboot directory tree: %w", err)
 		}
+
+		files.policies(dirs, group, reader.recoveryGroups, &reader.selected)
 
 		return dirs.report(group, w, &reader.selected)
 	}
@@ -575,6 +581,8 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 
 	var payloads []bootExtents
 
+	recoveryGroups := make(map[string]bool)
+
 	for _, partition := range partitions {
 		reader := partition.reader(disk)
 
@@ -595,6 +603,12 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 		for _, payload := range reader.selected.payloads {
 			payload.partition = partition.kind
 			payloads = append(payloads, payload)
+		}
+
+		if partition.kind == "recovery" {
+			for key := range reader.recoveryGroups {
+				recoveryGroups[key] = true
+			}
 		}
 
 		if partition.kind == "main" {
@@ -618,10 +632,14 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 
 	fmt.Fprintf(w, "iSC read-only base=%#x blocks=%d\n", isc.base, isc.blocks)
 
+	isc.recoveryGroups = recoveryGroups
 	err = isc.volumes(group, w, true)
 	state.payloads = payloads
 	state.normal = isc.selected.normal
 	state.paired = isc.selected.paired
+	state.normalFile = isc.selected.normalFile
+	state.pairFiles = isc.selected.pairFiles
+	state.systemRecovery = isc.selected.systemRecovery
 
 	return errors.Join(inventoryErr, err)
 }

@@ -24,6 +24,7 @@ type options struct {
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
 	restorePolicy, wallClock, input                                  bool
+	diagnoseProvisioning, provisionSession, resumeMacOS              bool
 	repairOnly, repairBoot, inspectISC, tryMacOS                     bool
 	nvramFrom, restoreLog                                            string
 	cpus, memory, disk, iterations                                   int
@@ -278,6 +279,15 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "boot",
 		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
 	}, &cli.BoolFlag{
+		Name:  "diagnose-provisioning",
+		Usage: "Read-only summary with --restore-log, --boot or both. Omits identifiers, raw log text and certificate data",
+	}, &cli.BoolFlag{
+		Name:  "provision-session",
+		Usage: "Persistent guest activation session on an existing --boot installation with missing policy. Enables display, input, network and host clock. Backs up AUX only",
+	}, &cli.BoolFlag{
+		Name:  "resume-macos",
+		Usage: "Persist normal startup after guest provisioning on an existing --boot installation. Backs up AUX before removing a recovery command",
+	}, &cli.BoolFlag{
 		Name:  "try-macos",
 		Usage: "With --boot, try normal startup without the recovery command. Both disk images stay read-only and guest changes are discarded",
 	}, &cli.BoolFlag{
@@ -296,7 +306,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage:   "With --boot, inspect Preboot and iSCPreboot read-only and exit without starting firmware",
 	}, &cli.StringFlag{
 		Name:  "restore-log",
-		Usage: "With --inspect-isc, correlate an existing restore log with Preboot",
+		Usage: "With --inspect-isc or --diagnose-provisioning, inspect an existing install or boot log",
 	}, &cli.StringFlag{
 		Name:  "nvram-from",
 		Usage: "With --boot, migrate original aux-before-boot-*.img NVRAM once (preview only with --inspect-isc)",
@@ -354,27 +364,30 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		}
 
 		opts := options{
-			action:        cmd.Name,
-			firmware:      cmd.String("firmware"),
-			restore:       cmd.String("restore"),
-			boot:          cmd.String("boot"),
-			timeout:       cmd.Duration("boot-timeout"),
-			network:       cmd.Bool("network"),
-			restorePolicy: cmd.Bool("restore-local-policy"),
-			wallClock:     cmd.Bool("wall-clock"),
-			input:         cmd.Bool("input"),
-			tryMacOS:      cmd.Bool("try-macos"),
-			captureDir:    cmd.String("capture-dir"),
-			repairOnly:    cmd.Bool("repair-boot-only"),
-			repairBoot:    cmd.Bool("repair-boot"),
-			inspectISC:    cmd.Bool("inspect-isc"),
-			restoreLog:    cmd.String("restore-log"),
-			nvramFrom:     cmd.String("nvram-from"),
-			install:       cmd.Bool("install"),
-			license:       cmd.Bool("accept-license"),
-			kernel:        cmd.String("kernel"),
-			initrd:        cmd.String("initrd"),
-			iterations:    cmd.Int("bench"),
+			action:               cmd.Name,
+			firmware:             cmd.String("firmware"),
+			restore:              cmd.String("restore"),
+			boot:                 cmd.String("boot"),
+			timeout:              cmd.Duration("boot-timeout"),
+			network:              cmd.Bool("network"),
+			restorePolicy:        cmd.Bool("restore-local-policy"),
+			diagnoseProvisioning: cmd.Bool("diagnose-provisioning"),
+			provisionSession:     cmd.Bool("provision-session"),
+			resumeMacOS:          cmd.Bool("resume-macos"),
+			wallClock:            cmd.Bool("wall-clock"),
+			input:                cmd.Bool("input"),
+			tryMacOS:             cmd.Bool("try-macos"),
+			captureDir:           cmd.String("capture-dir"),
+			repairOnly:           cmd.Bool("repair-boot-only"),
+			repairBoot:           cmd.Bool("repair-boot"),
+			inspectISC:           cmd.Bool("inspect-isc"),
+			restoreLog:           cmd.String("restore-log"),
+			nvramFrom:            cmd.String("nvram-from"),
+			install:              cmd.Bool("install"),
+			license:              cmd.Bool("accept-license"),
+			kernel:               cmd.String("kernel"),
+			initrd:               cmd.String("initrd"),
+			iterations:           cmd.Int("bench"),
 		}
 
 		if cmd.Bool("watch") {
@@ -391,16 +404,32 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
 		liveBootOptions := opts.wallClock || opts.input || (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 		bootModeConflict := opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")
+		persistent := opts.provisionSession || opts.resumeMacOS
+		provisioningConflict := bootModeConflict || opts.tryMacOS || opts.repairOnly || firmwareSet || bootConflict || opts.restorePolicy
+
+		if opts.provisionSession {
+			flags := []string{"watch", "input", "wall-clock", "network"}
+
+			for _, flag := range flags {
+				if cmd.IsSet(flag) && !cmd.Bool(flag) {
+					return options{}, fmt.Errorf("--provision-session requires --%s enabled", flag)
+				}
+			}
+		}
 
 		switch {
+		case opts.diagnoseProvisioning && ((!bootSet && !cmd.IsSet("restore-log")) || liveBootOptions || provisioningConflict || persistent):
+			return options{}, errors.New("--diagnose-provisioning takes --restore-log, --boot or both, without live, repair or restore options")
+		case persistent && (!bootSet || opts.provisionSession && opts.resumeMacOS || provisioningConflict):
+			return options{}, errors.New("use either --provision-session or --resume-macos with an existing --boot installation and no other startup mode")
 		case opts.restorePolicy && !opts.install:
 			return options{}, errors.New("--restore-local-policy requires --install")
-		case opts.input && opts.mode != "watch":
+		case opts.input && opts.mode != "watch" && !opts.provisionSession:
 			return options{}, errors.New("--input requires --watch")
 		case opts.repairOnly && (!bootSet || bootModeConflict || liveBootOptions || opts.tryMacOS || firmwareSet):
 			return options{}, errors.New("--repair-boot-only requires --boot without inspection, migration, firmware or live boot options")
-		case cmd.IsSet("restore-log") && (!opts.inspectISC || strings.TrimSpace(opts.restoreLog) == ""):
-			return options{}, errors.New("--restore-log requires a filename and --inspect-isc")
+		case cmd.IsSet("restore-log") && (!opts.inspectISC && !opts.diagnoseProvisioning || strings.TrimSpace(opts.restoreLog) == ""):
+			return options{}, errors.New("--restore-log requires a filename and --inspect-isc or --diagnose-provisioning")
 		case opts.tryMacOS && (!bootSet || bootModeConflict):
 			return options{}, errors.New("--try-macos requires --boot and excludes --inspect-isc, --repair-boot and --nvram-from")
 		case liveBootOptions && ((!bootSet && !opts.install) || opts.inspectISC):
@@ -605,33 +634,36 @@ func execute(ctx context.Context, opts options) error {
 		return newMachine(opts).client(ctx)
 	}
 
-	if !nativeAvailable && (opts.action != "arm64" || !opts.inspectISC) {
+	if !nativeAvailable && (opts.action != "arm64" || !opts.inspectISC && !opts.diagnoseProvisioning) {
 		return errors.New("this development build has no embedded OpenVMM, run the native build first")
 	}
 
 	if opts.action == "arm64" {
 		return arm64.Run(ctx, arm64.Options{
-			Firmware:           opts.firmware,
-			Restore:            opts.restore,
-			Boot:               opts.boot,
-			BootTimeout:        opts.timeout,
-			Network:            opts.network,
-			RestoreLocalPolicy: opts.restorePolicy,
-			WallClock:          opts.wallClock,
-			Input:              opts.input,
-			TryMacOS:           opts.tryMacOS,
-			CaptureDir:         opts.captureDir,
-			RepairOnly:         opts.repairOnly,
-			RepairBoot:         opts.repairBoot,
-			InspectISC:         opts.inspectISC,
-			NVRAMFrom:          opts.nvramFrom,
-			RestoreLog:         opts.restoreLog,
-			Install:            opts.install,
-			Watch:              opts.mode == "watch",
-			Kernel:             opts.kernel,
-			Initrd:             opts.initrd,
-			Iterations:         opts.iterations,
-			Version:            version,
+			Firmware:             opts.firmware,
+			Restore:              opts.restore,
+			Boot:                 opts.boot,
+			BootTimeout:          opts.timeout,
+			Network:              opts.network,
+			RestoreLocalPolicy:   opts.restorePolicy,
+			DiagnoseProvisioning: opts.diagnoseProvisioning,
+			ProvisionSession:     opts.provisionSession,
+			ResumeMacOS:          opts.resumeMacOS,
+			WallClock:            opts.wallClock,
+			Input:                opts.input,
+			TryMacOS:             opts.tryMacOS,
+			CaptureDir:           opts.captureDir,
+			RepairOnly:           opts.repairOnly,
+			RepairBoot:           opts.repairBoot,
+			InspectISC:           opts.inspectISC,
+			NVRAMFrom:            opts.nvramFrom,
+			RestoreLog:           opts.restoreLog,
+			Install:              opts.install,
+			Watch:                opts.mode == "watch",
+			Kernel:               opts.kernel,
+			Initrd:               opts.initrd,
+			Iterations:           opts.iterations,
+			Version:              version,
 		})
 	}
 

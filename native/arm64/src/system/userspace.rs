@@ -53,6 +53,10 @@ const KNOWN_IMAGES: &[&str] = &[
     "restored_external",
     "recoveryosd",
     "mobileactivationd",
+    "activationfired",
+    "MobileActivation",
+    "Activate Mac",
+    "Mac Activation",
     "activationd",
     "PurpleReverseProxy",
     "RecoveryOS",
@@ -411,6 +415,18 @@ impl UserspaceTrace {
                     | "Finder"
                     | "Dock"
                     | "bootpolicyd"
+                    | "RecoveryOSLauncher"
+                    | "Recovery Assistant Service"
+                    | "RecoveryOSInstaller"
+                    | "OSInstallerSetup"
+                    | "Install macOS"
+                    | "activationd"
+                    | "activationfired"
+                    | "MobileActivation"
+                    | "mobileactivationd"
+                    | "Activate Mac"
+                    | "Mac Activation"
+                    | "bless"
                     | "bputil"
             )
             && self.milestones.insert(name)

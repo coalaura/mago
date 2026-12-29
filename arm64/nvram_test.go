@@ -277,13 +277,13 @@ func TestFreshPolicyGate(t *testing.T) {
 	}
 
 	state := bootGroup{system: 1, data: 1, active: 1, paired: true}
-	if selectFreshMacOS(dir, before, state) == nil {
+	if selectProvisionedMacOS(dir, before, state) == nil {
 		t.Fatal("paired recovery alone passed policy gate")
 	}
 
 	state.normal = true
 
-	err = selectFreshMacOS(dir, before, state)
+	err = selectProvisionedMacOS(dir, before, state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +308,7 @@ func TestFreshPolicyGate(t *testing.T) {
 		t.Fatal(info, err)
 	}
 
-	if selectFreshMacOS(dir, before, state) == nil {
+	if selectProvisionedMacOS(dir, before, state) == nil {
 		t.Fatal("accepted stale inventory")
 	}
 }

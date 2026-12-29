@@ -203,6 +203,14 @@ func (files *prebootFiles) report(reader *iscReader, dirs iscDirectory, group, l
 
 			payload := files.reportObjects(reader, dirs, dirs[boot][name], w)
 			if payload.iBoot != 0 && payload.kernel != 0 && (label == "Recovery" || (key == group && name == active)) {
+				if label == "Recovery" {
+					if reader.recoveryGroups == nil {
+						reader.recoveryGroups = make(map[string]bool)
+					}
+
+					reader.recoveryGroups[key] = true
+				}
+
 				payload.volume = label
 				reader.selected.payloads = append(reader.selected.payloads, payload)
 			}

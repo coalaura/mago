@@ -434,3 +434,41 @@ func TestARM64BootCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestProvisioningModes(t *testing.T) {
+	boot := "--boot install-0011223344556677 "
+
+	valid := []string{"--diagnose-provisioning --restore-log sample", boot + "--diagnose-provisioning", boot + "--diagnose-provisioning --restore-log sample", boot + "--provision-session --boot-timeout 45m --capture-dir frames", boot + "--resume-macos --network --watch --input"}
+
+	for _, args := range valid {
+		called := false
+
+		err := cliRun(strings.Fields("mago arm64 "+args), func(_ context.Context, o options) error {
+			called = true
+
+			if o.diagnoseProvisioning != strings.Contains(args, "--diagnose-provisioning") || o.provisionSession != strings.Contains(args, "--provision-session") || o.resumeMacOS != strings.Contains(args, "--resume-macos") {
+				t.Errorf("mode mismatch for %s", args)
+			}
+
+			return nil
+		})
+
+		if err != nil || !called {
+			t.Errorf("rejected %s: %v", args, err)
+		}
+	}
+
+	invalid := []string{"--diagnose-provisioning", "--resume-macos", "--provision-session", boot + "--diagnose-provisioning --network", boot + "--diagnose-provisioning --repair-boot", boot + "--diagnose-provisioning --provision-session", boot + "--provision-session --resume-macos", boot + "--provision-session --network=false", boot + "--resume-macos --try-macos", boot + "--resume-macos --restore-log sample", boot + "--resume-macos --firmware installed"}
+
+	for _, args := range invalid {
+		err := cliRun(strings.Fields("mago arm64 "+args), func(_ context.Context, _ options) error {
+			t.Fatalf("executed invalid mode %s", args)
+
+			return nil
+		})
+
+		if err == nil {
+			t.Errorf("accepted %s", args)
+		}
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"howett.net/plist"
 )
 
+const ucrtURL = "URL: https://tbsc.apple.com/ucrt/vend2"
 const maxUCRTBody = 64 << 10
 
 // A bounded, passive view of guest serial output. Never change the relayed
@@ -63,10 +64,10 @@ type ucrtClock struct {
 }
 
 func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
-	switch string(line) {
+	switch string(bytes.TrimSpace(line)) {
 	case "---------REQUEST START---------":
 		*u = ucrtExchange{}
-	case "URL: https://tbsc.apple.com/ucrt/vend2":
+	case ucrtURL:
 		*u = ucrtExchange{request: true, length: -1}
 	case "----------REQUEST END----------":
 		if u.request {
@@ -83,31 +84,37 @@ func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
 			*u = ucrtExchange{}
 		}
 	default:
-		if len(line) == 0 || (!u.request && !u.response) {
+		if len(bytes.TrimSpace(line)) == 0 || (!u.request && !u.response) {
 			return
 		}
 
 		// Verbose VP samples can appear in the middle of a multi-line XML body.
-		if bytes.HasPrefix(line, []byte("VMApple | clock ")) || bytes.HasPrefix(line, []byte("PC=0x")) {
+		if bytes.HasPrefix(line, []byte("VMApple | ")) || bytes.HasPrefix(line, []byte("PC=0x")) || bytes.HasPrefix(line, []byte("ARM64 | ")) {
 			return
 		}
 
+		// Keep the original XML bytes separate from case-insensitive HTTP headers.
+		if len(u.body) == 0 {
+			line = bytes.TrimSpace(line)
+		}
+
+		name, value, header := bytes.Cut(line, []byte(":"))
+		value = bytes.TrimSpace(value)
+
 		if u.request && len(u.body) == 0 {
-			id, found := bytes.CutPrefix(line, []byte("x-jmet-deviceid: "))
-			if found && len(id) <= 64 {
-				u.headerID = string(id)
+			if header && bytes.EqualFold(name, []byte("x-jmet-deviceid")) && len(value) <= 64 {
+				u.headerID = string(value)
 			}
 
 			u.post = u.post || string(line) == "METHOD: POST"
-			u.xmlType = u.xmlType || bytes.EqualFold(line, []byte("Content-Type: application/xml"))
+			u.xmlType = u.xmlType || header && bytes.EqualFold(name, []byte("Content-Type")) && bytes.EqualFold(value, []byte("application/xml"))
 		}
 
-		if u.response && bytes.HasPrefix(line, []byte("X-Apple-Error-Id: ")) {
+		if u.response && header && bytes.EqualFold(name, []byte("X-Apple-Error-Id")) && len(value) > 0 {
 			u.appleError = true
 		}
 
-		value, ok := bytes.CutPrefix(line, []byte("Content-Length: "))
-		if ok {
+		if header && len(u.body) == 0 && bytes.EqualFold(name, []byte("Content-Length")) {
 			size, err := strconv.ParseUint(string(value), 10, 31)
 			if err == nil {
 				u.length = int(size)
@@ -199,9 +206,12 @@ func (u *ucrtExchange) report(machine uint64, w io.Writer) {
 	board, _ := cert["BoardId"].(uint64)
 	cpid, _ := cert["ChipID"].(uint64)
 	device := info.DeviceInfo
-	same := err1 == nil && err2 == nil && c == cpid && ecid != 0 && ecid == device.UniqueChipID
+	same := len(chip) == 8 && len(id) == 16 && err1 == nil && err2 == nil && c == cpid && ecid != 0 && ecid == device.UniqueChipID
 	model := board == 0x20 && cpid == 0xfe00 && device.ProductType == "VirtualMac2,1" && device.BuildVersion == IPSWBuild
 	fmt.Fprintf(w, "UCRT request xml_bytes=%d declared_length_match=%t device_id_consistent=%t model_build_match=%t remote_nonce_hash_bytes=%d RK_cert_bytes=%d RK_signature_bytes=%d UIK_cert_bytes=%d serial_consistent=%t machine_ecid_match=%s (field checks only, signatures unchecked)\n", len(u.body), len(u.body) == u.length, same, model, len(nonce), len(envelope.RKCertification), len(envelope.RKSignature), len(uik), serialOK, localMatch)
+
+	fmt.Fprintf(w, "UCRT identity chip_match=%t board_match=%t product_match=%t build_match=%t serial_format_match=%t model_match=%t region_match=%t release_restore=%t (expected Mago %s profile, eligibility unknown)\n",
+		cpid == 0xfe00, board == 0x20, device.ProductType == "VirtualMac2,1", device.BuildVersion == IPSWBuild, serialOK, device.ModelNumber == "VM0001", device.RegionInfo == "D/A", device.ReleaseType == "Restore", IPSWBuild)
 
 	headerMatch := "unknown"
 
@@ -290,7 +300,7 @@ func (c *ucrtClock) observe(line []byte, w io.Writer) {
 	case "---------REQUEST START---------":
 		c.request = false
 		c.response = false
-	case "URL: https://tbsc.apple.com/ucrt/vend2":
+	case ucrtURL:
 		c.request = true
 		if c.now != nil {
 			c.started = c.now()
@@ -308,9 +318,9 @@ func (c *ucrtClock) observe(line []byte, w io.Writer) {
 			return
 		}
 
-		date, ok := bytes.CutPrefix(line, []byte("Date: "))
-		if ok {
-			server, err := http.ParseTime(string(date))
+		name, date, ok := bytes.Cut(line, []byte(":"))
+		if ok && bytes.EqualFold(name, []byte("Date")) {
+			server, err := http.ParseTime(string(bytes.TrimSpace(date)))
 			if err == nil {
 				if !c.guest.IsZero() {
 					fmt.Fprintf(w, "VMApple | UCRT server_date_minus_last_guest_log=%s (assumes UTC, includes request delay)\n", server.Sub(c.guest.Truncate(time.Second)))

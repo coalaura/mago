@@ -19,18 +19,19 @@ import (
 )
 
 type Options struct {
-	Firmware, Restore, Boot                string
-	Kernel, Initrd                         string
-	Install, Watch, RepairBoot, InspectISC bool
-	RepairOnly                             bool
-	NVRAMFrom, RestoreLog                  string
-	BootTimeout                            time.Duration
-	bootEvidence                           []bootExtents
-	RestoreLocalPolicy, WallClock, Input   bool
-	Network, TryMacOS                      bool
-	CaptureDir                             string
-	Iterations                             int
-	Version                                string
+	Firmware, Restore, Boot                             string
+	Kernel, Initrd                                      string
+	Install, Watch, RepairBoot, InspectISC              bool
+	RepairOnly                                          bool
+	DiagnoseProvisioning, ProvisionSession, ResumeMacOS bool
+	NVRAMFrom, RestoreLog                               string
+	BootTimeout                                         time.Duration
+	bootEvidence                                        []bootExtents
+	RestoreLocalPolicy, WallClock, Input                bool
+	Network, TryMacOS                                   bool
+	CaptureDir                                          string
+	Iterations                                          int
+	Version                                             string
 }
 
 // Console write errors must not stop forwarding output to runtime.log.
@@ -47,6 +48,32 @@ func Run(ctx context.Context, opts Options) error {
 	otherBootMode := opts.TryMacOS || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != ""
 	liveOptions := opts.WallClock || opts.Input || opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
 	restoreRequested := opts.Install || opts.Restore != ""
+
+	persistent := opts.ProvisionSession || opts.ResumeMacOS
+	provisioningConflict := otherBootMode || restoreRequested || opts.RepairOnly || opts.Kernel != "" || opts.Initrd != "" || opts.Iterations != 0 || opts.RestoreLocalPolicy
+
+	if opts.DiagnoseProvisioning {
+		if opts.Boot == "" && opts.RestoreLog == "" || provisioningConflict || liveOptions || persistent {
+			return errors.New("provisioning diagnostics require only a restore log, an installation, or both")
+		}
+
+		if opts.Boot == "" {
+			return inspectRestoreLog(opts.RestoreLog, "", "", nil, os.Stdout)
+		}
+	}
+
+	if persistent {
+		if opts.Boot == "" || opts.ProvisionSession && opts.ResumeMacOS || provisioningConflict || opts.Firmware != "" || opts.RestoreLog != "" {
+			return errors.New("choose one persistent session on an existing installation without firmware, restore, trial or repair options")
+		}
+
+		if opts.ProvisionSession {
+			opts.Watch = true
+			opts.Input = true
+			opts.Network = true
+			opts.WallClock = true
+		}
+	}
 
 	if opts.RestoreLocalPolicy && (!opts.Install || opts.Boot != "" || opts.Restore == "") {
 		return errors.New("normal policy negotiation requires a fresh restore installation")
@@ -87,6 +114,21 @@ func Run(ctx context.Context, opts Options) error {
 		}
 
 		defer machine.Close()
+
+		if opts.DiagnoseProvisioning {
+			state, inventoryErr := inspectProvisioning(machine.dir, os.Stdout)
+
+			if opts.RestoreLog == "" {
+				return inventoryErr
+			}
+
+			logErr := inspectRestoreLog(opts.RestoreLog, machine.dir, volumeGroup(state.bank.volume), state.payloads, os.Stdout)
+			return errors.Join(inventoryErr, logErr)
+		}
+
+		if opts.ProvisionSession || opts.ResumeMacOS {
+			return provisionSession(ctx, self, machine.dir, opts)
+		}
 
 		if opts.InspectISC {
 			info, previewErr := prepareNVRAM(machine.dir, opts.NVRAMFrom, true)
@@ -440,7 +482,7 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 					return fmt.Errorf("install %s preserved, cannot check policy: %w", filepath.Base(dir), inventoryErr)
 				}
 
-				err := selectFreshMacOS(dir, info, inventory)
+				err := selectProvisionedMacOS(dir, info, inventory)
 				if err != nil {
 					return fmt.Errorf("install %s preserved, automatic boot withheld: %w. Use --boot %s --inspect-preboot", filepath.Base(dir), err, filepath.Base(dir))
 				}
@@ -474,7 +516,7 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 	args := []string{"--single-process", "--ovm-arm64"}
 
-	if ui.Verbose || opts.RestoreLocalPolicy || opts.Input {
+	if ui.Verbose || opts.RestoreLocalPolicy || opts.Input || opts.ResumeMacOS || opts.TryMacOS {
 		args = append(args, "--verbose")
 	}
 
@@ -572,7 +614,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 
 	// Inspect the same selected group after a persistent interactive
 	// recovery session, even if recovery changes the next startup selection.
-	if opts.Input && !opts.TryMacOS {
+	if opts.Input && !opts.TryMacOS && !opts.ProvisionSession && !opts.ResumeMacOS {
 		group, err := sessionGroup(dir)
 		if err != nil {
 			fmt.Fprintf(report, "VMApple | interactive policy inventory unavailable: %v\n", err)
@@ -587,9 +629,21 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 
 	var evidence bootEvidence
 
-	track := opts.RestoreLocalPolicy || opts.Input || opts.TryMacOS && ui.Verbose
+	track := opts.RestoreLocalPolicy || opts.Input || opts.TryMacOS || opts.ResumeMacOS
 	if track {
 		cmd.Stderr = io.MultiWriter(report, &evidence)
+
+		if opts.ProvisionSession {
+			ecid, err := machineECID(dir)
+			if err != nil {
+				return err
+			}
+
+			trace := &provisioningTrace{warnings: os.Stderr, machine: ecid, clock: ucrtClock{now: time.Now}}
+			cmd.Stderr = io.MultiWriter(report, &evidence, trace)
+			defer trace.summary(report)
+		}
+
 		cmd.Stdout = cmd.Stderr
 	}
 
@@ -649,7 +703,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	// timer can complete the session this way. Preserve parent cancellation.
 	if track {
 		confirmed := evidence.report(opts.bootEvidence, report)
-		if opts.RestoreLocalPolicy && !confirmed && (err == nil || bootLimitCompleted(ctx, cmd.ProcessState.Success(), err)) {
+		if (opts.RestoreLocalPolicy || opts.ResumeMacOS) && !confirmed && (err == nil || bootLimitCompleted(ctx, cmd.ProcessState.Success(), err)) {
 			return errors.New("install preserved, installed macOS login or setup unconfirmed. Check boot evidence before retrying")
 		}
 	}

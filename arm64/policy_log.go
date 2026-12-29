@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -28,6 +29,8 @@ type provisioningTrace struct {
 	exchange                            ucrtExchange
 	machine                             uint64
 	ucrtHTTP                            int
+	statusFromGuest                     bool
+	requests, responses                 int
 	nonceReset, normalWrite             bool
 	pairedWrite, recoveryWrite          bool
 	dcrtFailed                          bool
@@ -49,6 +52,23 @@ type bootExtents struct {
 type bootReads map[uint64]string
 
 var restoreLogMarkers = [...]restoreLogMarker{
+	{"avp_pka: unsupported host", "vpkeystore_pka_unsupported_host"},
+	{"oik initialized", "owner_key_initialized"},
+	{"(optional): RestoreAttestation", "optional_restore_attestation_missing"},
+	{"Host does not support restore attestation", "restore_attestation_unavailable"},
+	{"MobileActivationSoftwareUpdate: internal_build: false", "activation_release_build"},
+	{"MobileActivationSoftwareUpdate: hardware_model: VMA2MACOSAP", "activation_vma2"},
+	{"Issuing UCRT request", "UCRT_attempt"},
+	{"Issuing DCRT request", "DCRT_attempt"},
+	{"UCRT is missing.", "UCRT_missing"},
+	{"entering ramrod_generate_default_local_policy", "normal_generator_entered"},
+	{"BootPolicy: creating macOS local policy", "normal_policy_create"},
+	{"BootPolicy: Local policy signing", "local_policy_signing"},
+	{"Generated a valid default local policy", "default_policy_success_marker"},
+	{"Remote Policy End: Success!", "remote_policy_end"},
+	{"VMApple | boot attempt=", "disk_boot_attempt"},
+	{"VMApple | guest powered off, both disks flushed", "guest_poweroff_flushed"},
+	{"guest poweroff unconfirmed", "poweroff_unconfirmed"},
 	{"restore clock mux_active=true", "restore_timer_handoff"},
 	{"(optional): HostSystemTime", "host_time_optional_missing"},
 	{"StartRestore capabilities RestoreLocalPolicy=true", "normal_policy_offered"},
@@ -110,10 +130,7 @@ func (trace *provisioningTrace) Write(data []byte) (int, error) {
 		}
 
 		if !trace.oversized {
-			// Keep the original XML indentation for the Content-Length check.
-			raw := bytes.TrimSuffix(trace.pending, []byte{'\r'})
-			trace.exchange.observe(raw, trace.machine, trace.warnings)
-			trace.observe(bytes.TrimSpace(raw))
+			trace.observe(trace.pending)
 		}
 
 		clear(trace.pending)
@@ -126,10 +143,30 @@ func (trace *provisioningTrace) Write(data []byte) (int, error) {
 }
 
 func (trace *provisioningTrace) observe(line []byte) {
+	// The guest can emit CR-CR-LF through the serial console. PowerShell
+	// normalizes that to two lines. Preserve indentation inside the XML.
+	raw := bytes.Trim(line, "\r")
+
+	line = bytes.TrimSpace(raw)
+	if bytes.Equal(line, []byte(ucrtURL)) {
+		trace.requests++
+		trace.ucrtHTTP = 0
+		trace.statusFromGuest = false
+		trace.rejectedUCRT = false
+	}
+
+	pending := trace.exchange.pending
+	trace.exchange.observe(raw, trace.machine, trace.warnings)
+
+	if pending && trace.exchange.response {
+		trace.responses++
+	}
+
 	trace.clock.observe(line, trace.warnings)
 
 	if trace.exchange.response && trace.exchange.status != 0 {
 		trace.ucrtHTTP = trace.exchange.status
+		trace.statusFromGuest = false
 	}
 
 	switch {
@@ -151,6 +188,12 @@ func (trace *provisioningTrace) observe(line []byte) {
 		trace.recoveryWrite = true
 	case ucrtBadRequest(line):
 		trace.rejectedUCRT = true
+		// Some serial captures lose the response delimiter. Record only
+		// this explicit guest error, never a status from another service.
+		if trace.ucrtHTTP == 0 {
+			trace.ucrtHTTP = http.StatusBadRequest
+			trace.statusFromGuest = true
+		}
 	case !trace.warnedUCRT && bytes.HasPrefix(line, []byte("Retrieving production UCRT failed")):
 		trace.warnedUCRT = true
 		if trace.rejectedUCRT {
@@ -167,6 +210,15 @@ func (trace *provisioningTrace) observe(line []byte) {
 // Call only after cmd.Wait has drained stderr. The serial stream is
 // independent of USB, and a zero checkpoint result can include a skip.
 func (trace *provisioningTrace) summary(w io.Writer) {
+	source := "unseen"
+
+	if trace.statusFromGuest {
+		source = "guest_error"
+	} else if trace.ucrtHTTP != 0 {
+		source = "response"
+	}
+
+	fmt.Fprintf(w, "VMApple | UCRT requests_seen=%d responses_seen=%d last_http_source=%s (serial evidence)\n", trace.requests, trace.responses, source)
 	fmt.Fprintf(w, "VMApple | provisioning UCRT_last_http=%d UCRT_failure_seen=%t remote_nonce_reset_seen=%t DCRT_failure_seen=%t DCRT_unsupported_type_1=%t normal_skip_seen=%t normal_write_seen=%t paired_write_seen=%t recovery_write_seen=%t (serial markers only, zero HTTP means unseen)\n",
 		trace.ucrtHTTP, trace.warnedUCRT, trace.nonceReset, trace.dcrtFailed, trace.unsupported, trace.warnedSkip, trace.normalWrite, trace.pairedWrite, trace.recoveryWrite)
 }
@@ -237,9 +289,13 @@ func inspectRestoreLog(path, dir, group string, payloads []bootExtents, w io.Wri
 		return errors.New("expected a regular restore log up to 512 MiB")
 	}
 
-	ecid, err := machineECID(dir)
-	if err != nil {
-		return fmt.Errorf("reading local VM identity: %w", err)
+	var ecid uint64
+
+	if dir != "" {
+		ecid, err = machineECID(dir)
+		if err != nil {
+			return fmt.Errorf("reading local VM identity: %w", err)
+		}
 	}
 
 	return policyTimeline(io.LimitReader(file, maxRestoreLogSize), group, ecid, payloads, w)
@@ -250,10 +306,12 @@ func ucrtBadRequest(line []byte) bool {
 }
 
 func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []bootExtents, w io.Writer) error {
+	trace := provisioningTrace{machine: ecid, warnings: w}
+
 	var (
-		exchange ucrtExchange
-		clock    ucrtClock
-		boot     bootReads
+		evidence bootEvidence
+		relay    certificateRelay
+		diskBoot bool
 	)
 
 	seen := make(map[string]int, len(restoreLogMarkers)+2)
@@ -268,15 +326,25 @@ func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []boot
 		line++
 		data := scanner.Bytes()
 
+		if line == 1 {
+			data = bytes.TrimPrefix(data, []byte{0xff, 0xfe})
+			data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+		}
+
 		// Windows PowerShell Tee-Object can emit UTF-16LE. All markers are ASCII.
 		if bytes.IndexByte(data, 0) >= 0 {
 			data = bytes.ReplaceAll(data, []byte{0}, nil)
 		}
 
-		data = bytes.TrimSuffix(data, []byte{'\r'})
-		exchange.observe(data, ecid, w)
-		clock.observe(data, w)
-		boot.observe(data)
+		data = bytes.Trim(data, "\r")
+		trace.observe(data)
+		relay.observe(data)
+		data = bytes.TrimSpace(data)
+		evidence.observe(data)
+
+		if bytes.HasPrefix(data, []byte("VMApple | boot attempt=")) {
+			diskBoot = true
+		}
 
 		if seen["UCRT_http_400"] == 0 && ucrtBadRequest(data) {
 			seen["UCRT_http_400"] = line
@@ -318,14 +386,21 @@ func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []boot
 		return fmt.Errorf("restore log: %w", err)
 	}
 
-	if len(seen) == 0 && len(boot) == 0 {
+	if len(seen) == 0 && len(evidence.reads) == 0 && trace.requests == 0 {
 		return errors.New("no recognized restore events in supplied log")
 	}
 
 	fmt.Fprintf(w, "Restore log last_boot_group_matches=%s (markers only, check that the log belongs to this install)\n", selection)
 
-	if len(boot) != 0 {
-		fmt.Fprintf(w, "Last boot attempt iBoot+kernel offset match=%s (read evidence only, execution unverified)\n", boot.match(payloads))
+	trace.summary(w)
+	relay.report(w)
+
+	if diskBoot {
+		evidence.report(payloads, w)
+	}
+
+	if len(evidence.reads) != 0 {
+		fmt.Fprintf(w, "Last boot attempt iBoot+kernel offset match=%s (read evidence only, execution unverified)\n", evidence.reads.match(payloads))
 	}
 
 	if seen["normal_policy_offered"] != 0 && seen["normal_policy_request"] == 0 {
