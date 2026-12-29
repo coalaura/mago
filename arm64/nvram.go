@@ -370,8 +370,41 @@ func planNVRAM(current, source []byte) ([]auxChange, bankInfo, error) {
 	return changes, info, nil
 }
 
-// Preview and commit use the same validation, including the original and
-// repaired slots' VM identity. Neither copies any ticket from the backup.
+func currentCHRP(banks []byte, preview bool) (bankInfo, error) {
+	var (
+		latest bankInfo
+		empty  bankInfo
+	)
+
+	for index := range chrpBankCount {
+		bank := banks[index*chrpSize : (index+1)*chrpSize]
+		if len(bytes.Trim(bank, "\x00")) == 0 {
+			continue
+		}
+
+		info, err := parseCHRP(bank)
+		if err != nil {
+			return empty, err
+		}
+
+		if preview {
+			fmt.Printf("CHRP bank %d %s\n", index, info)
+		}
+
+		if info.gen >= latest.gen {
+			latest = info
+		}
+	}
+
+	if latest.volume == "" && !preview {
+		return empty, errors.New("no boot-volume, supply --nvram-from with the original AUX backup")
+	}
+
+	return latest, nil
+}
+
+// A missing nonce blocks writes, but we can still inspect the original
+// NVV3 selection after checking the slot identity. Never import a ticket.
 func prepareNVRAM(dir, backup string, preview bool) (bankInfo, error) {
 	var empty bankInfo
 
@@ -395,35 +428,7 @@ func prepareNVRAM(dir, backup string, preview bool) (bankInfo, error) {
 			return empty, err
 		}
 	} else if string(bankPair(current)[:4]) != "3VVN" {
-		var latest bankInfo
-
-		banks := bankPair(current)
-
-		for index := range chrpBankCount {
-			bank := banks[index*chrpSize : (index+1)*chrpSize]
-			if len(bytes.Trim(bank, "\x00")) == 0 {
-				continue
-			}
-
-			info, err := parseCHRP(bank)
-			if err != nil {
-				return empty, err
-			}
-
-			if preview {
-				fmt.Printf("CHRP bank %d %s\n", index, info)
-			}
-
-			if info.gen >= latest.gen {
-				latest = info
-			}
-		}
-
-		if latest.volume == "" && !preview {
-			return empty, errors.New("no boot-volume, supply --nvram-from with the original AUX backup")
-		}
-
-		return latest, nil
+		return currentCHRP(bankPair(current), preview)
 	}
 
 	session, err := newRestoreSession(dir, nil, nil, "")
@@ -437,8 +442,17 @@ func prepareNVRAM(dir, backup string, preview bool) (bankInfo, error) {
 	}
 
 	needed, err := slot.needsRepair()
-	if err != nil || needed {
+	if err != nil {
+		return empty, err
+	}
+
+	if needed && !preview {
 		return empty, errors.New("current AUX needs boot repair before migration")
+	}
+
+	if needed {
+		hash, _ := ticketNonce(slot.images[0].Manifest.Bytes)
+		fmt.Printf("LLB repair required before migration, matching_logo_nonce=%t (read-only preview)\n", hash == bootNonceHash(slot.images[1].nonce))
 	}
 
 	if backup != "" {
@@ -490,6 +504,10 @@ func startupTrial(pair []byte) ([]byte, error) {
 
 	for index := range chrpBankCount {
 		bank := out[index*chrpSize : (index+1)*chrpSize]
+		// planNVRAM deliberately leaves the second bank uninitialized.
+		if index == 1 && len(bytes.Trim(bank, "\x00")) == 0 {
+			continue
+		}
 
 		info, err := parseCHRP(bank)
 		if err != nil {

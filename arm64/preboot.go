@@ -173,8 +173,13 @@ func (files *prebootFiles) report(reader *iscReader, dirs iscDirectory, group, l
 		}
 
 		groupID := root[key]
+
 		boot := dirs.lookup(groupID, "boot")
 		active, format := files.selector(reader, dirs.lookup(boot, "active"))
+
+		if label == "Preboot" && key == group && active != "" && dirs[boot][active] != 0 {
+			reader.selected.active++
+		}
 
 		var hashes []string
 

@@ -23,7 +23,7 @@ type options struct {
 	args                                                             []string
 	mounts                                                           []mount
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
-	repairBoot, inspectISC, tryMacOS                                 bool
+	repairOnly, repairBoot, inspectISC, tryMacOS                     bool
 	nvramFrom, restoreLog                                            string
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
@@ -300,6 +300,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "nvram-from",
 		Usage: "With --boot, migrate original aux-before-boot-*.img NVRAM once (preview only with --inspect-isc)",
 	}, &cli.BoolFlag{
+		Name:  "repair-boot-only",
+		Usage: "With --boot, check the installed group, repair the boot slot and migrate NVRAM with an AUX backup, then exit. May request Apple personalization. Does not create LocalPolicy",
+	}, &cli.BoolFlag{
 		Name:  "repair-boot",
 		Usage: "With --boot, request a new Apple ticket for a missing boot nonce and back up AUX before repair",
 	}, &cli.StringFlag{
@@ -349,6 +352,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			network:    cmd.Bool("network"),
 			tryMacOS:   cmd.Bool("try-macos"),
 			captureDir: cmd.String("capture-dir"),
+			repairOnly: cmd.Bool("repair-boot-only"),
 			repairBoot: cmd.Bool("repair-boot"),
 			inspectISC: cmd.Bool("inspect-isc"),
 			restoreLog: cmd.String("restore-log"),
@@ -373,11 +377,14 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		restoreOptions := opts.install || opts.license || opts.mode == "watch"
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
 		liveBootOptions := cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
+		bootModeConflict := opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")
 
 		switch {
+		case opts.repairOnly && (!bootSet || bootModeConflict || liveBootOptions || opts.tryMacOS || firmwareSet):
+			return options{}, errors.New("--repair-boot-only requires --boot without inspection, migration, firmware or live boot options")
 		case cmd.IsSet("restore-log") && (!opts.inspectISC || strings.TrimSpace(opts.restoreLog) == ""):
 			return options{}, errors.New("--restore-log requires a filename and --inspect-isc")
-		case opts.tryMacOS && (!bootSet || opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")):
+		case opts.tryMacOS && (!bootSet || bootModeConflict):
 			return options{}, errors.New("--try-macos requires --boot and excludes --inspect-isc, --repair-boot and --nvram-from")
 		case liveBootOptions && ((!bootSet && !opts.install) || opts.inspectISC):
 			return options{}, errors.New("--network, --capture-dir and --boot-timeout require a live --boot or --install")
@@ -594,6 +601,7 @@ func execute(ctx context.Context, opts options) error {
 			Network:     opts.network,
 			TryMacOS:    opts.tryMacOS,
 			CaptureDir:  opts.captureDir,
+			RepairOnly:  opts.repairOnly,
 			RepairBoot:  opts.repairBoot,
 			InspectISC:  opts.inspectISC,
 			NVRAMFrom:   opts.nvramFrom,

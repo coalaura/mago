@@ -29,6 +29,7 @@ const (
 )
 
 const maxTrailingRestoreMessages = 64
+const dcrtDiagnostic = "[0]LD(Internal error.)[1]LD(Unsupported certificate type: 1.)"
 
 type dict = map[string]any
 
@@ -43,6 +44,10 @@ type restoreMedia struct {
 }
 
 type restoreSession struct {
+	trace                                    *provisioningTrace
+	dcrtComplete, dcrtDetail, cleanupWarning bool
+	normalRequests, recoveryRequests         int
+
 	purple                       *purpleProxy
 	fileName                     string
 	fileData                     *bootStream
@@ -169,6 +174,20 @@ func (session *restoreSession) start(response dict) (dict, error) {
 	}, nil
 }
 
+// Recognize the repeated DCRT diagnostic only after a completed checkpoint
+// with an explicit success result. The USBMux final ACK is still mandatory.
+func (session *restoreSession) repeatedDCRT(name string, complete bool, result, detail any) bool {
+	if name != "cleanup_send_final_status" || !complete || !zeroStatus(result) || detail != dcrtDiagnostic {
+		return false
+	}
+
+	if !session.dcrtComplete || session.cleanupWarning {
+		return false
+	}
+
+	return session.dcrtDetail || session.trace != nil && session.trace.continuedDCRT.Load()
+}
+
 // restored can report cleanup while ReceivedFinalStatusMsg is in flight.
 func (session *restoreSession) handleTrailingMessage(kind string, message dict) error {
 	session.trailingMessages++
@@ -178,6 +197,18 @@ func (session *restoreSession) handleTrailingMessage(kind string, message dict) 
 	}
 
 	ui.Debug("VMApple | draining final restore status, message %d %.80q", session.trailingMessages, kind)
+
+	if kind == "CheckpointMsg" {
+		name := message["CHECKPOINT_NAME"]
+		complete := statusField(message["CHECKPOINT_COMPLETE"])
+		result := statusField(message["CHECKPOINT_RESULT"])
+		status := statusField(message["Status"])
+		amrError := statusField(message["AMRError"])
+		restoreError := statusField(message["Error"])
+		hasDetail := message["CHECKPOINT_ERROR"] != nil
+
+		ui.Debug("VMApple | trailing checkpoint name=%.100q complete=%s result=%s status=%s AMRError=%s error=%s detail=%t", name, complete, result, status, amrError, restoreError, hasDetail)
+	}
 
 	statusKeys := [...]string{"AMRError", "Error", "Status", "CHECKPOINT_RESULT"}
 
@@ -198,7 +229,12 @@ func (session *restoreSession) handleTrailingMessage(kind string, message dict) 
 		}
 
 		if detail, exists := message["CHECKPOINT_ERROR"]; exists && detail != "" {
-			return fmt.Errorf("late restore checkpoint %.100q failed: %.240v", name, detail)
+			if !session.repeatedDCRT(name, complete, message["CHECKPOINT_RESULT"], detail) {
+				return fmt.Errorf("late restore checkpoint %.100q failed: %.240v", name, detail)
+			}
+
+			session.cleanupWarning = true
+			fmt.Fprintln(os.Stderr, "VMApple | WARNING final cleanup explicitly succeeded with repeated DCRT diagnostic (unsupported type 1). Waiting for transport acknowledgement.")
 		}
 
 		ui.Debug("VMApple | final checkpoint %.100q complete=%t", name, complete)
@@ -270,12 +306,25 @@ func (session *restoreSession) handle(message dict) (dict, error) {
 			session.failure = fmt.Sprintf("%.100q (%d) %.240q", name, result, detail)
 		}
 
-		if !complete && (name == "create_production_ucrt" || name == "create_production_dcrt") {
-			session.purple.provision(name)
-		}
+		switch name {
+		case "create_production_ucrt", "create_production_dcrt":
+			if !complete {
+				session.purple.provision(name)
 
-		if complete && (name == "generate_default_local_policy" || name == "macos_create_recovery_local_policy") {
-			ui.Debug("VMApple | %s checkpoint result=%d (a skipped step can also return success)", name, result)
+				break
+			}
+
+			session.purple.report(name + "_end")
+			ui.Debug("VMApple | certificate checkpoint %s result=%s detail=%t", name, statusField(message["CHECKPOINT_RESULT"]), message["CHECKPOINT_ERROR"] != nil)
+
+			if name == "create_production_dcrt" {
+				session.dcrtComplete = zeroStatus(message["CHECKPOINT_RESULT"])
+				session.dcrtDetail = message["CHECKPOINT_ERROR"] == dcrtDiagnostic
+			}
+		case "generate_default_local_policy", "macos_create_recovery_local_policy":
+			if complete {
+				ui.Debug("VMApple | %s checkpoint result=%s normal_requests=%d recovery_requests=%d (a skipped step can also return success)", name, statusField(message["CHECKPOINT_RESULT"]), session.normalRequests, session.recoveryRequests)
+			}
 		}
 
 		if !complete && !ui.Quiet {
@@ -359,6 +408,19 @@ func (session *restoreSession) dataRequest(message dict) (dict, error) {
 	}
 
 	switch name {
+	case "RestoreLocalPolicy":
+		// No verified normal-policy signing contract. Report only known
+		// argument shapes and never answer with the recoveryOS ticket.
+		session.normalRequests++
+		_, hasVolumeUUID := args["Ap,VolumeUUID"].(string)
+		nextStageHash, _ := args["Ap,NextStageIM4MHash"].([]byte)
+		recoveryNonceHash, _ := args["Ap,RecoveryOSPolicyNonceHash"].([]byte)
+		localNonceHash, _ := args["Ap,LocalPolicyNonceHash"].([]byte)
+		ui.Debug("VMApple | RestoreLocalPolicy schema arguments=%d volume_uuid=%t next_hash_bytes=%d recovery_nonce_bytes=%d local_nonce_bytes=%d", len(args), hasVolumeUUID, len(nextStageHash), len(recoveryNonceHash), len(localNonceHash))
+
+		return nil, errors.New(`unsupported restore request "RestoreLocalPolicy": normal policy provisioning requires a verified request format`)
+	case "RecoveryOSLocalPolicy":
+		session.recoveryRequests++
 	case "SystemImageData", "RecoveryOSASRImage", "URLAsset", "BootabilityBundle", "BootabilityBundleV2":
 		port, err := session.servicePort(message, name)
 		if err != nil {
@@ -632,4 +694,15 @@ func restoreDataTypes() dict {
 // Success codes are plist integers; an absent Status is never success.
 func zeroStatus(value any) bool {
 	return value == uint64(0) || value == int64(0)
+}
+
+func statusField(value any) string {
+	switch status := value.(type) {
+	case nil:
+		return "absent"
+	case int64, uint64, bool:
+		return fmt.Sprint(status)
+	default:
+		return "invalid"
+	}
 }

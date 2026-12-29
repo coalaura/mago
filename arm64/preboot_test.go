@@ -57,6 +57,10 @@ func TestPrebootSelectorAndSizes(t *testing.T) {
 
 	files.report(reader, dirs, iscTestGroup, "Preboot", &out)
 
+	if reader.selected.active != 1 {
+		t.Fatal("missing active selection")
+	}
+
 	report := out.String()
 
 	matches := strings.Contains(report, "active=hex matches=true")

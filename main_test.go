@@ -330,6 +330,13 @@ func TestARM64BootCLI(t *testing.T) {
 	invalid := []string{
 		"--boot=",
 		"--repair-boot",
+		"--repair-boot-only",
+		boot + " --repair-boot-only --network",
+		boot + " --repair-boot-only --inspect-preboot",
+		boot + " --repair-boot-only --repair-boot",
+		boot + " --repair-boot-only --nvram-from x",
+		boot + " --repair-boot-only --try-macos",
+		boot + " --repair-boot-only --install",
 		"--inspect-isc",
 		boot + " --restore-log x",
 		boot + " --inspect-preboot --restore-log=",
@@ -393,6 +400,11 @@ func TestARM64BootCLI(t *testing.T) {
 		if err != nil || parsed.timeout != want || !parsed.tryMacOS || !parsed.network || parsed.captureDir != "my captures" {
 			t.Fatal(parsed, err)
 		}
+	}
+
+	err = cliRun([]string{"mago", "arm64", "--boot", name, "--repair-boot-only"}, run)
+	if err != nil || parsed.boot != name || !parsed.repairOnly || parsed.repairBoot || parsed.install {
+		t.Fatal(parsed, err)
 	}
 
 	err = cliRun([]string{"mago", "arm64", "--boot", name, "--repair-boot"}, run)

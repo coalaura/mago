@@ -132,7 +132,7 @@ func TestISCEmptyRoot(t *testing.T) {
 
 	dirs := iscDirectory{1: {"ROOT": 2}}
 
-	err := dirs.report(iscTestGroup, &out)
+	err := dirs.report(iscTestGroup, &out, &bootGroup{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestISCEmptyRoot(t *testing.T) {
 		t.Fatal(out.String())
 	}
 
-	err = (iscDirectory{}).report(iscTestGroup, &out)
+	err = (iscDirectory{}).report(iscTestGroup, &out, &bootGroup{})
 	if err == nil {
 		t.Fatal("accepted a missing root")
 	}
@@ -289,4 +289,44 @@ func iscFixture(hashed bool) []byte {
 	}
 
 	return disk
+}
+
+func TestSelectedPolicyInventory(t *testing.T) {
+	selected := bootGroup{system: 1, data: 1, active: 1}
+	if !selected.matches() {
+		t.Fatal("selected group not recognized")
+	}
+
+	invalidGroups := [...]bootGroup{
+		{system: 1, active: 1},
+		{data: 1, active: 1},
+		{system: 1, data: 1},
+		{system: 2, data: 1, active: 1},
+	}
+
+	for _, group := range invalidGroups {
+		if group.matches() {
+			t.Fatal("accepted incomplete or ambiguous group")
+		}
+	}
+
+	dirs := iscDirectory{
+		2: {iscTestGroup: 3},
+		3: {"LOCALPOLICY": 4},
+		4: {"A.RECOVERY.IMG4": 5},
+	}
+
+	var out bytes.Buffer
+
+	err := dirs.report(iscTestGroup, &out, &selected)
+	if err != nil || !selected.paired || selected.normal {
+		t.Fatal(out.String(), err)
+	}
+
+	dirs[4]["B.IMG4"] = 6
+
+	err = dirs.report(iscTestGroup, &out, &selected)
+	if err != nil || !selected.paired || !selected.normal {
+		t.Fatal(out.String(), err)
+	}
 }

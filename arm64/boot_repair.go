@@ -50,19 +50,28 @@ func prepareBootSlot(ctx context.Context, self, dir, rom, version string, fresh 
 		return err
 	}
 
+	payload, err := stageBootSlot(ctx, self, dir, rom, session, fresh, original)
+	if err != nil || payload == nil {
+		return err
+	}
+
+	return commitBootSlot(file, original, payload)
+}
+
+func stageBootSlot(ctx context.Context, self, dir, rom string, session, fresh *restoreSession, original []byte) ([]byte, error) {
 	slot, err := readBootSlot(original, session.ecid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	needed, err := slot.needsRepair()
 	if err != nil || !needed {
-		return err
+		return nil, err
 	}
 
 	raw, err := verifyBootROM(rom)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	ticket := slot.images[0].Manifest.Bytes
@@ -77,7 +86,7 @@ func prepareBootSlot(ctx context.Context, self, dir, rom, version string, fresh 
 		ui.Debug("VMApple | recovered matching boot nonce from the AUX logo")
 	case fresh != nil:
 		if !bytes.Equal(ticket, fresh.systemTicket) {
-			return errors.New("AUX differs from this install's system ticket")
+			return nil, errors.New("AUX differs from this install's system ticket")
 		}
 
 		session = fresh
@@ -88,20 +97,20 @@ func prepareBootSlot(ctx context.Context, self, dir, rom, version string, fresh 
 
 		err = requestBootTicket(ctx, self, dir, session)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	payload, err := slot.personalize(session.systemTicket, session.bootNonce, session.ecid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	end := bootHeaderArea + max(len(payload), slot.size)
 	extra := original[bootHeaderArea+slot.size : end]
 
 	if len(bytes.Trim(extra, "\x00")) != 0 {
-		return errors.New("new ticket would overwrite occupied AUX data")
+		return nil, errors.New("new ticket would overwrite occupied AUX data")
 	}
 
 	staged := make([]byte, end)
@@ -110,17 +119,17 @@ func prepareBootSlot(ctx context.Context, self, dir, rom, version string, fresh 
 
 	err = probeBootSlot(ctx, self, raw, session.ecid, staged)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = ctx.Err()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	ui.Debug("VMApple | staged LLB accepted by AVPBooter, first RAM dispatch PC=0x70048000")
 
-	return commitBootSlot(file, original, staged[bootHeaderArea:])
+	return staged[bootHeaderArea:], nil
 }
 
 func verifyBootROM(rom string) ([]byte, error) {
@@ -302,6 +311,102 @@ func commitAux(file *os.File, original []byte, pattern string, changes []auxChan
 
 			return fmt.Errorf("writing AUX (backup %s): %w", backup.Name(), err)
 		}
+	}
+
+	return nil
+}
+
+// repairOnly finishes host-side preparation of an interrupted installation.
+// Validate the selected volume before any signing request. Stage the slot
+// and banks against one AUX snapshot and commit them with one full backup.
+func repairOnly(ctx context.Context, self, dir, version string) error {
+	session, err := newRestoreSession(dir, nil, nil, version)
+	if err != nil {
+		return err
+	}
+
+	original, err := readAux(dir, "aux.img")
+	if err != nil {
+		return err
+	}
+
+	var (
+		changes []auxChange
+		info    bankInfo
+	)
+
+	banks := bankPair(original)
+	if string(banks[:4]) == "3VVN" {
+		changes, info, err = planNVRAM(original, original)
+	} else {
+		info, err = currentCHRP(banks, false)
+	}
+
+	if err != nil {
+		return fmt.Errorf("NVRAM preflight: %w", err)
+	}
+
+	group := volumeGroup(info.volume)
+	if group == "" {
+		return errors.New("no selected boot-volume in AUX")
+	}
+
+	slot, err := readBootSlot(original, session.ecid)
+	if err != nil {
+		return err
+	}
+
+	needed, err := slot.needsRepair()
+	if err != nil {
+		return err
+	}
+
+	state, err := inspectBootGroup(dir, group, os.Stdout)
+	if err != nil {
+		return fmt.Errorf("boot group preflight: %w", err)
+	}
+
+	if !state.matches() {
+		return errors.New("selected System, Data and active Preboot group must match before AUX repair")
+	}
+
+	if needed {
+		rom, err := diskFirmware(ctx, dir, "installed")
+		if err != nil {
+			return err
+		}
+
+		payload, err := stageBootSlot(ctx, self, dir, rom, session, nil, original)
+		if err != nil {
+			return err
+		}
+
+		changes = append(changes, auxChange{offset: bootHeaderArea, data: payload})
+	}
+
+	err = ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if len(changes) > 0 {
+		file, err := os.OpenFile(filepath.Join(dir, "aux.img"), os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+
+		defer file.Close()
+
+		err = commitAux(file, original, "aux-before-boot-*.img", changes)
+		if err != nil {
+			return err
+		}
+	}
+
+	fmt.Printf("VMApple | AUX prepared changed=%t group=%s normal_policy_entry=%t root_read_only=true guest_started=false\n", len(changes) > 0, group, state.normal)
+
+	if !state.normal {
+		fmt.Println("VMApple | macOS policy still missing. AUX preparation cannot resume certificate provisioning.")
 	}
 
 	return nil

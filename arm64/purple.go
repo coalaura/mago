@@ -46,18 +46,23 @@ type purpleProxy struct {
 	next                      time.Time
 	attempts, online          int
 	requests, opened, refused int
-	checkpoints               uint8
-	tx, rx                    uint64
-	stopped                   bool
+
+	greetings, dials, dialErrors, protocolErrors int
+
+	checkpoints uint8
+	tx, rx      uint64
+	stopped     bool
 }
 
 type purpleChannel struct {
-	owner  *purpleProxy
-	phase  purplePhase
-	port   uint16
-	window int
-	relay  *purpleRelay
-	eof    bool
+	owner    *purpleProxy
+	phase    purplePhase
+	port     uint16
+	window   int
+	relay    *purpleRelay
+	upstream bool
+	tx, rx   uint64
+	eof      bool
 }
 
 type purpleMessage struct {
@@ -79,7 +84,10 @@ type purpleRelay struct {
 	work   sync.WaitGroup
 }
 
-var errPurpleProtocol = errors.New("invalid reverse proxy message")
+var (
+	errPurpleProtocol = errors.New("invalid reverse proxy message")
+	errNoPublicIP     = errors.New("no public IPv4 endpoint")
+)
 
 var nonPublicIPv4 = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
@@ -126,7 +134,7 @@ func (p *purpleProxy) report(stage string) {
 		return !m.closed && m.purple.phase == controlCommands
 	})
 
-	ui.Debug("VMApple | PurpleReverseProxy %s ready=%t controls_ready=%d requests=%d connected=%d refused=%d guest_to_host=%d host_to_guest=%d", stage, ready, p.online, p.requests, p.opened, p.refused, p.tx, p.rx)
+	ui.Debug("VMApple | PurpleReverseProxy %s ready=%t controls_ready=%d requests=%d connected=%d refused=%d guest_to_host=%d host_to_guest=%d greetings=%d dials=%d dial_errors=%d protocol_errors=%d", stage, ready, p.online, p.requests, p.opened, p.refused, p.tx, p.rx, p.greetings, p.dials, p.dialErrors, p.protocolErrors)
 }
 
 func (p *purpleProxy) close() {
@@ -169,11 +177,35 @@ func (m *restoreMux) purplePlist(msg dict) error {
 	return nil
 }
 
+// Use a neutral IPv4 bind endpoint. Do not expose host interface details.
+func (m *restoreMux) socksReply(code byte) {
+	m.outgoing = append(m.outgoing, 5, code, 0, 1, 0, 0, 0, 0, 0, 0)
+}
+
+func (m *restoreMux) refuseSOCKS(code byte) {
+	c := m.purple
+	c.owner.refused++
+
+	if code == 0xff {
+		m.outgoing = append(m.outgoing, 5, 0xff)
+	} else {
+		m.socksReply(code)
+	}
+
+	ui.Debug("VMApple | PurpleReverseProxy SOCKS refused local=%d code=%d", m.local, code)
+	m.incoming = nil
+	c.eof = true
+}
+
 // Parse stream boundaries independently of USB transfers. In particular,
 // a CONNECT and the first TLS bytes may be in the same transfer.
 func (m *restoreMux) purpleInput(data []byte) error {
 	c := m.purple
 	p := c.owner
+
+	if c.eof {
+		return nil
+	}
 
 	if len(data)+len(m.incoming) > muxWindow {
 		return errPurpleProtocol
@@ -268,42 +300,83 @@ func (m *restoreMux) purpleInput(data []byte) error {
 				return nil
 			}
 
-			m.incoming = b[2:]
-
-			switch binary.LittleEndian.Uint16(b) {
-			case 0xbbaa:
+			if binary.LittleEndian.Uint16(b) == 0xbbaa {
+				m.incoming = b[2:]
 				c.phase = pingPlist
-			case 0x105:
-				c.phase = connectTarget
-			default:
+
+				continue
+			}
+
+			// RFC 1928 section 3. The 05 01 00 greeting and the start of
+			// CONNECT look identical. Only the protocol phase distinguishes them.
+			if b[0] != 5 || b[1] == 0 {
 				return errPurpleProtocol
 			}
-		case connectTarget:
-			if len(b) < 3 {
+
+			end := 2 + int(b[1])
+			if len(b) < end {
 				return nil
 			}
 
-			end := 3 + int(b[2])
-			if b[0] != 0 || b[1] != 3 || end == 3 {
+			if !slices.Contains(b[2:end], byte(0)) {
+				m.refuseSOCKS(0xff)
+
+				return nil
+			}
+
+			m.incoming = b[end:]
+			m.outgoing = append(m.outgoing, 5, 0)
+			c.phase = connectTarget
+			p.greetings++
+			ui.Debug("VMApple | PurpleReverseProxy SOCKS greeting accepted local=%d methods=%d", m.local, b[1])
+		case connectTarget:
+			if len(b) < 4 {
+				return nil
+			}
+
+			if b[0] != 5 || b[2] != 0 {
 				return errPurpleProtocol
 			}
 
+			if b[1] != 1 {
+				m.refuseSOCKS(7)
+
+				return nil
+			}
+
+			if b[3] != 3 {
+				m.refuseSOCKS(8)
+
+				return nil
+			}
+
+			if len(b) < 5 {
+				return nil
+			}
+
+			end := 5 + int(b[4])
 			if len(b) < end+2 {
 				return nil
 			}
 
-			host := strings.ToLower(strings.TrimSuffix(string(b[3:end]), "."))
-			if binary.BigEndian.Uint16(b[end:]) != 443 || !appleRestoreHost(host) {
-				p.refused++
+			rawHost := strings.TrimSuffix(string(b[5:end]), ".")
+			host := strings.ToLower(rawHost)
+			port := binary.BigEndian.Uint16(b[end:])
 
-				return errors.New("destination outside Apple HTTPS scope")
+			if port != 443 || !asciiHost(rawHost) || !appleRestoreHost(host) {
+				ui.Debug("VMApple | PurpleReverseProxy destination outside Apple HTTPS scope")
+				m.refuseSOCKS(2)
+
+				return nil
 			}
 
-			m.outgoing = append(m.outgoing, 5, 0)
-			m.outgoing = append(m.outgoing, b[:end+2]...)
 			m.incoming = b[end+2:]
-
 			c.phase = relayBytes
+			p.dials++
+			ui.Debug("VMApple | PurpleReverseProxy SOCKS CONNECT local=%d ucrt_endpoint=%t", m.local, host == "tbsc.apple.com")
+
+			// Keep polling while the dial is pending. Only send REP=0 once
+			// the host connection actually exists, before any upstream bytes.
 			c.relay = startPurpleRelay(p.ctx, p.dial, host)
 		case relayBytes:
 			select {
@@ -329,9 +402,13 @@ func (m *restoreMux) purpleRead() {
 		case e := <-c.relay.events:
 			if e.connected {
 				c.owner.opened++
-				ui.Debug("VMApple | PurpleReverseProxy HTTPS connected")
+				c.upstream = true
+				m.socksReply(0)
+				ui.Debug("VMApple | PurpleReverseProxy HTTPS connected local=%d", m.local)
 			}
 
+			c.tx += uint64(e.written)
+			c.rx += uint64(len(e.data))
 			c.owner.tx += uint64(e.written)
 			c.owner.rx += uint64(len(e.data))
 			m.outgoing = append(m.outgoing, e.data...)
@@ -339,8 +416,28 @@ func (m *restoreMux) purpleRead() {
 			if e.err != nil {
 				c.eof = true
 
-				if !errors.Is(e.err, io.EOF) {
-					ui.Debug("VMApple | PurpleReverseProxy upstream connection failed or timed out")
+				if !c.upstream {
+					c.owner.dialErrors++
+					code := byte(1)
+
+					var dns *net.DNSError
+
+					switch {
+					case errors.As(e.err, &dns):
+						code = 4
+					case errors.Is(e.err, context.DeadlineExceeded):
+						code = 4
+					case errors.Is(e.err, errNoPublicIP):
+						code = 2
+					}
+
+					m.socksReply(code)
+					ui.Debug("VMApple | PurpleReverseProxy dial failed local=%d code=%d", m.local, code)
+				} else if !errors.Is(e.err, io.EOF) {
+					var netErr net.Error
+
+					timeout := errors.As(e.err, &netErr) && netErr.Timeout()
+					ui.Debug("VMApple | PurpleReverseProxy relay failed local=%d timeout=%t", m.local, timeout)
 				}
 
 				return
@@ -403,6 +500,10 @@ func (link *restoreLink) exchange(frame []byte, s *restoreSession) ([][]byte, er
 		c := m.purple
 
 		if m.closed {
+			if m.replyPort != purplePort {
+				ui.Debug("VMApple | PurpleReverseProxy closed local=%d phase=%d upstream=%t guest_to_host=%d host_to_guest=%d buffered=%d", m.local, c.phase, c.upstream, c.tx, c.rx, len(m.incoming))
+			}
+
 			c.stop()
 
 			if m.replyPort == purplePort {
@@ -459,6 +560,16 @@ func (link *restoreLink) exchange(frame []byte, s *restoreSession) ([][]byte, er
 	return packets, nil
 }
 
+func asciiHost(host string) bool {
+	for i := range len(host) {
+		if host[i] >= 128 {
+			return false
+		}
+	}
+
+	return true
+}
+
 func appleRestoreHost(name string) bool {
 	if len(name) > 253 || !strings.HasSuffix(name, ".apple.com") {
 		return false
@@ -497,6 +608,7 @@ func dialPurple(ctx context.Context, host string) (net.Conn, error) {
 	}
 
 	d := net.Dialer{Timeout: 5 * time.Second}
+	lastErr := errNoPublicIP
 
 	for _, ip := range ips {
 		if !publicRestoreIP(ip.Unmap()) {
@@ -507,9 +619,11 @@ func dialPurple(ctx context.Context, host string) (net.Conn, error) {
 		if err == nil {
 			return conn, nil
 		}
+
+		lastErr = err
 	}
 
-	return nil, errors.New("no reachable public endpoint")
+	return nil, lastErr
 }
 
 func startPurpleRelay(parent context.Context, dial func(context.Context, string) (net.Conn, error), host string) *purpleRelay {

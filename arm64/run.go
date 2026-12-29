@@ -22,6 +22,7 @@ type Options struct {
 	Firmware, Restore, Boot                string
 	Kernel, Initrd                         string
 	Install, Watch, RepairBoot, InspectISC bool
+	RepairOnly                             bool
 	NVRAMFrom, RestoreLog                  string
 	BootTimeout                            time.Duration
 	Network, TryMacOS                      bool
@@ -41,6 +42,14 @@ func (bootConsole) Write(data []byte) (int, error) {
 
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
 func Run(ctx context.Context, opts Options) error {
+	otherBootMode := opts.TryMacOS || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != ""
+	liveOptions := opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
+	restoreRequested := opts.Install || opts.Restore != ""
+
+	if opts.RepairOnly && (opts.Boot == "" || otherBootMode || liveOptions || restoreRequested) {
+		return errors.New("boot preparation requires an existing installation without live boot or restore options")
+	}
+
 	if opts.TryMacOS && (opts.Boot == "" || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != "") {
 		return errors.New("normal startup trial requires an existing installation without repair or migration")
 	}
@@ -77,6 +86,10 @@ func Run(ctx context.Context, opts Options) error {
 			}
 
 			return errors.Join(previewErr, inventoryErr, logErr)
+		}
+
+		if opts.RepairOnly {
+			return repairOnly(ctx, self, machine.dir, opts.Version)
 		}
 
 		return bootRestoredMachine(ctx, self, machine.dir, opts, nil)
@@ -251,6 +264,8 @@ func Run(ctx context.Context, opts Options) error {
 		if opts.Install {
 			cmd.Env = append(cmd.Environ(), "MAGO_ARM64_RESTORE_CAPTURE="+restoreCapture)
 			session.purple = &purpleProxy{ctx: child, dial: dialPurple}
+			session.trace = &provisioningTrace{warnings: os.Stderr}
+			cmd.Stderr = io.MultiWriter(bootConsole{}, session.trace)
 		}
 
 		err = runRestoreChild(cmd, session)
@@ -585,7 +600,15 @@ func prepareStartupTrial(dir string, report io.Writer) ([]byte, error) {
 	var group string
 
 	for index := range chrpBankCount {
-		info, err := parseCHRP(trialBanks[index*chrpSize : (index+1)*chrpSize])
+		bank := trialBanks[index*chrpSize : (index+1)*chrpSize]
+		if index == 1 && bank[0] == 0 {
+			// startupTrial already verified this entire bank is blank.
+			fmt.Fprintln(report, "VMApple | trial bank=1 empty (unchanged)")
+
+			continue
+		}
+
+		info, err := parseCHRP(bank)
 		if err != nil {
 			return nil, err
 		}

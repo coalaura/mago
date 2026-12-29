@@ -1441,3 +1441,132 @@ func exchangeRestore(t *testing.T, link *restoreLink, session *restoreSession, m
 
 	return packets
 }
+
+func TestRepeatedDCRTDiagnostic(t *testing.T) {
+	newSession := func(prior bool) *restoreSession {
+		session := &restoreSession{started: true, trace: &provisioningTrace{warnings: io.Discard}}
+
+		if prior {
+			message := dict{
+				"MsgType":             "CheckpointMsg",
+				"CHECKPOINT_NAME":     "create_production_dcrt",
+				"CHECKPOINT_COMPLETE": true,
+				"CHECKPOINT_RESULT":   int64(0),
+				"CHECKPOINT_ERROR":    dcrtDiagnostic,
+			}
+
+			_, err := session.handle(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		reply, err := session.handle(dict{"MsgType": "StatusMsg", "Status": uint64(0)})
+		if err != nil || reply["MsgType"] != "ReceivedFinalStatusMsg" {
+			t.Fatal(reply, err)
+		}
+
+		return session
+	}
+
+	cleanup := func() dict {
+		return dict{
+			"MsgType":             "CheckpointMsg",
+			"CHECKPOINT_NAME":     "cleanup_send_final_status",
+			"CHECKPOINT_COMPLETE": true,
+			"CHECKPOINT_RESULT":   uint64(0),
+			"CHECKPOINT_ERROR":    dcrtDiagnostic,
+		}
+	}
+
+	session := newSession(true)
+
+	reply, err := session.handle(cleanup())
+	if err != nil || reply != nil || !session.cleanupWarning {
+		t.Fatal("expected one warning", reply, err)
+	}
+
+	_, err = session.handle(cleanup())
+	if err == nil {
+		t.Fatal("accepted repeated cleanup")
+	}
+
+	_, err = newSession(false).handle(cleanup())
+	if err == nil {
+		t.Fatal("accepted unknown diagnostic")
+	}
+
+	invalidFields := dict{
+		"CHECKPOINT_NAME":     "other",
+		"CHECKPOINT_COMPLETE": false,
+		"CHECKPOINT_RESULT":   int64(-1),
+		"AMRError":            uint64(1),
+		"Error":               "failed",
+		"Status":              uint64(4),
+		"CHECKPOINT_ERROR":    dcrtDiagnostic + " extra",
+	}
+
+	for key, value := range invalidFields {
+		message := cleanup()
+		message[key] = value
+
+		_, err = newSession(true).handle(message)
+		if err == nil {
+			t.Fatal("accepted", key, value)
+		}
+	}
+
+	requiredFields := [...]string{"CHECKPOINT_COMPLETE", "CHECKPOINT_RESULT"}
+
+	for _, key := range requiredFields {
+		message := cleanup()
+		delete(message, key)
+
+		_, err = newSession(true).handle(message)
+		if err == nil {
+			t.Fatal("missing", key)
+		}
+	}
+}
+
+func TestProvisioningSerial(t *testing.T) {
+	var warnings bytes.Buffer
+
+	trace := &provisioningTrace{warnings: &warnings}
+	lines := [...]string{
+		"Retrieving production UCRT failed, but proceeding anyways\r\n",
+		"Failed to issue DCRT: private Unsupported certificate type: 1.\r\n",
+		"Retrieving production DCRT failed, but proceeding anyways\r\n",
+		"Skipping local policy generation.\r\n",
+	}
+
+	for _, line := range lines {
+		for index := range len(line) {
+			trace.Write([]byte{line[index]})
+		}
+	}
+
+	output := warnings.String()
+	if !trace.continuedDCRT.Load() || strings.Contains(output, "private") || strings.Count(output, "WARNING") != 2 {
+		t.Fatal(output)
+	}
+
+	session := restoreSession{started: true, trace: trace}
+
+	messages := [...]dict{
+		{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "create_production_dcrt", "CHECKPOINT_COMPLETE": true, "CHECKPOINT_RESULT": int64(0)},
+		{"MsgType": "StatusMsg", "Status": int64(0)},
+		{"MsgType": "CheckpointMsg", "CHECKPOINT_NAME": "cleanup_send_final_status", "CHECKPOINT_COMPLETE": true, "CHECKPOINT_RESULT": int64(0), "CHECKPOINT_ERROR": dcrtDiagnostic},
+	}
+
+	for _, message := range messages {
+		_, err := session.handle(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !session.cleanupWarning {
+		t.Fatal("missing cleanup warning")
+	}
+}

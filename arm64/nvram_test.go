@@ -221,3 +221,28 @@ func TestStartupTrial(t *testing.T) {
 		t.Fatal("accepted bad checksum")
 	}
 }
+
+func TestFreshMigrationTrial(t *testing.T) {
+	aux := make([]byte, restoreDisks[0].size)
+	copy(bankPair(aux), testStore(t, false))
+
+	changes, info, err := planNVRAM(aux, aux)
+	if err != nil || len(changes) != 1 || volumeGroup(info.volume) != iscTestGroup {
+		t.Fatal(info, err)
+	}
+
+	pair := changes[0].data
+	before := bytes.Clone(pair)
+	trial, err := startupTrial(pair)
+
+	if err != nil || !bytes.Equal(pair, before) || !bytes.Equal(trial[chrpSize:], before[chrpSize:]) {
+		t.Fatal("blank bank changed", err)
+	}
+
+	pair[len(pair)-1] = 1
+
+	_, err = startupTrial(pair)
+	if err == nil {
+		t.Fatal("accepted corrupt second bank")
+	}
+}

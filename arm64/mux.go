@@ -755,7 +755,8 @@ func (link *restoreLink) receive(frame []byte, session *restoreSession) ([][]byt
 
 			packets, err := channel.accept(frame, session)
 			if err != nil {
-				ui.Debug("VMApple | PurpleReverseProxy channel closed phase=%d error=%v", channel.purple.phase, err)
+				session.purple.protocolErrors++
+				ui.Debug("VMApple | PurpleReverseProxy channel closed local=%d phase=%d error=%v", local, channel.purple.phase, err)
 
 				channel.closed = true
 				packets = [][]byte{channel.packet(muxRST, nil)}
