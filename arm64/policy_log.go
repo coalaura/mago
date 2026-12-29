@@ -28,8 +28,18 @@ type provisioningTrace struct {
 	pending                             []byte
 	oversized                           bool
 	unsupported, warnedUCRT, warnedSkip bool
+	rejectedUCRT                        bool
 	continuedDCRT                       atomic.Bool
 }
+
+// Compare both first extents against one candidate and one firmware attempt.
+// A partition read alone cannot identify the boot volume.
+type bootExtents struct {
+	partition, volume string
+	iBoot, kernel     uint64
+}
+
+type bootReads map[uint64]string
 
 var restoreLogMarkers = [...]restoreLogMarker{
 	{"(optional): RestoreLocalPolicy", "optional_RestoreLocalPolicy_missing"},
@@ -42,10 +52,17 @@ var restoreLogMarkers = [...]restoreLogMarker{
 	{"destination outside Apple HTTPS scope", "proxy_destination_refused"},
 	{"Successfully spawned PurpleReverseProxy", "guest_proxy_spawned"},
 	{"no PurpleReverseProxy service on this transport", "host_proxy_unavailable"},
+	{"bootpolicy_update_remote_policy_nonce_begin: exit: success (0)", "remote_nonce_started"},
+	{"bootpolicy_get_proposed_remote_policy_nonce_digest: exit: success (0)", "remote_nonce_digest_ready"},
+	{"StartRestore capabilities RestoreLocalPolicy=false RecoveryOSLocalPolicy=true", "host_recovery_policy_only"},
+	{"generate_default_local_policy checkpoint result=0 normal_requests=0 ", "normal_checkpoint_without_request"},
+	{"boot payload partition=recovery ", "recovery_partition_read"},
 	{"Remote Policy Reset: Success!", "remote_policy_reset"},
 	{"preboot folder renamed: /mnt9/", "preboot_renamed"},
 	{"proxy is not online", "proxy_offline"},
 	{"Invalid proxy dictionary", "invalid_proxy"},
+	{"Failed to issue UCRT:", "UCRT_issue_error"},
+	{"Unsupported certificate type: 1.", "unsupported_certificate_type_1"},
 	{"Retrieving production UCRT failed", "UCRT_failed"},
 	{"Missing or invalid required option: SOCKSProxyHost", "missing_SOCKSProxyHost"},
 	{"Retrieving production DCRT failed", "DCRT_failed"},
@@ -99,9 +116,15 @@ func (trace *provisioningTrace) observe(line []byte) {
 		trace.unsupported = true
 	case trace.unsupported && bytes.Equal(line, []byte("Retrieving production DCRT failed, but proceeding anyways")):
 		trace.continuedDCRT.Store(true)
+	case ucrtBadRequest(line):
+		trace.rejectedUCRT = true
 	case !trace.warnedUCRT && bytes.HasPrefix(line, []byte("Retrieving production UCRT failed")):
 		trace.warnedUCRT = true
-		fmt.Fprintln(trace.warnings, "VMApple | WARNING UCRT provisioning failed. Check proxy negotiation and relay traffic. Restore is continuing.")
+		if trace.rejectedUCRT {
+			fmt.Fprintln(trace.warnings, "VMApple | WARNING Apple UCRT request rejected (HTTP 400). Restore is continuing without production UCRT.")
+		} else {
+			fmt.Fprintln(trace.warnings, "VMApple | WARNING UCRT provisioning failed. Check the relay and activation response. Restore is continuing.")
+		}
 	case !trace.warnedSkip && bytes.Equal(line, []byte("Skipping local policy generation.")):
 		trace.warnedSkip = true
 		fmt.Fprintln(trace.warnings, "VMApple | WARNING normal LocalPolicy generation skipped. Check iSCPreboot before assuming macOS can start.")
@@ -110,7 +133,54 @@ func (trace *provisioningTrace) observe(line []byte) {
 
 // Never echo arbitrary log lines. Restore logs can contain identity records,
 // serial numbers, tickets and unrelated console data.
-func inspectRestoreLog(path, group string, w io.Writer) error {
+func (reads *bootReads) observe(line []byte) {
+	if bytes.HasPrefix(line, []byte("VMApple | boot attempt=")) {
+		*reads = nil
+
+		return
+	}
+
+	rest, ok := bytes.CutPrefix(line, []byte("VMApple | boot payload partition="))
+	if !ok || len(*reads) >= 256 || len(rest) > 128 {
+		return
+	}
+
+	partition, fields, ok := strings.Cut(string(rest), " offset=0x")
+	if !ok || (partition != "main" && partition != "recovery") {
+		return
+	}
+
+	value, _, ok := strings.Cut(fields, " bytes=")
+	offset, err := strconv.ParseUint(value, 16, 64)
+
+	if !ok || err != nil || offset == 0 {
+		return
+	}
+
+	if *reads == nil {
+		*reads = make(bootReads)
+	}
+
+	(*reads)[offset] = partition
+}
+
+func (reads bootReads) match(payloads []bootExtents) string {
+	match := "unknown"
+
+	for _, payload := range payloads {
+		if payload.partition != "" && reads[payload.iBoot] == payload.partition && reads[payload.kernel] == payload.partition {
+			if match != "unknown" {
+				return "ambiguous"
+			}
+
+			match = payload.partition + "/" + payload.volume
+		}
+	}
+
+	return match
+}
+
+func inspectRestoreLog(path, dir, group string, payloads []bootExtents, w io.Writer) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -127,10 +197,24 @@ func inspectRestoreLog(path, group string, w io.Writer) error {
 		return errors.New("expected a regular restore log up to 512 MiB")
 	}
 
-	return policyTimeline(io.LimitReader(file, maxRestoreLogSize), group, w)
+	ecid, err := machineECID(dir)
+	if err != nil {
+		return fmt.Errorf("reading local VM identity: %w", err)
+	}
+
+	return policyTimeline(io.LimitReader(file, maxRestoreLogSize), group, ecid, payloads, w)
 }
 
-func policyTimeline(reader io.Reader, group string, w io.Writer) error {
+func ucrtBadRequest(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("Failed to issue UCRT:")) && bytes.Contains(line, []byte("Server error: 400 (bad request)"))
+}
+
+func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []bootExtents, w io.Writer) error {
+	var (
+		exchange ucrtExchange
+		boot     bootReads
+	)
+
 	seen := make(map[string]int, len(restoreLogMarkers)+2)
 	activeWrite := []byte("_ramrod_write_active_nsih_file: writing /mnt9/" + group + "/boot/active")
 	scanner := bufio.NewScanner(reader)
@@ -146,6 +230,15 @@ func policyTimeline(reader io.Reader, group string, w io.Writer) error {
 		// Windows PowerShell Tee-Object can emit UTF-16LE. All markers are ASCII.
 		if bytes.IndexByte(data, 0) >= 0 {
 			data = bytes.ReplaceAll(data, []byte{0}, nil)
+		}
+
+		data = bytes.TrimSuffix(data, []byte{'\r'})
+		exchange.observe(data, ecid, w)
+		boot.observe(data)
+
+		if seen["UCRT_http_400"] == 0 && ucrtBadRequest(data) {
+			seen["UCRT_http_400"] = line
+			fmt.Fprintf(w, "Restore evidence line=%d event=UCRT_http_400\n", line)
 		}
 
 		if seen[proxyStallEvent] == 0 && bytes.Contains(data, []byte("PurpleReverseProxy[")) {
@@ -183,13 +276,17 @@ func policyTimeline(reader io.Reader, group string, w io.Writer) error {
 		return fmt.Errorf("restore log: %w", err)
 	}
 
-	if len(seen) == 0 {
+	if len(seen) == 0 && len(boot) == 0 {
 		return errors.New("no recognized restore events in supplied log")
 	}
 
 	fmt.Fprintf(w, "Restore log last_boot_group_matches=%s (markers only, check that the log belongs to this install)\n", selection)
 
-	if seen["optional_RestoreLocalPolicy_missing"] != 0 && seen["normal_policy_request"] == 0 {
+	if len(boot) != 0 {
+		fmt.Fprintf(w, "Last boot attempt iBoot+kernel offset match=%s (read evidence only, execution unverified)\n", boot.match(payloads))
+	}
+
+	if (seen["optional_RestoreLocalPolicy_missing"] != 0 || seen["host_recovery_policy_only"] != 0) && seen["normal_policy_request"] == 0 {
 		fmt.Fprintln(w, "RestoreLocalPolicy was optional and unadvertised. No normal policy request was logged.")
 	}
 
@@ -199,8 +296,25 @@ func policyTimeline(reader io.Reader, group string, w io.Writer) error {
 
 		certFailure := seen["UCRT_failed"]
 		if certFailure != 0 && certFailure < skip {
-			fmt.Fprintln(w, "UCRT failure preceded the skip. Check restore-time proxy and certificate provisioning. Causation unconfirmed.")
+			rejected := seen["UCRT_http_400"]
+			if rejected != 0 && rejected < certFailure {
+				fmt.Fprintln(w, "UCRT failure preceded the skip. The guest reported HTTP 400 from the activation service. The reason for policy skipping remains unconfirmed.")
+			} else {
+				fmt.Fprintln(w, "UCRT failure preceded the skip. Check restore-time proxy and certificate provisioning. Causation unconfirmed.")
+			}
 		}
+	}
+
+	if seen["normal_checkpoint_without_request"] != 0 && skip != 0 && seen["normal_policy_request"] == 0 {
+		fmt.Fprintln(w, "Normal policy checkpoint returned 0 without requesting provisioning. Checkpoint completion alone cannot confirm a policy write.")
+	}
+
+	if seen["recovery_policy_write"] != 0 && seen["normal_policy_write"] == 0 {
+		fmt.Fprintln(w, "System recoveryOS policy write observed. No macOS policy write marker found.")
+	}
+
+	if seen["unsupported_certificate_type_1"] != 0 && seen["DCRT_failed"] != 0 {
+		fmt.Fprintln(w, "DCRT reported unsupported certificate type 1. This is separate from the UCRT response.")
 	}
 
 	return nil

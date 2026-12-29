@@ -374,9 +374,9 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		kernelSet := cmd.IsSet("kernel")
 		initrdSet := cmd.IsSet("initrd")
 		bootSet := cmd.IsSet("boot")
-		restoreOptions := opts.install || opts.license || opts.mode == "watch"
+		restoreOptions := opts.install || opts.license || (!bootSet && opts.mode == "watch")
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
-		liveBootOptions := cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
+		liveBootOptions := (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 		bootModeConflict := opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")
 
 		switch {
@@ -387,7 +387,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		case opts.tryMacOS && (!bootSet || bootModeConflict):
 			return options{}, errors.New("--try-macos requires --boot and excludes --inspect-isc, --repair-boot and --nvram-from")
 		case liveBootOptions && ((!bootSet && !opts.install) || opts.inspectISC):
-			return options{}, errors.New("--network, --capture-dir and --boot-timeout require a live --boot or --install")
+			return options{}, errors.New("live boot options require --boot or --install without inspection")
 		case cmd.IsSet("capture-dir") && strings.TrimSpace(opts.captureDir) == "":
 			return options{}, errors.New("--capture-dir needs a directory")
 		case opts.timeout < 0:
@@ -405,9 +405,9 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		case bootSet && strings.TrimSpace(opts.boot) == "":
 			return options{}, errors.New("--boot requires an installation name")
 		case bootSet && bootConflict:
-			return options{}, errors.New("--boot cannot be combined with restore, Linux, watch or benchmark options")
+			return options{}, errors.New("--boot cannot be combined with restore, Linux or benchmark options")
 		case !restoreSet && restoreOptions:
-			return options{}, errors.New("--install, --accept-license and --watch require --restore")
+			return options{}, errors.New("--install and --accept-license require --restore. Use --watch with --restore or --boot")
 		case opts.install && !opts.license:
 			return options{}, errors.New("--install requires --accept-license")
 		case opts.license && !opts.install:

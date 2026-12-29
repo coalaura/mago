@@ -309,6 +309,9 @@ impl Devices {
                 self.platform.surface_accesses
             );
         }
+        if self.shutdown_requested() {
+            self.platform.report_power();
+        }
         if let Some(bus) = &mut self.platform.bus {
             let [(aux_reads, aux_written), (root_reads, root_written)] = bus.disk_activity();
             eprintln!(
@@ -385,6 +388,7 @@ impl Devices {
             let masked_trial = self.trial
                 && !armed
                 && !self.power_armed_pulse
+                && !self.platform.power_polled
                 && self.power_released
                 && start.elapsed() >= MASKED_TRIAL_GRACE;
             if expired || masked_trial {
@@ -1261,6 +1265,21 @@ mod tests {
         dev.power_pressed_at = Some(Instant::now() - POWER_PRESS);
         assert!(dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
         assert!(!dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap());
+        assert!(dev.power_released && !dev.host_stop);
+    }
+
+    #[test]
+    fn polled_power_key_keeps_full_grace_in_trial() {
+        let mut dev = Devices::new(1 << 20, 7, false);
+        let mut vp = Vp::for_test(RESET, 0);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        dev.trial = true;
+        dev.stop.store(true, Ordering::Release);
+        dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
+        dev.platform.power_polled = true;
+        dev.power_pressed_at = Some(Instant::now() - POWER_PRESS);
+        dev.shutdown_started = Some(Instant::now() - Duration::from_secs(3));
+        dev.service_boot(&ram, &mut vp.cache, &vp.gic.dist).unwrap();
         assert!(dev.power_released && !dev.host_stop);
     }
 

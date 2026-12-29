@@ -112,3 +112,20 @@ func TestColdBootControl(t *testing.T) {
 		t.Fatal(string(log), err)
 	}
 }
+
+func TestBootLimitCompletion(t *testing.T) {
+	ctx, cancel := context.WithTimeoutCause(t.Context(), 0, errBootLimit)
+	defer cancel()
+
+	if !bootLimitCompleted(ctx, true, context.DeadlineExceeded) || !bootLimitCompleted(ctx, true, nil) ||
+		bootLimitCompleted(ctx, false, context.DeadlineExceeded) || bootLimitCompleted(ctx, true, io.ErrClosedPipe) {
+		t.Fatal("incorrect child exit handling")
+	}
+
+	parent, stop := context.WithTimeout(t.Context(), 0)
+	defer stop()
+
+	if bootLimitCompleted(parent, true, context.DeadlineExceeded) {
+		t.Fatal("swallowed parent timeout")
+	}
+}

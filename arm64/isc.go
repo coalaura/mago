@@ -32,6 +32,7 @@ const (
 type bootGroup struct {
 	system, data, active int
 	normal, paired       bool
+	payloads             []bootExtents
 }
 
 // iscReader inspects APFS boot volumes without mounting them or reading policy file contents.
@@ -552,6 +553,10 @@ func inspectBootGroup(dir, group string, w io.Writer) (bootGroup, error) {
 	err = inspectInventory(disk, restoreDisks[1].size, group, w, &state)
 	if err == nil && group != "" {
 		fmt.Fprintf(w, "VMApple | boot group matches=%t normal_policy_entry=%t paired_recovery_entry=%t (entry checks only)\n", state.matches(), state.normal, state.paired)
+
+		if state.matches() && !state.normal {
+			fmt.Fprintln(w, "VMApple | System, Data and active Preboot match. Preserve this VM for guest policy provisioning. Repeating boot-slot repair cannot supply the missing policy.")
+		}
 	}
 
 	return state, err
@@ -573,6 +578,8 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 		inventoryErr error
 	)
 
+	var payloads []bootExtents
+
 	for _, partition := range partitions {
 		reader := partition.reader(disk)
 
@@ -589,6 +596,11 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 		fmt.Fprintf(w, "APFS inventory partition=%s base=%#x blocks=%d\n", partition.kind, partition.base, reader.blocks)
 
 		err = reader.volumes(group, w, false)
+
+		for _, payload := range reader.selected.payloads {
+			payload.partition = partition.kind
+			payloads = append(payloads, payload)
+		}
 
 		if partition.kind == "main" {
 			if mainSeen {
@@ -612,6 +624,7 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 	fmt.Fprintf(w, "iSC read-only base=%#x blocks=%d\n", isc.base, isc.blocks)
 
 	err = isc.volumes(group, w, true)
+	state.payloads = payloads
 	state.normal = isc.selected.normal
 	state.paired = isc.selected.paired
 

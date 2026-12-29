@@ -200,13 +200,21 @@ func (files *prebootFiles) report(reader *iscReader, dirs iscDirectory, group, l
 			}
 
 			fmt.Fprintf(w, "%s candidate=%d active_match=%t", label, candidate+1, name == active)
-			files.reportObjects(reader, dirs, dirs[boot][name], w)
+
+			payload := files.reportObjects(reader, dirs, dirs[boot][name], w)
+			if payload.iBoot != 0 && payload.kernel != 0 && (label == "Recovery" || (key == group && name == active)) {
+				payload.volume = label
+				reader.selected.payloads = append(reader.selected.payloads, payload)
+			}
 		}
 	}
 }
 
-func (files *prebootFiles) reportObjects(reader *iscReader, dirs iscDirectory, dir uint64, w io.Writer) {
-	var offsets strings.Builder
+func (files *prebootFiles) reportObjects(reader *iscReader, dirs iscDirectory, dir uint64, w io.Writer) bootExtents {
+	var (
+		payload bootExtents
+		offsets strings.Builder
+	)
 
 	for _, object := range prebootObjects {
 		id := dirs.lookup(dir, object.path)
@@ -223,12 +231,23 @@ func (files *prebootFiles) reportObjects(reader *iscReader, dirs iscDirectory, d
 			// Files can be fragmented, so report only the first mapped byte.
 			block := files.firstBlock[file.stream]
 			if object.reportOffset && file.size > 0 && file.stream != 0 && block > 0 && block < reader.blocks {
-				fmt.Fprintf(&offsets, " %s_first_offset=%#x", object.label, reader.base+iscBlock*block)
+				offset := reader.base + iscBlock*block
+
+				switch object.label {
+				case "iBoot":
+					payload.iBoot = offset
+				case "kernel":
+					payload.kernel = offset
+				}
+
+				fmt.Fprintf(&offsets, " %s_first_offset=%#x", object.label, offset)
 			}
 		}
 	}
 
 	fmt.Fprintln(w, offsets.String())
+
+	return payload
 }
 
 func newPrebootFiles() *prebootFiles {

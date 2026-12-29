@@ -43,8 +43,12 @@ func (bootConsole) Write(data []byte) (int, error) {
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
 func Run(ctx context.Context, opts Options) error {
 	otherBootMode := opts.TryMacOS || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != ""
-	liveOptions := opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
+	liveOptions := opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
 	restoreRequested := opts.Install || opts.Restore != ""
+
+	if opts.Watch && opts.InspectISC {
+		return errors.New("cannot watch read-only inspection")
+	}
 
 	if opts.RepairOnly && (opts.Boot == "" || otherBootMode || liveOptions || restoreRequested) {
 		return errors.New("boot preparation requires an existing installation without live boot or restore options")
@@ -77,12 +81,16 @@ func Run(ctx context.Context, opts Options) error {
 			}
 
 			group := volumeGroup(info.volume)
-			inventoryErr := inspectISC(machine.dir, group, os.Stdout)
+
+			inventory, inventoryErr := inspectBootGroup(machine.dir, group, os.Stdout)
+			if inventoryErr != nil {
+				inventory.payloads = nil
+			}
 
 			var logErr error
 
 			if opts.RestoreLog != "" {
-				logErr = inspectRestoreLog(opts.RestoreLog, group, os.Stdout)
+				logErr = inspectRestoreLog(opts.RestoreLog, machine.dir, group, inventory.payloads, os.Stdout)
 			}
 
 			return errors.Join(previewErr, inventoryErr, logErr)
@@ -371,18 +379,11 @@ func runRestoreChild(cmd *exec.Cmd, session *restoreSession) error {
 	return nil
 }
 
+var errBootLimit = errors.New("configured disk boot time limit reached")
+
 // Enter the ROM in a new OpenVMM process, retaining the machine lock
 // across both stages. No restore media is passed to the second process.
 func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fresh *restoreSession) error {
-	timeout := opts.BootTimeout
-
-	if timeout > 0 {
-		var cancel context.CancelFunc
-
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-
 	rom, err := diskFirmware(ctx, dir, opts.Firmware)
 	if err != nil {
 		return err
@@ -445,6 +446,15 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 	if opts.TryMacOS {
 		mode = "trial-boot"
+	}
+
+	timeout := opts.BootTimeout
+
+	if timeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeoutCause(ctx, timeout, errBootLimit)
+		defer cancel()
 	}
 
 	cmd := arm64Command(ctx, self, append(args, mode, rom, dir)...)
@@ -525,7 +535,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	}
 
 	fmt.Fprintf(report, "VMApple | boot trial=%t network=%t timeout=%s\n", opts.TryMacOS, opts.Network, opts.BootTimeout)
-	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
+	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_WATCH="+strconv.FormatBool(opts.Watch), "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -539,7 +549,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	cmd.WaitDelay = 45 * time.Second
 
 	cmd.Cancel = func() error {
-		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (up to 20s grace)\n", ctx.Err())
+		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (up to 20s grace)\n", context.Cause(ctx))
 
 		return writer.Close()
 	}
@@ -569,9 +579,18 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 
 	if sent != nil {
 		sendErr := <-sent
-		if sendErr != nil && ctx.Err() == nil {
+		if sendErr != nil && (ctx.Err() == nil || context.Cause(ctx) == errBootLimit) {
 			return errors.Join(err, fmt.Errorf("sending startup trial: %w", sendErr))
 		}
+	}
+
+	// exec.CommandContext can return DeadlineExceeded even when the child
+	// handled EOF, finalized storage and exited successfully. Only our own
+	// timer can complete the session this way. Preserve parent cancellation.
+	if bootLimitCompleted(ctx, cmd.ProcessState.Success(), err) {
+		fmt.Fprintln(report, "VMApple | boot limit reached, engine completed storage cleanup. Check the shutdown summary for guest poweroff.")
+
+		return nil
 	}
 
 	if err == nil {
@@ -624,4 +643,8 @@ func prepareStartupTrial(dir string, report io.Writer) ([]byte, error) {
 	}
 
 	return trialBanks, nil
+}
+
+func bootLimitCompleted(ctx context.Context, success bool, err error) bool {
+	return success && context.Cause(ctx) == errBootLimit && (err == nil || err == context.DeadlineExceeded)
 }

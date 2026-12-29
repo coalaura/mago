@@ -32,6 +32,8 @@ pub(super) struct Platform {
     gpio: [u8; 9],
     power_pressed: bool,
     power_edge: bool,
+    pub power_polled: bool,
+    power_cleared: bool,
     surface: [u64; 5],
     pub gfx_accesses: u64,
     pub surface_accesses: u64,
@@ -86,7 +88,9 @@ impl Vp {
 
         dev.platform.access(pa, bytes, load)?;
         if pa & !0xffff == GPIO {
-            self.gic.dist.set_spi_irq(GPIO_IRQ, dev.platform.power_irq());
+            self.gic
+                .dist
+                .set_spi_irq(GPIO_IRQ, dev.platform.power_irq());
         }
 
         Ok(())
@@ -131,6 +135,19 @@ impl Platform {
         }
 
         self.power_pressed = pressed;
+    }
+
+    pub fn report_power(&self) {
+        eprintln!(
+            "VMApple | power key input={} armed={} polled_pressed={} edge_cleared={} level_sensitive={} both_edges={} active_high={}",
+            self.gpio[0] & POWER == 0,
+            self.power_armed(),
+            self.power_polled,
+            self.power_cleared,
+            self.gpio[1] & POWER != 0,
+            self.gpio[2] & POWER != 0,
+            self.gpio[3] & POWER != 0
+        );
     }
 
     pub fn power(&mut self, pressed: bool, dist: &virt_support_gic::Distributor) {
@@ -209,10 +226,12 @@ impl Platform {
                 PL061_ID[(off - GPIO_ID_START) / 4]
             }
             (GPIO, 0..=0x3fc, 1 | 4, _) => {
-                if self.gpio[0] & POWER == 0
+                if read
+                    && self.gpio[0] & POWER == 0
                     && self.power_pressed
                     && off & (4 * POWER as usize) != 0
                 {
+                    self.power_polled = true;
                     POWER.into()
                 } else {
                     0
@@ -234,6 +253,7 @@ impl Platform {
             }
             (GPIO, 0x41c, 1 | 4, false) => {
                 if data as u8 & POWER != 0 {
+                    self.power_cleared |= self.power_edge;
                     self.power_edge = false;
                 }
                 0
@@ -279,7 +299,10 @@ mod tests {
         platform.drive_power(true);
         assert!(platform.power_raw() && !platform.power_irq());
         let mut data = [0u8; 4];
+        platform.access(GPIO + 0x20, &mut data, false).unwrap();
+        assert!(!platform.power_polled);
         platform.access(GPIO + 0x20, &mut data, true).unwrap();
+        assert!(platform.power_polled);
         assert_eq!(data[0], POWER);
         platform.access(GPIO + 0x418, &mut data, true).unwrap();
         assert_eq!(data[0], 0);
@@ -288,7 +311,7 @@ mod tests {
         assert!(platform.power_irq());
 
         platform.access(GPIO + 0x41c, &mut [POWER], false).unwrap();
-        assert!(!platform.power_irq());
+        assert!(!platform.power_irq() && platform.power_cleared);
 
         platform.access(GPIO + 0x404, &mut [POWER], false).unwrap();
         assert!(platform.power_irq());

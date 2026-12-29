@@ -623,13 +623,17 @@ func selectIdentities(identities []dict) (*restoreMedia, error) {
 	return media, nil
 }
 
-func newRestoreSession(dir string, media *restoreMedia, signing *http.Client, version string) (*restoreSession, error) {
+func machineECID(dir string) (uint64, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "ecid"))
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 
-	ecid, err := strconv.ParseUint(strings.TrimSpace(string(data)), 16, 64)
+	return strconv.ParseUint(strings.TrimSpace(string(data)), 16, 64)
+}
+
+func newRestoreSession(dir string, media *restoreMedia, signing *http.Client, version string) (*restoreSession, error) {
+	ecid, err := machineECID(dir)
 	if err != nil {
 		return nil, err
 	}

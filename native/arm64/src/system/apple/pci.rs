@@ -21,6 +21,7 @@ const FEATURES_OK: u8 = 8;
 const FAILED: u8 = 128;
 const AUXILIARY_SLOT: usize = 3;
 const AUXILIARY_INDEX: usize = AUXILIARY_SLOT - 1;
+const NET_GUEST_CSUM: u64 = 1 << 1;
 const NET_MAC: u64 = 1 << 5;
 const NET_STATUS: u64 = 1 << 16;
 
@@ -84,7 +85,10 @@ impl Bus {
             }
             let slot = (devfn >> 3) as usize;
             // Hide the restore-only USB mux on installed boots unless NAT takes its slot.
-            if slot == AUXILIARY_SLOT && !self.restore_usb && self.functions[AUXILIARY_INDEX].net.is_none() {
+            if slot == AUXILIARY_SLOT
+                && !self.restore_usb
+                && self.functions[AUXILIARY_INDEX].net.is_none()
+            {
                 return Ok(());
             }
             let Some(func) = self.functions.get_mut(slot - 1) else {
@@ -116,7 +120,12 @@ impl Bus {
         let function = &mut self.functions[AUXILIARY_INDEX];
         if function.ready()
             && let Some(net) = &mut function.net
-            && net.service(dma, &mut function.queues, false)?
+            && net.service(
+                dma,
+                &mut function.queues,
+                false,
+                function.driver_features & NET_GUEST_CSUM != 0,
+            )?
         {
             function.pending = true;
             function.update_irq(dist, AUXILIARY_SLOT);
@@ -168,8 +177,12 @@ impl Bus {
         match (self.bar_index(pa)?, pa & !BAR_MASK) {
             (0, 0x3000) => Some("MMIO AUX q0"),
             (1, 0x3000) => Some("MMIO root q0"),
-            (AUXILIARY_INDEX, 0x3000) if self.functions[AUXILIARY_INDEX].net.is_some() => Some("MMIO net RX"),
-            (AUXILIARY_INDEX, 0x3004) if self.functions[AUXILIARY_INDEX].net.is_some() => Some("MMIO net TX"),
+            (AUXILIARY_INDEX, 0x3000) if self.functions[AUXILIARY_INDEX].net.is_some() => {
+                Some("MMIO net RX")
+            }
+            (AUXILIARY_INDEX, 0x3004) if self.functions[AUXILIARY_INDEX].net.is_some() => {
+                Some("MMIO net TX")
+            }
             (AUXILIARY_INDEX, 0x3000) => Some("MMIO USB q0"),
             (AUXILIARY_INDEX, 0x3004) => Some("MMIO USB q1"),
             _ => None,
@@ -367,7 +380,7 @@ impl Function {
 
     fn features(&self) -> u64 {
         if self.net.is_some() {
-            return VERSION_1 | NET_MAC | NET_STATUS;
+            return VERSION_1 | NET_MAC | NET_STATUS | NET_GUEST_CSUM;
         }
         VERSION_1
             | if self.disk.is_some() {
@@ -500,7 +513,12 @@ impl Function {
 
     fn service(&mut self, dma: &mut Dma<'_>) -> Result<()> {
         if let Some(net) = &mut self.net {
-            self.pending |= net.service(dma, &mut self.queues, true)?;
+            self.pending |= net.service(
+                dma,
+                &mut self.queues,
+                true,
+                self.driver_features & NET_GUEST_CSUM != 0,
+            )?;
             return Ok(());
         }
         let mut start = self.verbose.then(Instant::now);
@@ -572,10 +590,7 @@ mod tests {
             );
             bus.access(&mut dma, &vp.gic.dist, address + 4, &mut [2, 0], false)
                 .unwrap();
-            assert_eq!(
-                bus.functions[AUXILIARY_INDEX].command & 2 != 0,
-                restore_usb
-            );
+            assert_eq!(bus.functions[AUXILIARY_INDEX].command & 2 != 0, restore_usb);
             let nat = bus.enable_nat([2, 1, 2, 3, 4, 5]);
             if restore_usb {
                 assert!(nat.is_err());
@@ -586,7 +601,7 @@ mod tests {
                 assert_eq!(u32::from_le_bytes(id), 0x10411af4);
                 assert_eq!(
                     bus.functions[AUXILIARY_INDEX].features(),
-                    VERSION_1 | (1 << 5) | (1 << 16)
+                    VERSION_1 | (1 << 1) | (1 << 5) | (1 << 16)
                 );
             }
         }

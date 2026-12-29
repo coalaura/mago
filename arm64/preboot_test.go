@@ -129,7 +129,7 @@ func TestPolicyTimeline(t *testing.T) {
 	for _, data := range logs {
 		var out bytes.Buffer
 
-		err := policyTimeline(strings.NewReader(data), iscTestGroup, &out)
+		err := policyTimeline(strings.NewReader(data), iscTestGroup, 0, nil, &out)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,5 +142,31 @@ func TestPolicyTimeline(t *testing.T) {
 		if strings.Contains(report, "private") || !skipped || !matches || !preceded {
 			t.Fatal(report)
 		}
+	}
+}
+
+func TestBootReadCorrelation(t *testing.T) {
+	var reads bootReads
+
+	candidates := []bootExtents{{"main", "Preboot", 16, 32}, {"recovery", "Recovery", 128, 256}}
+	reads.observe([]byte("VMApple | boot payload partition=main offset=0x10 bytes=512"))
+	reads.observe([]byte("VMApple | boot attempt=2 trial=false"))
+	reads.observe([]byte("VMApple | boot payload partition=main offset=0x20 bytes=512"))
+
+	if reads.match(candidates) != "unknown" {
+		t.Fatal("combined separate attempts")
+	}
+
+	reads.observe([]byte("VMApple | boot payload partition=recovery offset=0x80 bytes=512"))
+	reads.observe([]byte("VMApple | boot payload partition=recovery offset=0x100 bytes=512"))
+
+	if reads.match(candidates) != "recovery/Recovery" {
+		t.Fatal(reads)
+	}
+
+	reads.observe([]byte("VMApple | boot payload partition=main offset=0x10 bytes=512"))
+
+	if reads.match(candidates) != "ambiguous" {
+		t.Fatal("ambiguous read classified")
 	}
 }

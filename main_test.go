@@ -360,7 +360,8 @@ func TestARM64BootCLI(t *testing.T) {
 		"--firmware installed",
 		boot + " --restore apple",
 		"--install --accept-license " + boot,
-		boot + " --watch",
+		boot + " --watch --inspect-isc",
+		boot + " --watch --repair-boot-only",
 		boot + " --firmware=",
 		boot + " --bench 5",
 	}
@@ -396,8 +397,8 @@ func TestARM64BootCLI(t *testing.T) {
 	timeouts := map[string]time.Duration{"0": 0, "45m": 45 * time.Minute}
 
 	for value, want := range timeouts {
-		err = cliRun([]string{"mago", "arm64", "--boot", name, "--capture-dir", "my captures", "--network", "--try-macos", "--boot-timeout", value}, run)
-		if err != nil || parsed.timeout != want || !parsed.tryMacOS || !parsed.network || parsed.captureDir != "my captures" {
+		err = cliRun([]string{"mago", "arm64", "--boot", name, "--capture-dir", "my captures", "--network", "--watch", "--try-macos", "--boot-timeout", value}, run)
+		if err != nil || parsed.timeout != want || parsed.mode != "watch" || !parsed.tryMacOS || !parsed.network || parsed.captureDir != "my captures" {
 			t.Fatal(parsed, err)
 		}
 	}

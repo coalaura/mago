@@ -92,7 +92,62 @@ impl Video {
     }
 }
 
+// The window owns at most one queued RGB snapshot. It never references guest
+// RAM, and closing it or losing the display does not stop disk execution.
+type Preview = std::sync::mpsc::SyncSender<Vec<u8>>;
+
+fn preview(video: Video) -> std::io::Result<Preview> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::Builder::new()
+        .name("boot-video".into())
+        .spawn(move || {
+            use minifb::{ScaleMode, Window, WindowOptions};
+            use std::sync::mpsc::RecvTimeoutError;
+            let run = || -> Result<()> {
+                let (width, height) = (video.width, video.height);
+                let scale = (1024.0 / width as f64).min(768.0 / height as f64).min(1.0);
+                let mut window = Window::new(
+                    "mago | ARM64 | Boot framebuffer (view only)",
+                    ((width as f64 * scale) as usize).max(1),
+                    ((height as f64 * scale) as usize).max(1),
+                    WindowOptions {
+                        resize: true,
+                        scale_mode: ScaleMode::AspectRatioStretch,
+                        ..Default::default()
+                    },
+                )?;
+                window.set_target_fps(30);
+                eprintln!("VMApple | boot framebuffer window opened {width}x{height}");
+                let mut pixels = vec![0u32; width * height];
+                while window.is_open() {
+                    match receiver.recv_timeout(Duration::from_millis(32)) {
+                        Ok(rgb) => {
+                            anyhow::ensure!(
+                                rgb.len() == pixels.len() * 3,
+                                "boot video dimensions changed"
+                            );
+                            for (pixel, color) in pixels.iter_mut().zip(rgb.chunks_exact(3)) {
+                                *pixel = u32::from_be_bytes([0, color[0], color[1], color[2]]);
+                            }
+                            window.update_with_buffer(&pixels, width, height)?;
+                        }
+                        Err(RecvTimeoutError::Timeout) => window.update(),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                Ok(())
+            };
+            if let Err(err) = run() {
+                eprintln!("VMApple | boot framebuffer window unavailable: {err:#}");
+            }
+        })?;
+    Ok(sender)
+}
+
 pub(super) struct Capture {
+    pub watch: bool,
+    preview: Option<Preview>,
+    next_preview: Instant,
     dir: PathBuf,
     attempt: usize,
     video: Option<Video>,
@@ -116,6 +171,9 @@ impl Capture {
             last_x0: 0,
             kernel_seen: false,
             candidate: None,
+            watch: false,
+            preview: None,
+            next_preview: Instant::now(),
             next: Instant::now(),
             last: Vec::new(),
             count: 0,
@@ -275,28 +333,69 @@ impl Capture {
     }
 
     pub fn sample(&mut self, ram: &GuestMemory, final_frame: bool) {
-        let Some(video) = self.video else {
-            return;
-        };
-        if self.failed
-            || (!final_frame && (self.count >= MAX_SAMPLES || Instant::now() < self.next))
-        {
+        let Some(video) = self.video else { return };
+        let now = Instant::now();
+        let save = !self.failed
+            && !self.dir.as_os_str().is_empty()
+            && (final_frame || (self.count < MAX_SAMPLES && now >= self.next));
+        let show = self.watch && !final_frame && now >= self.next_preview;
+        if !save && !show {
             return;
         }
+        if save {
+            self.next = now + SAMPLE_INTERVAL;
+        }
+        if show {
+            self.next_preview = now + Duration::from_millis(200);
+        }
+        let rgb = match video.image(ram) {
+            Ok(rgb) => rgb,
+            Err(err) => {
+                self.failed = true;
+                self.watch = false;
+                self.preview = None;
+                eprintln!("VMApple | boot framebuffer read failed: {err:#}");
+                return;
+            }
+        };
+        if show {
+            if self.preview.is_none() {
+                match preview(video) {
+                    Ok(sender) => self.preview = Some(sender),
+                    Err(err) => {
+                        self.watch = false;
+                        eprintln!("VMApple | boot framebuffer thread failed: {err}");
+                    }
+                }
+            }
+            if let Some(sender) = self.preview.clone() {
+                // Only clone when a numbered PNG is due as well.
+                if save {
+                    self.record(video, rgb.clone(), final_frame);
+                }
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = sender.try_send(rgb) {
+                    self.watch = false;
+                    self.preview = None;
+                }
+                return;
+            }
+        }
+        if save {
+            self.record(video, rgb, final_frame);
+        }
+    }
 
-        self.next = Instant::now() + SAMPLE_INTERVAL;
-        if let Err(err) = self.save(video, ram, final_frame) {
+    fn record(&mut self, video: Video, rgb: Vec<u8>, final_frame: bool) {
+        if let Err(err) = self.save(video, rgb, final_frame) {
             self.failed = true;
             eprintln!("VMApple | framebuffer capture disabled: {err:#}");
         }
     }
 
-    fn save(&mut self, video: Video, ram: &GuestMemory, final_frame: bool) -> Result<()> {
-        let rgb = video.image(ram)?;
-        if self.last == rgb {
+    fn save(&mut self, video: Video, rgb: Vec<u8>, final_frame: bool) -> Result<()> {
+        if self.last == rgb && !final_frame {
             return Ok(());
         }
-
         let suffix = if final_frame {
             "final".to_owned()
         } else {
@@ -629,8 +728,21 @@ mod tests {
         let mut capture = Capture::new(dir.clone(), 1);
         capture.observe(board, &ram, board.base + 4096, false, None);
         capture.sample(&ram, false);
-        capture.sample(&ram, true);
+        capture.next = Instant::now();
+        capture.sample(&ram, false);
         assert_eq!(capture.count, 1);
+        let mut watcher = Capture::new(PathBuf::new(), 1);
+        watcher.video = capture.video;
+        watcher.watch = true;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        watcher.preview = Some(sender);
+        watcher.sample(&ram, false);
+        assert_eq!(receiver.try_recv().unwrap().len(), 16 * 16 * 3);
+        assert_eq!(watcher.count, 0);
+        drop(receiver);
+        watcher.next_preview = Instant::now();
+        watcher.sample(&ram, false);
+        assert!(!watcher.watch);
 
         ram.write_at(32768, &[1, 2, 3, 255]).unwrap();
         capture.sample(&ram, true);
@@ -641,6 +753,11 @@ mod tests {
         decoder.next_frame(&mut buf).unwrap();
         assert_eq!(&buf[..3], &[3, 2, 1]);
         drop(decoder);
+        let mut other = Capture::new(dir.clone(), 2);
+        other.video = capture.video;
+        other.sample(&ram, false);
+        other.sample(&ram, true);
+        assert!(dir.join("boot-2-final.png").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

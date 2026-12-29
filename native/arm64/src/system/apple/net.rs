@@ -32,7 +32,8 @@ const DNS_PORT: u16 = 53;
 const ETHERNET_HEADER_BYTES: usize = 14;
 const IPV4_MIN_HEADER_BYTES: usize = 20;
 const TCP_MIN_HEADER_BYTES: usize = 20;
-const TCP_FRAME_OVERHEAD: usize = ETHERNET_HEADER_BYTES + IPV4_MIN_HEADER_BYTES + TCP_MIN_HEADER_BYTES;
+const TCP_FRAME_OVERHEAD: usize =
+    ETHERNET_HEADER_BYTES + IPV4_MIN_HEADER_BYTES + TCP_MIN_HEADER_BYTES;
 const TCP_MSS_LIMIT: u16 = (MTU - TCP_FRAME_OVERHEAD) as u16;
 const TCP_PROTOCOL: u8 = 6;
 const TCP_SYN: u8 = 0x02;
@@ -55,6 +56,10 @@ struct Drops {
     rx: AtomicU64,
     limited_mss: AtomicU64,
     syn_replies: AtomicU64,
+    coalesced: AtomicU64,
+    matched: AtomicU64,
+    unmatched: AtomicU64,
+    completed: AtomicU64,
     rejected: AtomicU64,
 }
 
@@ -145,7 +150,17 @@ struct SynReply {
     tuple: [u8; 12],
     expected: u32,
     created: WallInstant,
-    frame: Vec<u8>,
+    frame: Option<Vec<u8>>,
+}
+
+// Only used after Packet::parse has checked the IPv4 and TCP lengths.
+fn tcp_numbers(frame: &[u8]) -> (u32, u32) {
+    let start = 14 + usize::from(frame[14] & 15) * 4;
+    let tcp = &frame[start..];
+    (
+        u32::from_be_bytes(tcp[4..8].try_into().unwrap()),
+        u32::from_be_bytes(tcp[8..12].try_into().unwrap()),
+    )
 }
 
 fn handshake(frame: &[u8], tx: bool) -> Option<([u8; 12], u32, u8)> {
@@ -176,30 +191,84 @@ fn handshake(frame: &[u8], tx: bool) -> Option<([u8; 12], u32, u8)> {
     Some((tuple, seq, flags & TCP_CONTROL_MASK))
 }
 
+// VIRTIO_NET_HDR_F_DATA_VALID is an RX hint only. Check both complete
+// checksums after any MSS rewrite. No partial checksums or GSO are exposed.
+fn mark_tcp_valid(frame: &mut [u8], negotiated: bool) -> bool {
+    if negotiated
+        && frame
+            .get(HEADER..)
+            .is_some_and(|eth| handshake(eth, false).is_some())
+    {
+        frame[0] = 2;
+        return true;
+    }
+    false
+}
+
 impl Adapter {
+    // Track a SYN before starting the host connect, including the time before
+    // the first SYN-ACK exists. Never send a duplicate into SYN-RECEIVED.
     fn repeat_syn_ack(&mut self, frame: &[u8]) -> bool {
-        if self.pending_syn.is_empty() {
+        if self.pending_syn.is_empty()
+            && !matches!(Packet::parse(frame,true),Some(Packet::Tcp(_,flags,0)) if flags&TCP_CONTROL_MASK==TCP_SYN)
+        {
             return false;
         }
         let Some((tuple, expected, flags)) = handshake(frame, true) else {
             return false;
         };
-        let Some(i) = self.pending_syn.iter().position(|old| old.tuple == tuple) else {
-            return false;
-        };
-        let old = &self.pending_syn[i];
-        if flags != TCP_SYN
-            || expected != old.expected
-            || old.created.elapsed() >= Duration::from_secs(8)
-        {
+        self.pending_syn
+            .retain(|old| old.created.elapsed() < Duration::from_secs(60));
+        if let Some(i) = self.pending_syn.iter().position(|old| old.tuple == tuple) {
+            let old = &self.pending_syn[i];
+            if flags == TCP_SYN && expected == old.expected {
+                if let Some(reply) = &old.frame {
+                    if self.rx.try_send(reply.clone()).is_ok() {
+                        self.drops.syn_replies.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.drops.rx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                // A failed host connect may never generate a reply. Allow
+                // another attempt after a bounded coalescing interval.
+                if old.created.elapsed() < Duration::from_secs(2) {
+                    self.drops.coalesced.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            if flags == TCP_ACK
+                && let Some(reply) = &old.frame
+            {
+                let server = tcp_numbers(&reply[HEADER..]).0;
+                if expected.wrapping_sub(1) == old.expected
+                    && tcp_numbers(frame).1 == server.wrapping_add(1)
+                {
+                    self.drops.completed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             self.pending_syn.swap_remove(i);
-            return false;
         }
-        if self.rx.try_send(old.frame.clone()).is_err() {
-            return false;
+        if flags == TCP_SYN {
+            if self.pending_syn.len() >= 64 {
+                self.pending_syn.remove(0);
+            }
+            self.pending_syn.push(SynReply {
+                tuple,
+                expected,
+                created: WallInstant::now(),
+                frame: None,
+            });
         }
-        self.drops.syn_replies.fetch_add(1, Ordering::Relaxed);
-        true
+        false
+    }
+
+    fn forget_rejected_syn(&mut self, frame: &[u8]) {
+        if let Some((tuple, expected, TCP_SYN)) = handshake(frame, true) {
+            self.pending_syn.retain(|old| {
+                old.tuple != tuple || old.expected != expected || old.frame.is_some()
+            });
+        }
     }
 
     fn remember_syn_ack(&mut self, frame: &[u8]) {
@@ -210,22 +279,24 @@ impl Adapter {
         let Some((tuple, expected, flags)) = handshake(&frame[HEADER..], false) else {
             return;
         };
-        self.pending_syn
-            .retain(|old| old.tuple != tuple && old.created.elapsed() < Duration::from_secs(8));
-        if flags == TCP_SYN_ACK {
-            if self.pending_syn.len() >= 64 {
-                self.pending_syn.remove(0);
+        if flags & TCP_RST != 0 {
+            self.pending_syn.retain(|old| old.tuple != tuple);
+        } else if flags == TCP_SYN_ACK {
+            if let Some(old) = self.pending_syn.iter_mut().find(|old| {
+                old.tuple == tuple
+                    && old.expected == expected
+                    && old.created.elapsed() < Duration::from_secs(60)
+            }) {
+                if old.frame.is_none() {
+                    self.drops.matched.fetch_add(1, Ordering::Relaxed);
+                }
+                old.frame = Some(frame.to_vec());
+            } else {
+                self.drops.unmatched.fetch_add(1, Ordering::Relaxed);
             }
-            self.pending_syn.push(SynReply {
-                tuple,
-                expected,
-                created: WallInstant::now(),
-                frame: frame.to_vec(),
-            });
         }
     }
 }
-
 impl Client for Adapter {
     fn driver(&self) -> &dyn Driver {
         &self.driver
@@ -278,8 +349,10 @@ fn worker(
             match Pin::new(&mut tx).poll_next(cx) {
                 Poll::Ready(Some(frame)) => {
                     if !adapter.repeat_syn_ack(&frame[HEADER..])
-                        && let Err(reason) = stack.access(&mut adapter).send(&frame[HEADER..], &CHECKSUM)
+                        && let Err(reason) =
+                            stack.access(&mut adapter).send(&frame[HEADER..], &CHECKSUM)
                     {
+                        adapter.forget_rejected_syn(&frame[HEADER..]);
                         let count = drops.rejected.fetch_add(1, Ordering::Relaxed) + 1;
                         if count <= 16 || count.is_power_of_two() {
                             // Do not log the embedded address tuple.
@@ -334,6 +407,7 @@ pub(super) struct Net {
     dropped: u64,
     traffic: Traffic,
     last_tcp: Option<WallInstant>,
+    validated_rx: u64,
     dhcp_tx: u64,
     dhcp_rx: u64,
     dns_tx: u64,
@@ -378,6 +452,7 @@ impl Net {
             dropped: 0,
             traffic: Traffic::default(),
             last_tcp: None,
+            validated_rx: 0,
             dhcp_tx: 0,
             dhcp_rx: 0,
             dns_tx: 0,
@@ -404,6 +479,14 @@ impl Net {
             self.dns_rx
         );
         if self.sent != 0 || self.delivered != 0 {
+            eprintln!(
+                "VMApple | TCPv4 SYN_coalesced={} SYNACK_matched={} SYNACK_unmatched={} handshake_ACK={} data_valid_rx={}",
+                self.drops.coalesced.load(Ordering::Relaxed),
+                self.drops.matched.load(Ordering::Relaxed),
+                self.drops.unmatched.load(Ordering::Relaxed),
+                self.drops.completed.load(Ordering::Relaxed),
+                self.validated_rx
+            );
             let traffic = &self.traffic;
             eprintln!(
                 "VMApple | TCPv4 ACK_tx/rx={}/{} payload_bytes_tx/rx={}/{} limited_synack_mss={} repeated_synack={} pacing={}",
@@ -434,7 +517,13 @@ impl Net {
         }
     }
 
-    pub fn service(&mut self, dma: &mut Dma<'_>, queues: &mut [Queue], tx: bool) -> Result<bool> {
+    pub fn service(
+        &mut self,
+        dma: &mut Dma<'_>,
+        queues: &mut [Queue],
+        tx: bool,
+        guest_csum: bool,
+    ) -> Result<bool> {
         let mut irq = false;
 
         if tx {
@@ -468,7 +557,7 @@ impl Net {
 
         irq |= queues[0].drain(dma, |dma, chain| {
             ensure!(chain.readable == 0, "readable network RX descriptor");
-            let frame = match self.rx.try_recv() {
+            let mut frame = match self.rx.try_recv() {
                 Ok(frame) => frame,
                 Err(sync_mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(sync_mpsc::TryRecvError::Disconnected) => {
@@ -481,10 +570,19 @@ impl Net {
                 return Ok(Some(0));
             }
 
+            let packet = Packet::parse(&frame[HEADER..], false);
+            if matches!(packet, Some(Packet::Tcp(..))) {
+                self.last_tcp = Some(WallInstant::now());
+                if mark_tcp_valid(&mut frame, guest_csum) {
+                    self.validated_rx += 1;
+                }
+                // Pad short control segments outside the IP datagram.
+                if frame.len() < HEADER + 60 && chain.writable >= HEADER + 60 {
+                    frame.resize(HEADER + 60, 0);
+                }
+            }
             let written = chain.write(dma, &frame)?;
-            let port = self
-                .traffic
-                .observe(Packet::parse(&frame[HEADER..], false), false);
+            let port = self.traffic.observe(packet, false);
             self.dhcp_rx += u64::from(port == Some(DHCP_SERVER_PORT));
             self.dns_rx += u64::from(port == Some(DNS_PORT));
             self.delivered += 1;
@@ -696,6 +794,43 @@ mod tests {
     }
 
     #[test]
+    fn checksum_hint_requires_negotiation_and_valid_bytes() {
+        let mut frame = segment(443, 1, 2, TCP_SYN_ACK, &[]);
+        assert!(!mark_tcp_valid(&mut frame, false));
+        assert_eq!(frame[0], 0);
+        frame[HEADER + 51] ^= 1;
+        assert!(!mark_tcp_valid(&mut frame, true));
+        frame[HEADER + 51] ^= 1;
+        assert!(mark_tcp_valid(&mut frame, true));
+        assert_eq!(frame[0], 2);
+    }
+
+    #[test]
+    fn pending_syn_is_bounded_and_rejection_releases_it() {
+        let pool = DefaultPool::new();
+        let (rx, _) = sync_mpsc::sync_channel(1);
+        let mut a = Adapter {
+            driver: pool.driver(),
+            rx,
+            drops: Arc::default(),
+            pending_syn: vec![],
+        };
+        let frame = segment(443, u32::MAX, 0, TCP_SYN, &[]);
+        let eth = &frame[HEADER..];
+        assert!(!a.repeat_syn_ack(eth));
+        assert!(a.repeat_syn_ack(eth));
+        a.forget_rejected_syn(eth);
+        assert!(a.pending_syn.is_empty());
+        assert!(!a.repeat_syn_ack(eth));
+        assert!(!a.repeat_syn_ack(&segment(443, 2, 0, TCP_SYN, &[])[HEADER..]));
+        assert_eq!(a.pending_syn[0].expected, 3);
+        for port in 1..100 {
+            assert!(!a.repeat_syn_ack(&segment(port, 1, 0, TCP_SYN, &[])[HEADER..]));
+        }
+        assert_eq!(a.pending_syn.len(), 64);
+    }
+
+    #[test]
     fn tcp_worker_handshake_and_data() {
         use std::{
             io::{Read, Write},
@@ -749,6 +884,8 @@ mod tests {
         tx.close_channel();
         task.join().unwrap();
         assert_eq!(stats.syn_replies.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.matched.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.completed.load(Ordering::Relaxed), 1);
         assert_eq!(stats.rejected.load(Ordering::Relaxed), 0);
     }
 
@@ -844,13 +981,13 @@ mod tests {
         frame.extend(mac);
         frame.extend([10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1]);
         ram.write_at(4096 + 1024, &frame).unwrap();
-        assert!(net.service(&mut dma, &mut qs, true).unwrap());
+        assert!(net.service(&mut dma, &mut qs, true, false).unwrap());
         for _ in 0..200 {
             if net.delivered > 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
-            net.service(&mut dma, &mut qs, false).unwrap();
+            net.service(&mut dma, &mut qs, false, false).unwrap();
         }
         assert_eq!((net.sent, net.delivered), (1, 1));
         let mut reply = [0; 54];

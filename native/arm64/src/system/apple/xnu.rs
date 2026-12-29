@@ -71,14 +71,16 @@ fn entry(image: &[u8]) -> Result<u64> {
         commands = rest;
 
         match u32_at(cmd, 0)? {
-            5 => { // LC_UNIXTHREAD
+            5 => {
+                // LC_UNIXTHREAD
                 ensure!(
                     pc.is_none() && size == 288 && u32_at(cmd, 8)? == 6 && u32_at(cmd, 12)? == 68,
                     "invalid ARM64 thread state"
                 );
                 pc = Some(u64_at(cmd, 272)?);
             }
-            0x19 => { // LC_SEGMENT_64
+            0x19 => {
+                // LC_SEGMENT_64
                 let addr = u64_at(cmd, 24)?;
                 let len = u64_at(cmd, 32)?;
                 ensure!(
@@ -513,7 +515,9 @@ fn restore_stage(line: &str) -> Option<String> {
         return None;
     }
 
-    let valid = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    let valid = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
     valid.then(|| name.replace('_', " "))
 }
 
@@ -661,6 +665,7 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
             })?;
     }
 
+    let watch = std::env::var("MAGO_ARM64_WATCH").as_deref() == Ok("true");
     let network = std::env::var("MAGO_ARM64_NAT").as_deref() == Ok("true");
     let capture = std::env::var_os("MAGO_ARM64_CAPTURE").filter(|p| !p.is_empty());
     let mut attempt = 0;
@@ -677,9 +682,12 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
         dev.boot_ranges = ranges.split(',').filter_map(parse_boot_range).collect();
         eprintln!("VMApple | boot attempt={attempt} trial={}", dev.trial);
         dev.stop = Arc::clone(&stop);
-        dev.capture = capture
-            .as_ref()
-            .map(|dir| super::capture::Capture::new(dir.into(), attempt));
+        if watch || capture.is_some() {
+            let mut video =
+                super::capture::Capture::new(capture.clone().unwrap_or_default().into(), attempt);
+            video.watch = watch;
+            dev.capture = Some(video);
+        }
         // Compare a no-write retry against the scalar reference implementation.
         dev.reference_boot = match reference.as_deref() {
             Ok("1") => true,
@@ -933,7 +941,14 @@ mod tests {
         assert!(title.lock().unwrap().is_none());
 
         watch.observe(b"[time]{5>7} CHECKPOINT BEGIN: MAIN:[0x0400] umask\n");
-        assert!(title.lock().unwrap().take().unwrap().contains("11% | umask"));
+        assert!(
+            title
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .contains("11% | umask")
+        );
     }
 
     fn nvram_bank() -> Vec<u8> {
