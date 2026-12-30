@@ -9,6 +9,7 @@ aarch64defs.workspace = true
 aarch64emu.workspace = true
 aes = "0.8.4"
 anyhow.workspace = true
+ash = "0.38"
 chipset_device.workspace = true
 consomme.workspace = true
 fdt.workspace = true

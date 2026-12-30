@@ -21,6 +21,7 @@ const FEATURES_OK: u8 = 8;
 const FAILED: u8 = 128;
 const AUXILIARY_SLOT: usize = 3;
 const AUXILIARY_INDEX: usize = AUXILIARY_SLOT - 1;
+const NET_CSUM: u64 = 1;
 const NET_GUEST_CSUM: u64 = 1 << 1;
 const NET_MAC: u64 = 1 << 5;
 const NET_STATUS: u64 = 1 << 16;
@@ -159,6 +160,7 @@ impl Bus {
                 &mut function.queues,
                 false,
                 function.driver_features & NET_GUEST_CSUM != 0,
+                function.driver_features & NET_CSUM != 0,
             )?
         {
             function.pending = true;
@@ -449,6 +451,7 @@ impl Function {
             return VERSION_1
                 | NET_MAC
                 | NET_STATUS
+                | if net.offer_tx_checksum() { NET_CSUM } else { 0 }
                 | if net.offer_checksum() {
                     NET_GUEST_CSUM
                 } else {
@@ -614,6 +617,7 @@ impl Function {
                 &mut self.queues,
                 true,
                 self.driver_features & NET_GUEST_CSUM != 0,
+                self.driver_features & NET_CSUM != 0,
             )?;
             return Ok(());
         }

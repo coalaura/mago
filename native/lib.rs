@@ -46,6 +46,11 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
             .map(|iterations| {
                 mago_arm64::probe(iterations).map(|suite| print_arm64_probe(&suite, verbose))
             }),
+        (Some("vulkan"), None, None, None) => {
+            Some(mago_arm64::vulkan::probe().map(|(kind, version)| {
+                eprintln!("VMApple | Vulkan probe readback=true device_type={kind} api={version}");
+            }))
+        }
         (Some("check"), None, None, None) => Some(mago_arm64::check(verbose)),
         (Some("restore" | "install"), Some(dir), Some(state), None) => Some(mago_arm64::xnu(
             Path::new(&dir),
@@ -56,7 +61,12 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
         )),
         (Some("cold-boot" | "trial-boot"), Some(path), Some(dir), None) => {
             let trial = mode == Some("trial-boot");
-            Some(mago_arm64::cold_boot(Path::new(&path), Path::new(&dir), verbose, trial))
+            Some(mago_arm64::cold_boot(
+                Path::new(&path),
+                Path::new(&dir),
+                verbose,
+                trial,
+            ))
         }
         (Some("verify-llb"), Some(path), Some(dir), None) => Some(mago_arm64::verify_llb(
             Path::new(&path),

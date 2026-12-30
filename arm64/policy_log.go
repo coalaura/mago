@@ -30,6 +30,8 @@ type provisionLogSource struct {
 // Child stderr and the USB restore transport are independent streams. Match
 // fixed markers without retaining complete logs or logging identity values.
 type provisioningTrace struct {
+	generator, creating, defaultMarker, missingUCRT, dcrtAttempt bool
+
 	clock                                                      ucrtClock
 	exchange                                                   ucrtExchange
 	machine                                                    uint64
@@ -181,6 +183,21 @@ func (trace *provisioningTrace) observe(line []byte) {
 		trace.latestFailure = true
 	}
 
+	// These are independent milestones. A successful checkpoint can include
+	// a skip, and recovery policy writes do not establish normal policy.
+	switch {
+	case bytes.Contains(line, []byte("entering ramrod_generate_default_local_policy")):
+		trace.generator = true
+	case bytes.Contains(line, []byte("BootPolicy: creating macOS local policy")):
+		trace.creating = true
+	case bytes.Contains(line, []byte("Generated a valid default local policy")):
+		trace.defaultMarker = true
+	case bytes.Contains(line, []byte("UCRT is missing.")):
+		trace.missingUCRT = true
+	case bytes.Contains(line, []byte("Issuing DCRT request")):
+		trace.dcrtAttempt = true
+	}
+
 	pending := trace.exchange.pending
 
 	// Snapshot before RESPONSE END clears the exchange. Store only fixed
@@ -246,6 +263,7 @@ func (trace *provisioningTrace) observe(line []byte) {
 // Call only after cmd.Wait has drained stderr. The serial stream is
 // independent of USB, and a zero checkpoint result can include a skip.
 func (trace *provisioningTrace) summary(w io.Writer) {
+	fmt.Fprintf(w, "VMApple | provisioning milestones UCRT_missing=%t DCRT_attempt=%t generator=%t macOS_create=%t default_success_marker=%t (serial only)\n", trace.missingUCRT, trace.dcrtAttempt, trace.generator, trace.creating, trace.defaultMarker)
 	source := "unseen"
 
 	if trace.statusFromGuest {

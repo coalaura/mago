@@ -733,6 +733,12 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
         }
         let ram = dev.memory(&bytes)?;
         if std::env::var("MAGO_ARM64_PVG").as_deref() == Ok("true") {
+            match crate::vulkan::probe() {
+                Ok((kind, version)) => eprintln!(
+                    "VMApple | Vulkan probe readback=true device_type={kind} api={version}"
+                ),
+                Err(err) => eprintln!("VMApple | Vulkan probe readback=false error={err:#}"),
+            }
             dev.platform.pvg = Some(super::pvg::Display::new(dev.board, &ram)?);
         }
         super::super::boot(

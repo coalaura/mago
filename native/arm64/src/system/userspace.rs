@@ -1,5 +1,7 @@
 //! Bounded userspace diagnostics for verbose disk boots.
 
+mod images;
+
 use super::{Access, DIT, EL_MASK, Frame, Mmu, PAGE, SSBS};
 use guestmem::GuestMemory;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -216,6 +218,10 @@ pub(super) struct UserspaceTrace {
     window_requests: [u64; 4],
     window_sigabrt: u64,
     window_stderr: u64,
+    window_frames: u64,
+    window_images: u64,
+    window_reasons: u64,
+    provision_calls: [u64; 4],
     window_signaled: u64,
     socket_errors: [u64; 5],
     reboots: u64,
@@ -279,6 +285,25 @@ impl UserspaceTrace {
         }
         let mmu = diagnostic_mmu(live);
         let (kind, signal, namespace, code, reason) = match selector {
+            121 | 412 if f.x[0] == 2 && self.window_stderr < 32 => {
+                for i in 0..f.x[2].min(8) {
+                    let mut vec = [0; 16];
+                    let Some(addr) = f.x[1].checked_add(i * 16) else {
+                        break;
+                    };
+                    if read_ram(ram, &mmu, addr, &mut vec).is_none() {
+                        break;
+                    }
+                    let ptr = u64::from_le_bytes(vec[..8].try_into().unwrap());
+                    let len = u64::from_le_bytes(vec[8..].try_into().unwrap());
+                    if let Some(tag) = window_category(ram, &mmu, ptr, len) {
+                        self.window_stderr += 1;
+                        eprintln!("VMApple | WindowServer writev pid_hint={target} category={tag}");
+                        break;
+                    }
+                }
+                return;
+            }
             4 | 397 => {
                 // Only classify a small stderr prefix. Never copy guest text into logs.
                 if f.x[0] == 2 && self.window_stderr < 32 {
@@ -305,6 +330,25 @@ impl UserspaceTrace {
         let tag = window_category(ram, &mmu, reason, 160).unwrap_or("unknown");
         let sender = self.current_space.startup_hint();
         let pcs = window_stack(f, ram, &mmu);
+        if own && signal == 6 && self.window_requests.iter().sum::<u64>() <= 3 {
+            for (index, &pc) in pcs.iter().enumerate() {
+                self.window_frames += 1;
+                // An LR names the instruction *after* the call.
+                if let Some(image) = images::resolve(ram, &mmu, pc - 4) {
+                    self.window_images += 1;
+                    self.window_reasons += u64::from(image.reason.is_some());
+                    eprintln!(
+                        "VMApple | WindowServer frame pid_hint={target} index={index} image={} uuid={:032x} base={:#x} call_offset={:#x} function_offset={:?} reason={}",
+                        image.name,
+                        image.uuid,
+                        image.base,
+                        pc - 4 - image.base,
+                        image.function,
+                        image.reason.unwrap_or("unknown")
+                    );
+                }
+            }
+        }
         eprintln!(
             "VMApple | WindowServer request pid_hint={target} sender={sender} syscall={selector} signal={signal} namespace={namespace} code={code:#x} category={tag} pc={:#x} return_pc_hints={pcs:x?}",
             f.pc
@@ -337,6 +381,8 @@ impl UserspaceTrace {
                 | SYS_OS_FAULT_WITH_PAYLOAD
                 | 4
                 | 397
+                | 121
+                | 412
         ) {
             self.window_event(frame, ram, live, selector);
         }
@@ -504,6 +550,17 @@ impl UserspaceTrace {
 
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
+        eprintln!(
+            "VMApple | provisioning calls activation443={} errors={} policy443={} errors={}",
+            self.provision_calls[0],
+            self.provision_calls[1],
+            self.provision_calls[2],
+            self.provision_calls[3]
+        );
+        eprintln!(
+            "VMApple | WindowServer trace frames={} resolved={} reasons={} stderr={}",
+            self.window_frames, self.window_images, self.window_reasons, self.window_stderr
+        );
         eprintln!(
             "VMApple | WindowServer events pthread_kill={} kill={} terminate={} payload={} reaped_abrt={}",
             self.window_requests[0],
@@ -721,6 +778,22 @@ impl UserspaceTrace {
                 _ => {}
             }
         }
+        if let Detail::Connect(family, port) = trap.detail
+            && matches!(u32::from(family), AF_INET | AF_INET6)
+            && port == 443
+        {
+            let bucket = match trap.space.startup_hint() {
+                "mobileactivationd" | "activationd" | "activationfired" | "ActivationUI"
+                | "Activate Mac" | "Mac Activation" | "MobileActivation" => Some(0),
+                "bootpolicyd" | "bootpolicyhelper" | "bputil" | "bless" => Some(2),
+                _ => None,
+            };
+            if let Some(i) = bucket {
+                self.provision_calls[i] += 1;
+                // EINPROGRESS is normal on a nonblocking socket.
+                self.provision_calls[i + 1] += u64::from(!matches!(errno, 0 | 36 | 37));
+            }
+        }
         if pending.logged {
             eprintln!(
                 "VMApple | EL0 return hint space={} startup_hint={} call={} errno={errno} pid_hint={}{}",
@@ -783,6 +856,16 @@ fn window_category(ram: &GuestMemory, mmu: &Mmu, addr: u64, n: u64) -> Option<&'
     b.make_ascii_lowercase();
     let b = b.split(|&v| v == 0).next()?;
     [
+        "appleparavirtgpu",
+        "ioaccelerator",
+        "ioframebuffer",
+        "cgsinitialize",
+        "skylight",
+        "coregraphics",
+        "invalid mode",
+        "no displays",
+        "uncaught exception",
+        "out of memory",
         "iosurface",
         "iomobileframebuffer",
         "framebuffer",
@@ -802,11 +885,11 @@ fn window_category(ram: &GuestMemory, mmu: &Mmu, addr: u64, n: u64) -> Option<&'
 // Frame-pointer hints only. Mask high address tags. Stop on non-forward,
 // misaligned, unreadable or distant frames and never dump the stack itself.
 fn window_stack(f: &Frame, ram: &GuestMemory, mmu: &Mmu) -> Vec<u64> {
-    let mut out = Vec::with_capacity(8);
+    let mut out = Vec::with_capacity(16);
     let mut fp = f.x[29];
     let mut lr = f.x[30];
-    for _ in 0..8 {
-        let pc = lr & 0x0000_ffff_ffff_ffff;
+    for _ in 0..16 {
+        let pc = lr & 0x0000_7fff_ffff_ffff;
         if pc >= 0x4000 && pc % 4 == 0 {
             out.push(pc)
         }

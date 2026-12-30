@@ -8,9 +8,20 @@ import (
 	"path/filepath"
 )
 
+const (
+	tcpAssistFormat         = "TCP assist tx_negotiated=%t tx_completed=%d tx_rejected=%d rx_partial=%d unchanged=%d swapped=%d changed=%d remapped=%d"
+	vulkanProbeFormat       = "Vulkan probe readback=%t"
+	pvgFIFOFormat           = "PVG FIFO kicks=%d advances=%d sampled=%d decode_errors=%d producer=%d consumer=%d stamp_writes=%d updates=%d denied=%d"
+	pvgMapperFormat         = "PVG mapper published=%d register_reads=%d kva_reads=%d misses=%d"
+	windowServerTraceFormat = "WindowServer trace frames=%d resolved=%d reasons=%d stderr=%d"
+	ucrtDNSFormat           = "UCRT DNS answers=%d empty=%d errors=%d"
+	provisioningCallsFormat = "provisioning calls activation443=%d errors=%d policy443=%d errors=%d"
+)
+
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	snapshots                                   [7]string
 	endpoint                                    bool
 	questions, nameHints                        uint64
 	trial                                       string
@@ -44,7 +55,44 @@ func (d *guestDiagnostics) observe(line []byte) {
 		y bool
 	)
 
+	var values [9]uint64
+
 	switch {
+	case bytes.HasPrefix(line, []byte("TCP assist ")):
+		_, err := fmt.Sscanf(string(line), tcpAssistFormat, &x, &values[1], &values[2], &values[3], &values[4], &values[5], &values[6], &values[7])
+		if err == nil {
+			d.snapshots[0] = fmt.Sprintf(tcpAssistFormat, x, values[1], values[2], values[3], values[4], values[5], values[6], values[7])
+		}
+	case bytes.HasPrefix(line, []byte("Vulkan probe ")):
+		_, err := fmt.Sscanf(string(line), vulkanProbeFormat, &x)
+		if err == nil {
+			d.snapshots[1] = fmt.Sprintf(vulkanProbeFormat, x)
+		}
+	case bytes.HasPrefix(line, []byte("PVG FIFO ")):
+		_, err := fmt.Sscanf(string(line), pvgFIFOFormat, &values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &values[6], &values[7], &values[8])
+		if err == nil {
+			d.snapshots[2] = fmt.Sprintf(pvgFIFOFormat, values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8])
+		}
+	case bytes.HasPrefix(line, []byte("PVG mapper ")):
+		_, err := fmt.Sscanf(string(line), pvgMapperFormat, &values[0], &values[1], &values[2], &values[3])
+		if err == nil {
+			d.snapshots[3] = fmt.Sprintf(pvgMapperFormat, values[0], values[1], values[2], values[3])
+		}
+	case bytes.HasPrefix(line, []byte("WindowServer trace ")):
+		_, err := fmt.Sscanf(string(line), windowServerTraceFormat, &values[0], &values[1], &values[2], &values[3])
+		if err == nil {
+			d.snapshots[4] = fmt.Sprintf(windowServerTraceFormat, values[0], values[1], values[2], values[3])
+		}
+	case bytes.HasPrefix(line, []byte("UCRT DNS ")):
+		_, err := fmt.Sscanf(string(line), ucrtDNSFormat, &values[0], &values[1], &values[2])
+		if err == nil {
+			d.snapshots[5] = fmt.Sprintf(ucrtDNSFormat, values[0], values[1], values[2])
+		}
+	case bytes.HasPrefix(line, []byte("provisioning calls ")):
+		_, err := fmt.Sscanf(string(line), provisioningCallsFormat, &values[0], &values[1], &values[2], &values[3])
+		if err == nil {
+			d.snapshots[6] = fmt.Sprintf(provisioningCallsFormat, values[0], values[1], values[2], values[3])
+		}
 	case bytes.HasPrefix(line, []byte("UCRT endpoint ")):
 		_, err := fmt.Sscanf(string(line), "UCRT endpoint dns_questions=%d tls_name_hints=%d", &a, &b)
 		if err == nil {
@@ -149,6 +197,12 @@ func (d *guestDiagnostics) observe(line []byte) {
 }
 
 func (d guestDiagnostics) report(w io.Writer) {
+	for _, snapshot := range d.snapshots {
+		if snapshot != "" {
+			fmt.Fprintln(w, "VMApple | "+snapshot)
+		}
+	}
+
 	if d.trial != "" {
 		fmt.Fprintln(w, d.trial)
 	}

@@ -171,7 +171,14 @@ impl Vp {
                     dev.platform.surface[((off - 0x1000) / 8) as usize] = value;
                 }
             }
-            display.access(gfx, off, bytes, load, &mut self.cache)?;
+            if !gfx && !load && off == 0x1018 {
+                display.mapper_publish(&self.frame.x, &self.mmu, bytes, &mut self.cache)?;
+            } else {
+                display.access(gfx, off, bytes, load, &mut self.cache)?;
+            }
+            if !load && (!gfx || matches!(off, 0x1000 | 0x1008 | 0x1020 | 0x1024 | 0x1028)) {
+                display.service(&mut self.cache, &self.gic.dist, dev.capture.as_mut())?;
+            }
             if dev.platform.gfx_accesses + dev.platform.surface_accesses <= 32 {
                 eprintln!(
                     "VMApple | PVG MMIO gfx={gfx} offset={off:#x} read={load} negotiated={}",

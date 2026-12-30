@@ -27,7 +27,7 @@ type Options struct {
 	NVRAMFrom, RestoreLog, RuntimeLog                   string
 	BootTimeout, ShutdownGrace, PowerHold               time.Duration
 	TCPMode                                             string
-	PVG                                                 bool
+	PVG, CheckVulkan                                    bool
 	VerifyProvisioning                                  bool
 	session                                             *sessionInventory
 	bootEvidence                                        []bootExtents
@@ -57,6 +57,10 @@ func Run(ctx context.Context, opts Options) error {
 	persistent := opts.ProvisionSession || opts.ResumeMacOS
 	provisioningConflict := otherBootMode || restoreRequested || opts.RepairOnly || opts.Kernel != "" || opts.Initrd != "" || opts.Iterations != 0 || opts.RestoreLocalPolicy
 
+	if opts.CheckVulkan && (opts.Boot != "" || persistent || provisioningConflict || liveOptions || opts.DiagnoseProvisioning || opts.ProbeRecovery || opts.RestoreLog != "" || opts.RuntimeLog != "") {
+		return errors.New("Vulkan check requires standalone mode")
+	}
+
 	if opts.ProbeRecovery && (opts.Boot == "" || provisioningConflict || persistent || opts.DiagnoseProvisioning || opts.Firmware != "" || opts.RestoreLog != "") {
 		return errors.New("recovery probe requires an existing installation without another startup mode")
 	}
@@ -77,8 +81,8 @@ func Run(ctx context.Context, opts Options) error {
 		return errors.New("PVG requires an existing disk boot")
 	}
 
-	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software" && opts.TCPMode != "wire" && opts.TCPMode != "minimal")) {
-		return errors.New("expected a network boot using compat, standard, software, wire or minimal TCP mode")
+	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software" && opts.TCPMode != "wire" && opts.TCPMode != "minimal" && opts.TCPMode != "offload")) {
+		return errors.New("expected a network boot using compat, standard, software, wire, minimal or offload TCP mode")
 	}
 
 	if opts.ShutdownGrace != 0 && (opts.ShutdownGrace < time.Second || opts.ShutdownGrace > 5*time.Minute) {
@@ -222,6 +226,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	switch {
+	case opts.CheckVulkan:
+		message = "Checking offscreen Vulkan"
+		args = append(args, "vulkan")
 	case opts.Iterations > 0:
 		iterations := strconv.Itoa(opts.Iterations)
 		message = "Benchmarking ARM64 on OpenVMM (" + iterations + " iterations)"

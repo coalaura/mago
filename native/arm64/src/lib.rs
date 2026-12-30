@@ -10,6 +10,7 @@ mod jit;
 mod system;
 #[cfg(test)]
 mod tests;
+pub mod vulkan;
 
 use anyhow::{Context as _, Result, ensure};
 use chipset_device::poll_device::PollDevice;
@@ -175,7 +176,10 @@ async fn machine(driver: DefaultDriver, ram: GuestMemory, guest: Guest<'_>) -> R
 
     let (chipset, _devices) = builder.build()?;
     let cpu_io = AdaptedChipset::new(chipset, FatalErrorPolicy::Panic(Arc::new(|| {})));
-    let poll_uart = || uart.lock().poll_device(&mut Context::from_waker(Waker::noop()));
+    let poll_uart = || {
+        uart.lock()
+            .poll_device(&mut Context::from_waker(Waker::noop()))
+    };
 
     let (image, budget) = match guest {
         Guest::Benchmark { image, budget } => (image, budget),

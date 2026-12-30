@@ -48,6 +48,34 @@ pub(super) struct Chain {
 }
 
 impl Chain {
+    // Only read a recycled buffer once the guest has reposted its descriptor.
+    // The address and length of each prefix fragment must still match.
+    pub fn prefix_layout(&self, mut size: usize) -> Vec<(u64, usize)> {
+        let mut layout = Vec::new();
+        for seg in &self.output {
+            if size == 0 {
+                break;
+            }
+            let n = seg.len.min(size);
+            layout.push((seg.pa, n));
+            size -= n;
+        }
+        layout
+    }
+
+    pub fn read_prefix(&self, dma: &Dma<'_>, mut bytes: &mut [u8]) -> Result<()> {
+        for seg in &self.output {
+            if bytes.is_empty() {
+                break;
+            }
+            let (part, rest) = bytes.split_at_mut(seg.len.min(bytes.len()));
+            dma.ram.read_at(dma.offset(seg.pa, part.len())?, part)?;
+            bytes = rest;
+        }
+        ensure!(bytes.is_empty(), "short RX prefix");
+        Ok(())
+    }
+
     // Check exactly the bytes just written before publishing a SYN-ACK.
     // No guest addresses or packet data leave the device model.
     pub fn matches_written(&self, dma: &Dma<'_>, mut expected: &[u8]) -> Result<bool> {

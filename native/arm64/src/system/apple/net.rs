@@ -60,6 +60,7 @@ enum TcpMode {
     Software,
     Wire,
     Minimal,
+    Offload,
 }
 
 impl TcpMode {
@@ -69,6 +70,7 @@ impl TcpMode {
             Ok("standard") => Ok(Self::Standard),
             Ok("software") => Ok(Self::Software),
             Ok("wire") => Ok(Self::Wire),
+            Ok("offload") => Ok(Self::Offload),
             Ok("minimal") => Ok(Self::Minimal),
             _ => anyhow::bail!("invalid VMApple TCP mode"),
         }
@@ -290,6 +292,53 @@ fn tcp_checksum(ip: &[u8], tcp: &[u8]) -> u16 {
     let address_sum = u32::from(!checksum(&ip[12..20], 0));
     let pseudo_header = address_sum + u32::from(TCP_PROTOCOL) + tcp.len() as u32;
     checksum(tcp, pseudo_header)
+}
+
+// VirtIO 1.2 section 5.1.6. A partial checksum includes the pseudo-header
+// seed in the checksum field. Never hand a partially checksummed TX to NAT.
+fn finish_partial(frame: &mut [u8]) -> bool {
+    if frame.len() < HEADER || frame[0] != 1 || frame[1] != 0 {
+        return false;
+    }
+    let start = u16::from_le_bytes([frame[6], frame[7]]) as usize;
+    let offset = u16::from_le_bytes([frame[8], frame[9]]) as usize;
+    let Some(body) = frame.get_mut(HEADER + start..) else {
+        return false;
+    };
+    if offset + 2 > body.len() || offset % 2 != 0 {
+        return false;
+    }
+    let sum = checksum(body, 0);
+    // IPv4 UDP uses all ones for a computed zero.
+    let udp = offset == 6 && start >= 34 && frame[HEADER + 23] == 17;
+    let sum = if udp && sum == 0 { u16::MAX } else { sum };
+    let pos = HEADER + start + offset;
+    frame[pos..pos + 2].copy_from_slice(&sum.to_be_bytes());
+    frame[0] = 0;
+    frame[6..10].fill(0);
+    true
+}
+
+// No GSO or partial IP checksum. Only convert complete TCP segments whose
+// original checksum has already been validated. Omit link padding.
+fn partial_rx(frame: &mut Vec<u8>) -> bool {
+    let Some(eth) = frame.get(HEADER..) else {
+        return false;
+    };
+    if handshake(eth, false).is_none() {
+        return false;
+    }
+    let ip = &eth[14..];
+    let len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let ihl = 4 * usize::from(ip[0] & 15);
+    let start = 14 + ihl;
+    let seed = !checksum(&ip[12..20], (len - ihl) as u32 + 6);
+    frame.truncate(HEADER + 14 + len);
+    frame[0] = 1;
+    frame[6..8].copy_from_slice(&(start as u16).to_le_bytes());
+    frame[8..10].copy_from_slice(&16u16.to_le_bytes());
+    frame[HEADER + start + 16..HEADER + start + 18].copy_from_slice(&seed.to_be_bytes());
+    true
 }
 
 // Consomme advertises 65535 on SYN-ACK, but this split ring has no TSO.
@@ -637,6 +686,15 @@ fn worker(
 // Neither proves the guest TCP stack accepted a reply.
 #[derive(Default)]
 struct RxDelivery {
+    tx_csum: bool,
+    tx_completed: u64,
+    tx_rejected: u64,
+    rx_partial: u64,
+    returned: std::collections::BTreeMap<u16, Returned>,
+    unchanged: u64,
+    swapped: u64,
+    changed: u64,
+    remapped: u64,
     readback_bad: u64,
     checksum_hints: u64,
     empty_window: u64,
@@ -655,7 +713,50 @@ struct RxDelivery {
     isr_reads: u64,
     isr_pending: u64,
 }
+// Retain fixed header fields only until descriptor reuse. Matching in-place
+// byte swaps are hints, not proof of TCP acceptance. A driver may copy RX.
+const PREFIX: usize = HEADER + 14 + 20 + 20;
+struct Returned {
+    layout: Vec<(u64, usize)>,
+    seq: [u8; 8],
+    checksum: [u8; 2],
+}
+impl Returned {
+    fn matches(&self, b: &[u8; PREFIX]) -> (bool, bool) {
+        let t = &b[HEADER + 34..];
+        let unchanged = t[4..12] == self.seq && t[16..18] == self.checksum;
+        let mut host = self.seq;
+        host[..4].reverse();
+        host[4..].reverse();
+        (unchanged, host != self.seq && t[4..12] == host)
+    }
+}
+
+fn valid_rx(frame: &[u8]) -> bool {
+    if frame[0] == 1 {
+        let mut full = frame.to_vec();
+        finish_partial(&mut full) && handshake(&full[HEADER..], false).is_some()
+    } else {
+        handshake(&frame[HEADER..], false).is_some()
+    }
+}
 impl RxDelivery {
+    fn returned_buffer(&mut self, chain: &super::queue::Chain, dma: &Dma<'_>) {
+        let Some(old) = self.returned.remove(&chain.head) else {
+            return;
+        };
+        let mut buf = [0; PREFIX];
+        if chain.prefix_layout(PREFIX) != old.layout || chain.read_prefix(dma, &mut buf).is_err() {
+            self.remapped += 1;
+            return;
+        }
+        match old.matches(&buf) {
+            (true, _) => self.unchanged += 1,
+            (_, true) => self.swapped += 1,
+            _ => self.changed += 1,
+        }
+    }
+
     fn record_synack(&mut self, head: u16, frame: &[u8], mac: &[u8], readback: bool) {
         let eth = &frame[HEADER..];
         let ip_len = 4 * usize::from(eth[ETHERNET_HEADER_BYTES] & 15);
@@ -664,7 +765,13 @@ impl RxDelivery {
         self.empty_window += u64::from(window == 0);
         self.checksum_hints += u64::from(frame[0] & 2 != 0);
         self.readback_bad += u64::from(!readback);
-        self.delivered(head, eth, mac);
+        if frame[0] == 1 {
+            let mut full = frame.to_vec();
+            finish_partial(&mut full);
+            self.delivered(head, &full[HEADER..], mac);
+        } else {
+            self.delivered(head, eth, mac);
+        }
         if self.synack <= 3 || self.synack.is_power_of_two() {
             eprintln!(
                 "VMApple | SYNACK #{} ipv4_header={ip_len} tcp_header={} flags={:#x} window={window} bytes={} hint={} checksum_ok={}",
@@ -673,7 +780,7 @@ impl RxDelivery {
                 tcp[13],
                 frame.len(),
                 frame[0],
-                handshake(eth, false).is_some()
+                valid_rx(frame)
             );
         }
     }
@@ -762,6 +869,9 @@ impl Net {
         })
     }
 
+    pub fn offer_tx_checksum(&self) -> bool {
+        self.mode == TcpMode::Offload
+    }
     pub fn offer_checksum(&self) -> bool {
         !matches!(
             self.mode,
@@ -774,6 +884,7 @@ impl Net {
         self.delivery.isr_pending += u64::from(pending);
     }
     pub fn reset_rx(&mut self) {
+        self.delivery.returned.clear();
         self.delivery.synack_heads.fill(0);
     }
     pub fn pace_tcp(&self) -> bool {
@@ -805,6 +916,17 @@ impl Net {
             );
             let rx = &self.delivery;
             eprintln!(
+                "VMApple | TCP assist tx_negotiated={} tx_completed={} tx_rejected={} rx_partial={} unchanged={} swapped={} changed={} remapped={}",
+                rx.tx_csum,
+                rx.tx_completed,
+                rx.tx_rejected,
+                rx.rx_partial,
+                rx.unchanged,
+                rx.swapped,
+                rx.changed,
+                rx.remapped
+            );
+            eprintln!(
                 "VMApple | VirtIO RX SYNACK_dma={} head_reused={} invalid={} mac_mismatch={} irq_batches={} suppressed_batches={} isr_reads={} pending_reads={}",
                 rx.synack,
                 rx.recycled,
@@ -823,6 +945,8 @@ impl Net {
                 self.drops.delayed.load(Ordering::Relaxed)
             );
             let traffic = &self.traffic;
+            let [answers, empty, errors] = traffic.endpoint_answers;
+            eprintln!("VMApple | UCRT DNS answers={answers} empty={empty} errors={errors}");
             eprintln!(
                 "VMApple | UCRT endpoint dns_questions={} tls_name_hints={} (network hints only)",
                 traffic.ucrt_dns, rx.tls[3]
@@ -878,9 +1002,11 @@ impl Net {
         queues: &mut [Queue],
         tx: bool,
         guest_csum: bool,
+        tx_csum: bool,
     ) -> Result<bool> {
         let mut irq = false;
         self.delivery.guest_csum = guest_csum;
+        self.delivery.tx_csum = tx_csum;
 
         if tx {
             irq |= queues[1].drain(dma, |dma, chain| {
@@ -890,9 +1016,17 @@ impl Net {
                     return Ok(Some(0));
                 }
                 let mut frame = chain.read(dma)?;
+                if frame[0] == 1
+                    && tx_csum
+                    && self.offer_tx_checksum()
+                    && finish_partial(&mut frame)
+                {
+                    self.delivery.tx_completed += 1;
+                }
                 let packet = Packet::parse(&frame[HEADER..], true);
 
                 if frame[0] != 0 || frame[1] != 0 {
+                    self.delivery.tx_rejected += 1;
                     self.dropped += 1;
                     return Ok(Some(0));
                 }
@@ -935,6 +1069,7 @@ impl Net {
         let before = self.delivered;
         let rx_irq = queues[0].drain(dma, |dma, chain| {
             self.delivery.recycle(chain.head);
+            self.delivery.returned_buffer(chain,dma);
             ensure!(chain.readable == 0, "readable network RX descriptor");
             let mut frame = match self.rx.try_recv() {
                 Ok(frame) => frame,
@@ -950,21 +1085,40 @@ impl Net {
             }
 
             let packet = Packet::parse(&frame[HEADER..], false);
+            // Inspect the complete NAT packet before installing partial metadata.
+            tls_hint(&mut self.delivery.tls, &frame[HEADER..], false, &packet);
             if matches!(packet, Some(Packet::Tcp(..))) {
                 self.last_tcp = Some(WallInstant::now());
                 // Apply the same negotiated, verified RX metadata to SYN-ACKs,
                 // retransmissions and established traffic.
-                if self.offer_checksum() && mark_tcp_valid(&mut frame, guest_csum) {
+                if self.mode == TcpMode::Offload && guest_csum && partial_rx(&mut frame) {
+                    self.delivery.rx_partial += 1;
+                } else if self.offer_checksum() && mark_tcp_valid(&mut frame, guest_csum) {
                     self.validated_rx += 1;
                 }
                 // Pad short control segments outside the IP datagram.
-                if self.mode != TcpMode::Wire && frame.len() < HEADER + 60 && chain.writable >= HEADER + 60 {
+                if frame[0] != 1
+                    && self.mode != TcpMode::Wire
+                    && frame.len() < HEADER + 60
+                    && chain.writable >= HEADER + 60
+                {
                     frame.resize(HEADER + 60, 0);
                 }
             }
             let written = chain.write(dma, &frame)?;
             if matches!(packet, Some(Packet::Tcp(_, flags, _)) if flags & TCP_CONTROL_MASK == TCP_SYN_ACK)
             {
+                if frame[HEADER + 14] == 0x45 {
+                    let tcp = &frame[HEADER + 34..];
+                    self.delivery.returned.insert(
+                        chain.head,
+                        Returned {
+                            layout: chain.prefix_layout(PREFIX),
+                            seq: tcp[4..12].try_into().unwrap(),
+                            checksum: tcp[16..18].try_into().unwrap(),
+                        },
+                    );
+                }
                 self.delivery.record_synack(
                     chain.head,
                     &frame,
@@ -972,7 +1126,6 @@ impl Net {
                     chain.matches_written(dma, &frame)?,
                 );
             }
-            tls_hint(&mut self.delivery.tls, &frame[HEADER..], false, &packet);
             let port = self.traffic.observe(packet, false);
             self.dhcp_rx += u64::from(port == Some(DHCP_SERVER_PORT));
             self.dns_rx += u64::from(port == Some(DNS_PORT));
@@ -995,6 +1148,7 @@ impl Net {
 #[derive(Default)]
 struct Traffic {
     ucrt_dns: u64,
+    endpoint_answers: [u64; 3],
     offers: u64,
     acks: u64,
     answers: u64,
@@ -1018,6 +1172,7 @@ enum Packet {
     Dhcp(u8),
     Dns(u8, u16),
     UcrtDns,
+    UcrtAnswer(u8, u16),
 }
 
 impl Packet {
@@ -1056,15 +1211,18 @@ impl Packet {
         let udp_len = u16::from_be_bytes(transport.get(4..6)?.try_into().ok()?) as usize;
         let body = transport.get(8..udp_len)?;
         // A single uncompressed IN question for the known certificate endpoint.
-        if tx
-            && port == DNS_PORT
+        if port == DNS_PORT
             && body.len() >= 32
-            && body[2] & 0xf8 == 0
+            && body[2] & 0xf8 == if tx { 0 } else { 0x80 }
             && body[4..6] == [0, 1]
             && body[12..28].eq_ignore_ascii_case(b"\x04tbsc\x05apple\x03com\0")
             && body[30..32] == [0, 1]
         {
-            return Some(Self::UcrtDns);
+            return Some(if tx {
+                Self::UcrtDns
+            } else {
+                Self::UcrtAnswer(body[3] & 15, u16::from_be_bytes([body[6], body[7]]))
+            });
         }
         if !tx && port == DNS_PORT && body.len() >= 12 && body[2] & 0x80 != 0 {
             return Some(Self::Dns(
@@ -1129,6 +1287,16 @@ impl Traffic {
             Packet::UcrtDns => {
                 self.ucrt_dns += 1;
                 Some(DNS_PORT)
+            }
+            Packet::UcrtAnswer(code, count) => {
+                self.endpoint_answers[if code != 0 {
+                    2
+                } else if count == 0 {
+                    1
+                } else {
+                    0
+                }] += 1;
+                self.observe(Some(Packet::Dns(code, count)), tx)
             }
             Packet::Dns(code, count) => {
                 match (code, count) {
@@ -1198,6 +1366,26 @@ mod tests {
     }
 
     #[test]
+    fn checksum_offload_roundtrip() {
+        for data in [&[][..], b"odd", b"even"] {
+            let mut frame = segment(443, 0x1234, 5678, TCP_ACK, data);
+            let original = frame.clone();
+            frame.extend_from_slice(&[0; 4]);
+            assert!(partial_rx(&mut frame));
+            assert_eq!(frame[0], 1);
+            assert_eq!(frame[6..10], [34, 0, 16, 0]);
+            assert!(valid_rx(&frame));
+            assert!(finish_partial(&mut frame));
+            assert_eq!(frame, original);
+            frame[HEADER + 50] ^= 1;
+            assert!(!partial_rx(&mut frame));
+            frame[0] = 1;
+            frame[6..10].fill(255);
+            assert!(!finish_partial(&mut frame));
+        }
+    }
+
+    #[test]
     fn minimal_accepts_only_intact_plain_offers() {
         let mut syn = segment(443, u32::MAX, 0, 0xc2, &[]);
         syn.extend_from_slice(&[1, 3, 3, 7, 4, 2, 0, 0]);
@@ -1234,6 +1422,13 @@ mod tests {
         udp[13] = 1;
         udp.extend_from_slice(b"\x04TbSc\x05apple\x03com\0\x00\x01\x00\x01");
         assert_eq!(Packet::parse_udp(&udp, 53, true), Some(Packet::UcrtDns));
+        udp[10] = 0x81;
+        udp[15] = 1;
+        let mut traffic = Traffic::default();
+        traffic.observe(Packet::parse_udp(&udp, 53, false), false);
+        assert_eq!(traffic.endpoint_answers, [1, 0, 0]);
+        assert_eq!(traffic.answers, 1);
+        udp[10] = 0;
         udp[21] = b'a';
         assert_eq!(Packet::parse_udp(&udp, 53, true), Some(Packet::Udp(53)));
         let mut h = vec![0; 37];
@@ -1358,6 +1553,7 @@ mod tests {
     #[test]
     fn tcp_worker_handshake_and_data() {
         for mode in [
+            TcpMode::Offload,
             TcpMode::Standard,
             TcpMode::Compat,
             TcpMode::Wire,
@@ -1503,6 +1699,55 @@ mod tests {
     }
 
     #[test]
+    fn offload_rx_survives_queue_and_repost() {
+        let dev = Devices::new(1 << 20, 7, false);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        let base = dev.board.base;
+        let mut dma = Dma {
+            board: dev.board,
+            ram: &ram,
+            cache: &mut Cache::default(),
+        };
+        let mut qs = [Queue::new(), Queue::new()];
+        let q = &mut qs[0];
+        q.size = 8;
+        q.enabled = true;
+        q.desc = base;
+        q.avail = base + 256;
+        q.used = base + 512;
+        ram.write_plain(0, &(base + 1024)).unwrap();
+        ram.write_plain(8, &2048u32).unwrap();
+        ram.write_plain(12, &2u16).unwrap();
+        ram.write_plain(258, &1u16).unwrap();
+        let mut synack = segment(443, 0x1234, 5678, TCP_SYN_ACK, &[]);
+        synack[10] = 1;
+        let mut net = Net::new(synack[HEADER..HEADER + 6].try_into().unwrap()).unwrap();
+        net.mode = TcpMode::Offload;
+        let (sender, rx) = sync_mpsc::sync_channel(2);
+        net.rx = rx;
+        sender.send(synack.clone()).unwrap();
+        net.service(&mut dma, &mut qs, false, true, true).unwrap();
+        let mut packet = vec![0; synack.len()];
+        ram.read_at(1024, &mut packet).unwrap();
+        assert_eq!(net.delivery.rx_partial, 1);
+        assert!(finish_partial(&mut packet));
+        assert_eq!(synack, packet);
+        for pos in [HEADER + 38, HEADER + 42] {
+            packet[pos..pos + 4].reverse()
+        }
+        ram.write_at(1024, &packet).unwrap();
+        ram.write_plain(258, &2u16).unwrap();
+        net.service(&mut dma, &mut qs, false, true, true).unwrap();
+        assert_eq!(net.delivery.swapped, 1);
+        assert_eq!(net.delivery.invalid, 0);
+        sender.send(synack).unwrap();
+        net.service(&mut dma, &mut qs, false, false, false).unwrap();
+        ram.read_at(1024, &mut packet).unwrap();
+        assert_eq!(packet[0], 0);
+        assert!(valid_rx(&packet));
+    }
+
+    #[test]
     fn virtqueues_exchange_gateway_arp() {
         let dev = Devices::new(1 << 20, 7, false);
         let ram = dev.memory(&[0; 4]).unwrap();
@@ -1536,13 +1781,13 @@ mod tests {
         frame.extend(mac);
         frame.extend([10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1]);
         ram.write_at(4096 + 1024, &frame).unwrap();
-        assert!(net.service(&mut dma, &mut qs, true, false).unwrap());
+        assert!(net.service(&mut dma, &mut qs, true, false, false).unwrap());
         for _ in 0..200 {
             if net.delivered > 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
-            net.service(&mut dma, &mut qs, false, false).unwrap();
+            net.service(&mut dma, &mut qs, false, false, false).unwrap();
         }
         assert_eq!((net.sent, net.delivered), (1, 1));
         let mut reply = [0; 54];

@@ -452,3 +452,48 @@ func TestProbeReports(t *testing.T) {
 		}
 	}
 }
+
+func TestProvisionSnapshotIsolation(t *testing.T) {
+	var (
+		b   bootEvidence
+		buf bytes.Buffer
+	)
+
+	lines := []string{
+		"Vulkan probe readback=true device_type=4 api=1",
+		"PVG FIFO kicks=7 advances=5 sampled=7 decode_errors=0 producer=80 consumer=80 stamp_writes=2 updates=0 denied=0",
+		"PVG mapper published=2 register_reads=3 kva_reads=4 misses=0",
+		"WindowServer trace frames=8 resolved=6 reasons=1 stderr=0",
+		"UCRT DNS answers=2 empty=0 errors=0",
+		"provisioning calls activation443=1 errors=0 policy443=0 errors=0",
+		"TCP assist tx_negotiated=true tx_completed=1 tx_rejected=0 rx_partial=1 unchanged=0 swapped=1 changed=0 remapped=0",
+	}
+
+	for _, line := range lines {
+		b.observe([]byte("VMApple | " + line + " PRIVATE"))
+	}
+
+	b.observe([]byte("VMApple | PVG FIFO kicks=999"))
+	b.diagnostics.report(&buf)
+
+	if strings.Count(buf.String(), "VMApple | ") != 7 || strings.Contains(buf.String(), "PRIVATE") || strings.Contains(buf.String(), "999") {
+		t.Fatal(buf.String())
+	}
+
+	b.observe([]byte("VMApple | boot attempt=2"))
+	buf.Reset()
+	b.diagnostics.report(&buf)
+
+	if buf.Len() != 0 {
+		t.Fatal(buf.String())
+	}
+}
+
+func TestSerialPolicyMilestones(t *testing.T) {
+	trace := provisioningTrace{warnings: io.Discard}
+	io.WriteString(&trace, "UCRT is missing.\nIssuing DCRT request\nentering ramrod_generate_default_local_policy\nSkipping local policy generation.\n")
+
+	if !trace.generator || !trace.missingUCRT || !trace.dcrtAttempt || !trace.warnedSkip || trace.creating || trace.defaultMarker {
+		t.Fatal("lost provisioning evidence or treated a skip as success")
+	}
+}
