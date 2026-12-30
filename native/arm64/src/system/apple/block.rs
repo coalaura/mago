@@ -51,6 +51,25 @@ impl Overlay {
         Ok(())
     }
 
+    // Emit only the final iSC overlay to the private supervisor pipe.
+    // The guest console on disk boots is exclusively on stderr.
+    pub fn send_isc(&self, start: u64, end: u64, mut out: impl Write) -> Result<()> {
+        ensure!(
+            start < end && start % SECTOR_SIZE == 0 && end % SECTOR_SIZE == 0,
+            "invalid iSC range"
+        );
+        let sectors = self.0.lock().unwrap();
+        let range = start / SECTOR_SIZE..end / SECTOR_SIZE;
+        out.write_all(b"MAGOiSC1")?;
+        out.write_all(&(sectors.range(range.clone()).count() as u64).to_le_bytes())?;
+        for (&idx, data) in sectors.range(range) {
+            out.write_all(&(idx * SECTOR_SIZE).to_le_bytes())?;
+            out.write_all(&data[..])?;
+        }
+        out.flush()?;
+        Ok(())
+    }
+
     fn apply(&self, offset: u64, data: &mut [u8]) {
         let end = offset + data.len() as u64;
         let sectors = self.0.lock().unwrap();
@@ -271,6 +290,19 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_final_isc_sectors_reach_private_pipe() {
+        let o = Overlay::default();
+        o.write(0, &[1; 2048]).unwrap();
+        o.write(512, &[2; 512]).unwrap();
+        let mut b = vec![];
+        o.send_isc(512, 1024, &mut b).unwrap();
+        assert_eq!(&b[..8], b"MAGOiSC1");
+        assert_eq!(&b[8..16], &1u64.to_le_bytes());
+        assert_eq!(&b[16..24], &512u64.to_le_bytes());
+        assert_eq!(&b[24..], &[2; 512]);
+    }
 
     #[test]
     fn trial_crosses_transport_and_reset_without_persisting() {

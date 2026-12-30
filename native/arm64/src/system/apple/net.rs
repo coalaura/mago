@@ -59,6 +59,7 @@ enum TcpMode {
     Standard,
     Software,
     Wire,
+    Minimal,
 }
 
 impl TcpMode {
@@ -68,6 +69,7 @@ impl TcpMode {
             Ok("standard") => Ok(Self::Standard),
             Ok("software") => Ok(Self::Software),
             Ok("wire") => Ok(Self::Wire),
+            Ok("minimal") => Ok(Self::Minimal),
             _ => anyhow::bail!("invalid VMApple TCP mode"),
         }
     }
@@ -117,6 +119,134 @@ fn unscaled_syn(frame: &mut [u8]) -> bool {
     let sum = tcp_checksum(ip, tcp);
     tcp[16..18].copy_from_slice(&sum.to_be_bytes());
     true
+}
+
+// Only change the offer presented to the local split TCP endpoint.
+// Consomme then generates an unscaled, MSS-only SYN-ACK itself. Leave
+// fragments, SYN data, IP options and unfamiliar TCP extensions alone.
+fn minimal_syn(frame: &mut Vec<u8>) -> bool {
+    let Some(eth) = frame.get(HEADER..) else {
+        return false;
+    };
+    if !matches!(handshake(eth, true), Some((_, _, TCP_SYN))) {
+        return false;
+    }
+    let ip = &eth[14..];
+    if ip[0] != 0x45 {
+        return false;
+    }
+    let tcp = &ip[20..u16::from_be_bytes([ip[2], ip[3]]) as usize];
+    if tcp[13] & !0xc0 != TCP_SYN || tcp[12] & 0x0e != 0 {
+        return false;
+    }
+    let mut options = &tcp[20..];
+    let mut mss = None;
+    while !options.is_empty() {
+        match options[0] {
+            0 => break,
+            1 => {
+                options = &options[1..];
+                continue;
+            }
+            _ => {}
+        }
+        let Some(&size) = options.get(1) else {
+            return false;
+        };
+        if usize::from(size) > options.len() {
+            return false;
+        }
+        match (options[0], size) {
+            (2, 4) if mss.is_none() => mss = Some(u16::from_be_bytes([options[2], options[3]])),
+            (3, 3) if options[2] <= 14 => {}
+            (4, 2) | (8, 10) | (34, 2) | (34, 6..=18) => {}
+            _ => return false,
+        }
+        options = &options[usize::from(size)..];
+    }
+    let Some(mss) = mss.filter(|n| *n > 0) else {
+        return false;
+    };
+    frame.truncate(HEADER + 14 + 44);
+    let (ip, tcp) = frame[HEADER + 14..].split_at_mut(20);
+    ip[1] &= !3;
+    ip[2..4].copy_from_slice(&44u16.to_be_bytes());
+    ip[10..12].fill(0);
+    let sum = checksum(ip, 0);
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    tcp[12] = 0x60;
+    tcp[13] = TCP_SYN;
+    tcp[20..22].copy_from_slice(&[2, 4]);
+    tcp[22..24].copy_from_slice(&mss.min(TCP_MSS_LIMIT).to_be_bytes());
+    tcp[16..18].fill(0);
+    let sum = tcp_checksum(ip, tcp);
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    true
+}
+
+fn tls_vector<'a>(input: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
+    let (size, rest) = input.split_at_checked(width)?;
+    let len = size.iter().fold(0usize, |v, &b| (v << 8) | usize::from(b));
+    let (value, rest) = rest.split_at_checked(len)?;
+    *input = rest;
+    Some(value)
+}
+
+// Only examine a complete ClientHello at the start of one TCP segment.
+// A matching cleartext server name is a destination hint. Never retain it,
+// follow pointers, reassemble streams or inspect encrypted application data.
+fn ucrt_hello(mut input: &[u8]) -> Option<bool> {
+    let hello = tls_vector(&mut input, 3)?;
+    let mut fields = hello.get(34..)?;
+    tls_vector(&mut fields, 1)?; // session id
+    tls_vector(&mut fields, 2)?; // suites
+    tls_vector(&mut fields, 1)?; // compression
+    let mut extensions = tls_vector(&mut fields, 2)?;
+    while !extensions.is_empty() {
+        let (kind, rest) = extensions.split_at_checked(2)?;
+        extensions = rest;
+        let mut data = tls_vector(&mut extensions, 2)?;
+        if kind == [0, 0] {
+            let mut names = tls_vector(&mut data, 2)?;
+            while let Some((&ty, rest)) = names.split_first() {
+                names = rest;
+                let name = tls_vector(&mut names, 2)?;
+                if ty == 0 {
+                    return Some(name.eq_ignore_ascii_case(b"tbsc.apple.com"));
+                }
+            }
+        }
+    }
+    None
+}
+
+// Count record starts only. Exclude Ethernet padding.
+fn tls_hint(counts: &mut [u64; 4], eth: &[u8], tx: bool, packet: &Option<Packet>) {
+    let Some(Packet::Tcp(443, _, n)) = *packet else {
+        return;
+    };
+    if n < 6 || handshake(eth, tx).is_none() {
+        return;
+    }
+    let end = 14 + usize::from(u16::from_be_bytes([eth[16], eth[17]]));
+    let b = &eth[end - n..end];
+    let len = u16::from_be_bytes([b[3], b[4]]);
+    if b[1] != 3 || b[2] > 3 || !(2..=18432).contains(&len) {
+        return;
+    }
+    match (tx, b[0], b[5]) {
+        (true, 22, 1) if len >= 4 => {
+            counts[0] += 1;
+            if let Some(record) = b.get(6..5 + usize::from(len))
+                && ucrt_hello(record) == Some(true)
+            {
+                counts[3] += 1;
+            }
+        }
+        (false, 22, 2) if len >= 4 => counts[1] += 1,
+        (_, 21, _) => counts[2] += 1,
+        _ => {}
+    }
 }
 
 #[derive(Default)]
@@ -314,7 +444,7 @@ impl Adapter {
                     self.drops
                         .outstanding_retries
                         .fetch_add(1, Ordering::Relaxed);
-                    if self.mode == TcpMode::Wire {
+                    if matches!(self.mode, TcpMode::Wire | TcpMode::Minimal) {
                         return true;
                     }
                     if self.rx.try_send(reply.clone()).is_ok() {
@@ -512,6 +642,8 @@ struct RxDelivery {
     empty_window: u64,
     malformed_tx: u64,
     unscaled: u64,
+    minimal: u64,
+    tls: [u64; 4],
     guest_csum: bool,
     synack_heads: [u64; 4],
     synack: u64,
@@ -631,7 +763,10 @@ impl Net {
     }
 
     pub fn offer_checksum(&self) -> bool {
-        !matches!(self.mode, TcpMode::Software | TcpMode::Wire)
+        !matches!(
+            self.mode,
+            TcpMode::Software | TcpMode::Wire | TcpMode::Minimal
+        )
     }
 
     pub fn isr(&mut self, pending: bool) {
@@ -688,6 +823,14 @@ impl Net {
                 self.drops.delayed.load(Ordering::Relaxed)
             );
             let traffic = &self.traffic;
+            eprintln!(
+                "VMApple | UCRT endpoint dns_questions={} tls_name_hints={} (network hints only)",
+                traffic.ucrt_dns, rx.tls[3]
+            );
+            eprintln!(
+                "VMApple | TCP probes minimal_syn={} client_hello={} server_hello={} alert={}",
+                rx.minimal, rx.tls[0], rx.tls[1], rx.tls[2]
+            );
             eprintln!(
                 "VMApple | TCP path mode={:?} guest_csum={} unscaled_syn={} SYNACK_hints={} readback_bad={} zero_window={} invalid_tx={} tcp443_payload_tx/rx={}/{}",
                 self.mode,
@@ -755,6 +898,7 @@ impl Net {
                 }
 
                 if let Some(Packet::Tcp(_, flags, _)) = packet {
+                    tls_hint(&mut self.delivery.tls, &frame[HEADER..], true, &packet);
                     let eth = &mut frame[HEADER..];
                     if handshake(eth, true).is_none() {
                         self.delivery.malformed_tx += 1;
@@ -763,6 +907,11 @@ impl Net {
                         && unscaled_syn(eth)
                     {
                         self.delivery.unscaled += 1;
+                    } else if flags & TCP_CONTROL_MASK == TCP_SYN
+                        && self.mode == TcpMode::Minimal
+                        && minimal_syn(&mut frame)
+                    {
+                        self.delivery.minimal += 1;
                     }
                 }
 
@@ -823,6 +972,7 @@ impl Net {
                     chain.matches_written(dma, &frame)?,
                 );
             }
+            tls_hint(&mut self.delivery.tls, &frame[HEADER..], false, &packet);
             let port = self.traffic.observe(packet, false);
             self.dhcp_rx += u64::from(port == Some(DHCP_SERVER_PORT));
             self.dns_rx += u64::from(port == Some(DNS_PORT));
@@ -844,6 +994,7 @@ impl Net {
 // Keep only control fields. No addresses, host names or packet payloads.
 #[derive(Default)]
 struct Traffic {
+    ucrt_dns: u64,
     offers: u64,
     acks: u64,
     answers: u64,
@@ -866,6 +1017,7 @@ enum Packet {
     Udp(u16),
     Dhcp(u8),
     Dns(u8, u16),
+    UcrtDns,
 }
 
 impl Packet {
@@ -903,6 +1055,17 @@ impl Packet {
     fn parse_udp(transport: &[u8], port: u16, tx: bool) -> Option<Self> {
         let udp_len = u16::from_be_bytes(transport.get(4..6)?.try_into().ok()?) as usize;
         let body = transport.get(8..udp_len)?;
+        // A single uncompressed IN question for the known certificate endpoint.
+        if tx
+            && port == DNS_PORT
+            && body.len() >= 32
+            && body[2] & 0xf8 == 0
+            && body[4..6] == [0, 1]
+            && body[12..28].eq_ignore_ascii_case(b"\x04tbsc\x05apple\x03com\0")
+            && body[30..32] == [0, 1]
+        {
+            return Some(Self::UcrtDns);
+        }
         if !tx && port == DNS_PORT && body.len() >= 12 && body[2] & 0x80 != 0 {
             return Some(Self::Dns(
                 body[3] & 15,
@@ -962,6 +1125,10 @@ impl Traffic {
                 self.offers += u64::from(kind == 2);
                 self.acks += u64::from(kind == 5);
                 Some(DHCP_SERVER_PORT)
+            }
+            Packet::UcrtDns => {
+                self.ucrt_dns += 1;
+                Some(DNS_PORT)
             }
             Packet::Dns(code, count) => {
                 match (code, count) {
@@ -1028,6 +1195,57 @@ mod tests {
         let sum = tcp_checksum(ip, tcp);
         tcp[16..18].copy_from_slice(&sum.to_be_bytes());
         frame
+    }
+
+    #[test]
+    fn minimal_accepts_only_intact_plain_offers() {
+        let mut syn = segment(443, u32::MAX, 0, 0xc2, &[]);
+        syn.extend_from_slice(&[1, 3, 3, 7, 4, 2, 0, 0]);
+        let (ip, tcp) = syn[HEADER + 14..].split_at_mut(20);
+        ip[3] = 52;
+        ip[10..12].fill(0);
+        let sum = checksum(ip, 0);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        tcp[12] = 0x80;
+        tcp[16..18].fill(0);
+        let sum = tcp_checksum(ip, tcp);
+        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+        let initial = handshake(&syn[HEADER..], true).unwrap();
+        let mut bad = syn.clone();
+        bad[HEADER + 14 + 20] ^= 1;
+        assert!(!minimal_syn(&mut bad));
+        assert!(minimal_syn(&mut syn));
+        assert_eq!(initial, handshake(&syn[HEADER..], true).unwrap());
+        assert_eq!(syn.len(), HEADER + 58);
+        assert_eq!(&syn[HEADER + 56..], &TCP_MSS_LIMIT.to_be_bytes());
+        assert!(!minimal_syn(&mut segment(443, 1, 0, TCP_SYN, b"fast open")));
+        assert!(!minimal_syn(&mut segment(443, 1, 0, TCP_SYN_ACK, &[])));
+        let f = segment(443, 1, 1, 0x18, &[22, 3, 1, 0, 4, 1, 0, 0, 0]);
+        let eth = &f[HEADER..];
+        let mut totals = [0; 4];
+        tls_hint(&mut totals, eth, true, &Packet::parse(eth, true));
+        assert_eq!(totals, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn only_a_complete_ucrt_endpoint_is_counted() {
+        let mut udp = vec![0; 20];
+        udp[4..6].copy_from_slice(&40u16.to_be_bytes());
+        udp[13] = 1;
+        udp.extend_from_slice(b"\x04TbSc\x05apple\x03com\0\x00\x01\x00\x01");
+        assert_eq!(Packet::parse_udp(&udp, 53, true), Some(Packet::UcrtDns));
+        udp[21] = b'a';
+        assert_eq!(Packet::parse_udp(&udp, 53, true), Some(Packet::Udp(53)));
+        let mut h = vec![0; 37];
+        h.extend_from_slice(&[0, 0, 2, 0x13, 1, 1, 0, 0, 23, 0, 0, 0, 19, 0, 17, 0, 0, 14]);
+        h.extend_from_slice(b"tbsc.apple.com");
+        h[2] = (h.len() - 3) as u8;
+        assert_eq!(ucrt_hello(&h), Some(true));
+        for n in 0..h.len() {
+            assert_eq!(ucrt_hello(&h[..n]), None)
+        }
+        *h.last_mut().unwrap() = b'x';
+        assert_eq!(ucrt_hello(&h), Some(false));
     }
 
     #[test]
@@ -1139,7 +1357,12 @@ mod tests {
 
     #[test]
     fn tcp_worker_handshake_and_data() {
-        for mode in [TcpMode::Standard, TcpMode::Compat, TcpMode::Wire] {
+        for mode in [
+            TcpMode::Standard,
+            TcpMode::Compat,
+            TcpMode::Wire,
+            TcpMode::Minimal,
+        ] {
             check_worker(mode);
         }
     }
@@ -1169,6 +1392,9 @@ mod tests {
             let sum = tcp_checksum(ip, tcp);
             tcp[16..18].copy_from_slice(&sum.to_be_bytes());
             assert!(unscaled_syn(eth));
+        }
+        if mode == TcpMode::Minimal {
+            assert!(minimal_syn(&mut syn));
         }
         tx.try_send(syn.clone()).unwrap();
         let reply = rx.recv_timeout(timeout).unwrap();
@@ -1210,7 +1436,7 @@ mod tests {
         task.join().unwrap();
         assert_eq!(
             stats.syn_replies.load(Ordering::Relaxed),
-            u64::from(mode != TcpMode::Wire)
+            u64::from(!matches!(mode, TcpMode::Wire | TcpMode::Minimal))
         );
         assert_eq!(stats.outstanding_retries.load(Ordering::Relaxed), 1);
         assert_eq!(stats.matched.load(Ordering::Relaxed), 1);

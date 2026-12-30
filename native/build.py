@@ -85,6 +85,16 @@ def prepare():
     unpack("steelbrain/metal2vulkan", "00bf49fab9e257ef1e224e43148b765b06b8e281",
            "11bcaee9886ff1e776dded42789164d58750a33bc0fc58312734bb908653bb07", BUILD / "metal")
     graphics_bundle()
+    # Last pre-PCI Reims tree with its AppleParavirtGPU MMIO backend.
+    # This is independent of the x86 guest kext and PCI protocol.
+    unpack("steelbrain/reims-vgpu", "69a57dd69a6958e946c03b73e02db331f330f435",
+           "df4c648d775b8e7548f462098e434364780ecaeda6bec37b771493097b696afc", BUILD / "pvg")
+    unpack("steelbrain/metal2vulkan", "9e0e99a41dc3cb8bb7e288b531f1698a79fd4b1c",
+           "58df45373dd978d4e8450028b15e7ec1366a3c37b58a62cf97d9c085683bf8d2", BUILD / "pvg-metal")
+    for package in ("reims-vgpu", "reims-vgpu-vulkan"):
+        manifest = BUILD / "pvg/crates" / package / "Cargo.toml"
+        text = manifest.read_text().replace('version = "0.1.0"', 'version = "0.1.0-pvg"', 1)
+        manifest.write_text(text.replace('git = "https://github.com/steelbrain/metal2vulkan.git", rev = "9e0e99a41dc3cb8bb7e288b531f1698a79fd4b1c"', 'path = "../../../pvg-metal"'))
 
     patches = (
         ("reims.patch", BUILD / "reims"),
@@ -94,6 +104,7 @@ def prepare():
         ("login.patch", SOURCE),
         ("storage.patch", SOURCE),
         ("arm64.patch", SOURCE),
+        ("pvg.patch", SOURCE),
     )
     for patch, directory in patches:
         command("patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "native" / patch, cwd=directory)
@@ -108,7 +119,7 @@ def prepare():
     shutil.copyfile(ROOT / "native/lib.rs", SOURCE / "openvmm/openvmm/src/lib.rs")
 
 
-def link(platform, library, messages):
+def link(platform, library, messages, arm64_only=False):
     prefix = "x86_64-w64-mingw32-" if platform == "windows" else ""
     folder = ROOT / "native/lib" / platform
     if folder.exists():
@@ -148,9 +159,10 @@ def link(platform, library, messages):
             if not member.endswith(".o") or Path(member).name != member:
                 raise ValueError("unexpected archive object")
             keep.add(member)
-    if not keep:
+    if not keep and not arm64_only:
         raise ValueError("missing device registrations")
-    command(prefix + "ar", "x", archive.name, *sorted(keep), cwd=folder)
+    if keep:
+        command(prefix + "ar", "x", archive.name, *sorted(keep), cwd=folder)
     base = "${SRCDIR}/native/lib/" + platform
     inputs = [f'"{base}/{member}"' for member in sorted(keep)]
 
@@ -179,13 +191,33 @@ def report_licenses(summary, platform, selection, env):
         print("\n```text", *sorted(crates), "```", sep="\n", file=report)
 
 
-def build(platform):
+def build(platform, arm64_only=False):
     target = "x86_64-pc-windows-gnu" if platform == "windows" else "x86_64-unknown-linux-gnu"
     output = BUILD / "target"
     env = dict(os.environ, PROTOC=shutil.which("protoc") or "protoc", CARGO_PROFILE_RELEASE_DEBUG="0",
                CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_OPT_LEVEL="2",
                CARGO_PROFILE_RELEASE_STRIP="debuginfo")
     env.setdefault("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", "x86_64-w64-mingw32-gcc")
+
+    if arm64_only:
+        # Keep the software VP and devices, omit the x86 hypervisor and its
+        # linkme registrations. Use the same entry point and Go supervisor.
+        cmd = ["cargo", "build", "--locked", "--target", target, "--release", "--lib",
+               "--target-dir", output, "-p", "mago_arm64", "--message-format=json"]
+        build_events = command(*cmd, cwd=SOURCE, env=env, stdout=subprocess.PIPE).stdout.decode()
+        release = output / target / "release"
+        archive = release / "libarm64.a"
+        cmd = ["rustc", "--edition=2024", "--target", target, "--cfg", "mago_arm64_only",
+               "-C", "panic=abort", "-C", "opt-level=2", "--crate-type", "staticlib",
+               "-L", f"dependency={release / 'deps'}", "-L", f"dependency={output / 'release/deps'}",
+               "--extern", f"mago_arm64={release / 'libmago_arm64.rlib'}", ROOT / "native/lib.rs",
+               "--print=native-static-libs", "-o", archive]
+        result = command(*cmd, env=env, stderr=subprocess.PIPE, text=True)
+        for note in result.stderr.splitlines():
+            if note.startswith("note: native-static-libs:"):
+                build_events += json.dumps({"reason": "compiler-message", "message": {"message": note[6:]}}) + "\n"
+        link(platform, archive, build_events, arm64_only=True)
+        return
 
     features = "virt_kvm,virt_whp,net_consomme,vendored_crypto"
     selection = ["--locked", "--target", target, "-p", "openvmm", "--no-default-features", "--features", features]
@@ -216,6 +248,7 @@ def package(platform, release_tag):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux", "windows"))
+    parser.add_argument("--arm64-only", action="store_true", help="Link only the ARM64 software VP")
     parser.add_argument("--release-tag", default="", help="Stamp a release tag, e.g. v0.3.3 (default: dev)")
     args = parser.parse_args()
 
@@ -225,5 +258,5 @@ if __name__ == "__main__":
     bundle = ROOT / "assets/boot.zip"
     command(sys.executable, "tools/pack.py", "--check" if bundle.exists() else "--download")
     prepare()
-    build(args.platform)
+    build(args.platform, args.arm64_only)
     package(args.platform, args.release_tag)

@@ -11,13 +11,20 @@ import (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
-	pending, socket, lifecycle, pvg, frame     bool
-	repeats, resets, wrong, slow               uint64
-	clear, timeout, refused, reset, other      uint64
-	reaped, signaled, reboots                  uint64
-	requested, negotiated, efi, pngs, channels uint64
-	fifo, ring, guestOff, hostStop, flushed    bool
-	backend                                    string
+	endpoint                                    bool
+	questions, nameHints                        uint64
+	trial                                       string
+	probes, termination, render, hasPainted     bool
+	minimal, clientHello, serverHello, alerts   uint64
+	pthread, kill, terminate, payload, abrt     uint64
+	drains, gfxIRQ, surfaceIRQ, painted, failed uint64
+	pending, socket, lifecycle, pvg, frame      bool
+	repeats, resets, wrong, slow                uint64
+	clear, timeout, refused, reset, other       uint64
+	reaped, signaled, reboots                   uint64
+	requested, negotiated, efi, pngs, channels  uint64
+	fifo, ring, guestOff, hostStop, flushed     bool
+	backend                                     string
 }
 
 func (d *guestDiagnostics) observe(line []byte) {
@@ -38,6 +45,42 @@ func (d *guestDiagnostics) observe(line []byte) {
 	)
 
 	switch {
+	case bytes.HasPrefix(line, []byte("UCRT endpoint ")):
+		_, err := fmt.Sscanf(string(line), "UCRT endpoint dns_questions=%d tls_name_hints=%d", &a, &b)
+		if err == nil {
+			d.endpoint = true
+			d.questions = a
+			d.nameHints = b
+		}
+	case bytes.HasPrefix(line, []byte("TCP probes ")):
+		_, err := fmt.Sscanf(string(line), "TCP probes minimal_syn=%d client_hello=%d server_hello=%d alert=%d", &a, &b, &c, &e)
+		if err == nil {
+			d.probes = true
+			d.minimal = a
+			d.clientHello = b
+			d.serverHello = c
+			d.alerts = e
+		}
+	case bytes.HasPrefix(line, []byte("WindowServer events ")):
+		_, err := fmt.Sscanf(string(line), "WindowServer events pthread_kill=%d kill=%d terminate=%d payload=%d reaped_abrt=%d", &a, &b, &c, &e, &f)
+		if err == nil {
+			d.termination = true
+			d.pthread = a
+			d.kill = b
+			d.terminate = c
+			d.payload = e
+			d.abrt = f
+		}
+	case bytes.HasPrefix(line, []byte("PVG drains=")):
+		_, err := fmt.Sscanf(string(line), "PVG drains=%d gfx_irq=%d iosfc_irq=%d painted=%d failed=%d", &a, &b, &c, &e, &f)
+		if err == nil {
+			d.render = true
+			d.drains = a
+			d.gfxIRQ = b
+			d.surfaceIRQ = c
+			d.painted = e
+			d.failed = f
+		}
 	case bytes.HasPrefix(line, []byte("TCP pending ")):
 		_, err := fmt.Sscanf(string(line), "TCP pending repeat_after_reply=%d guest_rst=%d wrong_ack=%d first_reply_ge_1s=%d", &a, &b, &c, &e)
 		if err == nil {
@@ -78,14 +121,22 @@ func (d *guestDiagnostics) observe(line []byte) {
 	case bytes.HasPrefix(line, []byte("framebuffer summary ")):
 		var backend string
 
-		_, err := fmt.Sscanf(string(line), "framebuffer summary pngs=%d gfx_accesses=%d iosurface_accesses=%d display_backend=%s pvg_channels=%d", &a, &b, &c, &backend, &e)
+		painted := bytes.Contains(line, []byte(" pvg_painted="))
+		field := "pvg_channels"
+
+		if painted {
+			field = "pvg_painted"
+		}
+
+		_, err := fmt.Sscanf(string(line), "framebuffer summary pngs=%d gfx_accesses=%d iosurface_accesses=%d display_backend=%s "+field+"=%d", &a, &b, &c, &backend, &e)
 		if err == nil {
 			switch backend {
-			case "EFI", "PE_Video", "boot_args", "unavailable":
+			case "PVG", "EFI", "PE_Video", "boot_args", "unavailable":
 				d.frame = true
 				d.backend = backend
 				d.pngs = a
 				d.channels = e
+				d.hasPainted = painted
 			}
 		}
 	case bytes.HasPrefix(line, []byte("guest powered off, both disks flushed")):
@@ -98,6 +149,26 @@ func (d *guestDiagnostics) observe(line []byte) {
 }
 
 func (d guestDiagnostics) report(w io.Writer) {
+	if d.trial != "" {
+		fmt.Fprintln(w, d.trial)
+	}
+
+	if d.endpoint {
+		fmt.Fprintf(w, "VMApple | UCRT endpoint dns_questions=%d tls_name_hints=%d (network hints only)\n", d.questions, d.nameHints)
+	}
+
+	if d.probes {
+		fmt.Fprintf(w, "VMApple | TCP probes minimal_syn=%d client_hello=%d server_hello=%d alert=%d (record hints only)\n", d.minimal, d.clientHello, d.serverHello, d.alerts)
+	}
+
+	if d.termination {
+		fmt.Fprintf(w, "VMApple | WindowServer events pthread_kill=%d kill=%d terminate=%d payload=%d reaped_abrt=%d\n", d.pthread, d.kill, d.terminate, d.payload, d.abrt)
+	}
+
+	if d.render {
+		fmt.Fprintf(w, "VMApple | PVG drains=%d gfx_irq=%d iosfc_irq=%d painted=%d failed=%d\n", d.drains, d.gfxIRQ, d.surfaceIRQ, d.painted, d.failed)
+	}
+
 	if d.pending {
 		fmt.Fprintf(w, "VMApple | TCP pending repeat_after_reply=%d guest_rst=%d wrong_ack=%d first_reply_ge_1s=%d\n", d.repeats, d.resets, d.wrong, d.slow)
 	}
@@ -114,7 +185,9 @@ func (d guestDiagnostics) report(w io.Writer) {
 		fmt.Fprintf(w, "VMApple | PVG requested=%d negotiated=%d fifo_requested=%t iosurface_ring=%t efi_writes=%d\n", d.requested, d.negotiated, d.fifo, d.ring, d.efi)
 	}
 
-	if d.frame {
+	if d.frame && d.hasPainted {
+		fmt.Fprintf(w, "VMApple | display backend=%s pngs=%d pvg_painted=%d (capture only)\n", d.backend, d.pngs, d.channels)
+	} else if d.frame {
 		fmt.Fprintf(w, "VMApple | display backend=%s pngs=%d pvg_channels=%d (capture only)\n", d.backend, d.pngs, d.channels)
 	}
 

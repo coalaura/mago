@@ -27,9 +27,11 @@ type Options struct {
 	NVRAMFrom, RestoreLog, RuntimeLog                   string
 	BootTimeout, ShutdownGrace, PowerHold               time.Duration
 	TCPMode                                             string
+	PVG                                                 bool
 	VerifyProvisioning                                  bool
 	session                                             *sessionInventory
 	bootEvidence                                        []bootExtents
+	probeBefore                                         provisionState
 	RestoreLocalPolicy, WallClock, Input                bool
 	Network, TryMacOS, ProbeRecovery                    bool
 	CaptureDir                                          string
@@ -49,7 +51,7 @@ func (bootConsole) Write(data []byte) (int, error) {
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
 func Run(ctx context.Context, opts Options) error {
 	otherBootMode := opts.TryMacOS || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != ""
-	liveOptions := opts.PowerHold != 0 || opts.TCPMode != "" || opts.ShutdownGrace != 0 || opts.WallClock || opts.Input || opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
+	liveOptions := opts.PVG || opts.PowerHold != 0 || opts.TCPMode != "" || opts.ShutdownGrace != 0 || opts.WallClock || opts.Input || opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
 	restoreRequested := opts.Install || opts.Restore != ""
 
 	persistent := opts.ProvisionSession || opts.ResumeMacOS
@@ -71,8 +73,12 @@ func Run(ctx context.Context, opts Options) error {
 		return errors.New("verification requires a provisioning session")
 	}
 
-	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software" && opts.TCPMode != "wire")) {
-		return errors.New("expected a network boot using compat, standard, software or wire TCP mode")
+	if opts.PVG && opts.Boot == "" {
+		return errors.New("PVG requires an existing disk boot")
+	}
+
+	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software" && opts.TCPMode != "wire" && opts.TCPMode != "minimal")) {
+		return errors.New("expected a network boot using compat, standard, software, wire or minimal TCP mode")
 	}
 
 	if opts.ShutdownGrace != 0 && (opts.ShutdownGrace < time.Second || opts.ShutdownGrace > 5*time.Minute) {
@@ -166,6 +172,7 @@ func Run(ctx context.Context, opts Options) error {
 
 			opts.Firmware = "installed"
 			opts.bootEvidence = state.payloads
+			opts.probeBefore = state
 		}
 
 		if opts.ProvisionSession || opts.ResumeMacOS {
@@ -702,6 +709,15 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 		cmd.Stdout = cmd.Stderr
 	}
 
+	var probe trialISC
+
+	if opts.ProbeRecovery {
+		cmd.Stdout = &probe
+		cmd.Env = append(cmd.Environ(), "MAGO_ARM64_PROBE_ISC=1")
+	} else {
+		cmd.Env = append(cmd.Environ(), "MAGO_ARM64_PROBE_ISC=0")
+	}
+
 	fmt.Fprintf(report, "VMApple | boot trial=%t network=%t timeout=%s\n", opts.disposable(), opts.Network, opts.BootTimeout)
 
 	grace := opts.ShutdownGrace
@@ -721,6 +737,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 
 	cmd.Env = append(cmd.Environ(),
 		"MAGO_ARM64_TCP_MODE="+mode,
+		"MAGO_ARM64_PVG="+strconv.FormatBool(opts.PVG),
 		"MAGO_ARM64_POWER_HOLD_MS="+strconv.FormatInt(hold.Milliseconds(), 10),
 		"MAGO_ARM64_SHUTDOWN_GRACE_MS="+strconv.FormatInt(grace.Milliseconds(), 10),
 		"MAGO_ARM64_CONTROL=1",
@@ -775,6 +792,10 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 		// Wait has drained the child's output. Inventory the closed disks
 		// while the per-VM lock and runtime.log are both still held.
 		opts.session.check(dir, report)
+	}
+
+	if opts.ProbeRecovery {
+		evidence.diagnostics.trial = probe.inspect(dir, volumeGroup(opts.probeBefore.bank.volume), opts.probeBefore.bootGroup)
 	}
 
 	if capture != "" && (opts.ProbeRecovery || opts.ProvisionSession || opts.VerifyProvisioning) {

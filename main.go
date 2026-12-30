@@ -27,6 +27,7 @@ type options struct {
 	diagnoseProvisioning, provisionSession, resumeMacOS              bool
 	verifyProvisioning                                               bool
 	tcpMode                                                          string
+	pvg                                                              bool
 	shutdownGrace, powerHold                                         time.Duration
 	repairOnly, repairBoot, inspectISC, tryMacOS, probeRecovery      bool
 	nvramFrom, restoreLog, runtimeLog                                string
@@ -297,11 +298,14 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "try-macos",
 		Usage: "With --boot, try normal startup without the recovery command. Both disk images stay read-only and guest changes are discarded",
 	}, &cli.BoolFlag{
+		Name:  "pvg",
+		Usage: "Experimental ARM64 Vulkan display for an existing disk boot. Requires a Vulkan driver",
+	}, &cli.BoolFlag{
 		Name:  "network",
 		Usage: "On disk boot (including after --install), enable VirtIO networking via user-mode NAT (outbound host network access)",
 	}, &cli.StringFlag{
 		Name:  "tcp-mode",
-		Usage: "VirtIO NAT TCP mode with --network or --provision-session. compat (default) declines window scaling, standard preserves TCP options, software preserves options and disables checksum hints, wire also delivers exact IPv4 lengths and uses a single source of TCP retransmissions",
+		Usage: "VirtIO NAT TCP mode with --network or --provision-session. compat (default) declines window scaling, standard preserves TCP options, software preserves options and disables checksum hints, wire also delivers exact IPv4 lengths and uses a single source of TCP retransmissions, minimal uses software checksums and negotiates MSS only on plain SYNs",
 	}, &cli.DurationFlag{
 		Name:  "power-hold",
 		Usage: "Disk boot power key pulse (100ms to 3s, shorter than shutdown grace, default 150ms)",
@@ -392,6 +396,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			boot:                 cmd.String("boot"),
 			timeout:              cmd.Duration("boot-timeout"),
 			tcpMode:              cmd.String("tcp-mode"),
+			pvg:                  cmd.Bool("pvg"),
 			powerHold:            cmd.Duration("power-hold"),
 			shutdownGrace:        cmd.Duration("shutdown-grace"),
 			verifyProvisioning:   cmd.Bool("verify-provisioning"),
@@ -430,7 +435,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootSet := cmd.IsSet("boot")
 		restoreOptions := opts.install || opts.license || (!bootSet && opts.mode == "watch")
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
-		liveBootOptions := cmd.IsSet("power-hold") || cmd.IsSet("shutdown-grace") || cmd.IsSet("tcp-mode") || opts.wallClock || opts.input || (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
+		liveBootOptions := opts.pvg || cmd.IsSet("power-hold") || cmd.IsSet("shutdown-grace") || cmd.IsSet("tcp-mode") || opts.wallClock || opts.input || (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 		bootModeConflict := opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")
 		persistent := opts.provisionSession || opts.resumeMacOS
 		provisioningConflict := bootModeConflict || opts.tryMacOS || opts.repairOnly || firmwareSet || bootConflict || opts.restorePolicy
@@ -446,6 +451,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		}
 
 		switch {
+		case opts.pvg && !bootSet:
+			return options{}, errors.New("--pvg requires --boot")
 		case opts.probeRecovery && (!bootSet || provisioningConflict || persistent || opts.diagnoseProvisioning):
 			return options{}, errors.New("--probe-recovery requires --boot without another startup mode, repair or firmware override")
 		case cmd.IsSet("power-hold") && (opts.powerHold < 100*time.Millisecond || opts.powerHold > 3*time.Second || opts.shutdownGrace > 0 && opts.powerHold.Milliseconds() >= opts.shutdownGrace.Milliseconds()):
@@ -474,8 +481,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return options{}, errors.New("--verify-provisioning requires --provision-session")
 		case cmd.IsSet("tcp-mode") && !opts.network && !opts.provisionSession:
 			return options{}, errors.New("--tcp-mode requires --network or --provision-session")
-		case cmd.IsSet("tcp-mode") && opts.tcpMode != "compat" && opts.tcpMode != "software" && opts.tcpMode != "standard" && opts.tcpMode != "wire":
-			return options{}, errors.New("--tcp-mode must be compat, standard, software or wire")
+		case cmd.IsSet("tcp-mode") && opts.tcpMode != "compat" && opts.tcpMode != "software" && opts.tcpMode != "standard" && opts.tcpMode != "wire" && opts.tcpMode != "minimal":
+			return options{}, errors.New("--tcp-mode must be compat, standard, software, wire or minimal")
 		case cmd.IsSet("shutdown-grace") && (opts.shutdownGrace < time.Second || opts.shutdownGrace > 5*time.Minute):
 			return options{}, errors.New("--shutdown-grace must be between 1s and 5m")
 		case opts.timeout < 0:
@@ -687,6 +694,7 @@ func execute(ctx context.Context, opts options) error {
 			Boot:                 opts.boot,
 			BootTimeout:          opts.timeout,
 			TCPMode:              opts.tcpMode,
+			PVG:                  opts.pvg,
 			ShutdownGrace:        opts.shutdownGrace,
 			PowerHold:            opts.powerHold,
 			ProbeRecovery:        opts.probeRecovery,

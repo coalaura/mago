@@ -38,6 +38,7 @@ pub(super) struct Platform {
     requested_version: u32,
     fifo_requested: bool,
     efi: EfiDisplay,
+    pub(super) pvg: Option<super::pvg::Display>,
     pub gfx_accesses: u64,
     pub surface_accesses: u64,
     pub aes: Engine,
@@ -145,7 +146,49 @@ impl Vp {
             return Ok(());
         }
 
-        dev.platform.access(pa, bytes, load)?;
+        if matches!(pa & !0xffff, GFX | IOSFC)
+            && let Some(display) = &mut dev.platform.pvg
+        {
+            ensure!(handles(pa, bytes.len()), "invalid PVG MMIO width");
+            let gfx = pa & !0xffff == GFX;
+            let off = pa & 0xffff;
+            if gfx {
+                dev.platform.gfx_accesses += 1;
+            } else {
+                dev.platform.surface_accesses += 1;
+            }
+            let mut word = [0u8; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            let value = u64::from_le_bytes(word);
+            if !load {
+                if gfx && off == 0x1034 {
+                    dev.platform.requested_version = value as u32;
+                }
+                if gfx && off == 0x1000 && value != 0 {
+                    dev.platform.fifo_requested = true;
+                }
+                if !gfx && (0x1000..=0x1020).contains(&off) && off % 8 == 0 {
+                    dev.platform.surface[((off - 0x1000) / 8) as usize] = value;
+                }
+            }
+            display.access(gfx, off, bytes, load, &mut self.cache)?;
+            if dev.platform.gfx_accesses + dev.platform.surface_accesses <= 32 {
+                eprintln!(
+                    "VMApple | PVG MMIO gfx={gfx} offset={off:#x} read={load} negotiated={}",
+                    display.negotiated
+                );
+            }
+            // Mirror EFI writes so validated early scanout remains available
+            // until the paravirtual display owns the console.
+            if gfx && !load && (0x1200..=0x1234).contains(&off) {
+                dev.platform
+                    .efi
+                    .access(off as usize, bytes.len(), Some(value));
+            }
+            self.frame.exclusive_size = 0;
+        } else {
+            dev.platform.access(pa, bytes, load)?;
+        }
         if !load
             && pa & !0xffff == GFX
             && (0x1200..=0x1234).contains(&(pa & 0xffff))
@@ -168,9 +211,13 @@ impl Vp {
 
 impl Platform {
     pub(super) fn report_display(&self) {
+        if let Some(display) = &self.pvg {
+            display.report();
+        }
         eprintln!(
-            "VMApple | PVG requested={} negotiated=0 fifo_requested={} iosurface_ring={} efi_writes={}",
+            "VMApple | PVG requested={} negotiated={} fifo_requested={} iosurface_ring={} efi_writes={}",
             self.requested_version,
+            self.pvg.as_ref().map_or(0, |p| p.negotiated),
             self.fifo_requested,
             self.surface[0] != 0 && self.surface[1] != 0 && self.surface[2] != 0,
             self.efi.writes

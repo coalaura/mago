@@ -1,0 +1,492 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -214,6 +214,17 @@
+ ]
+
+ [[package]]
++name = "ash-window"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "52bca67b61cb81e5553babde81b8211f713cb6db79766f80168f3e5f40ea6c82"
++dependencies = [
++ "ash",
++ "raw-window-handle",
++ "raw-window-metal",
++]
++
++[[package]]
+ name = "async-channel"
+ version = "2.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -392,6 +403,12 @@
+ ]
+
+ [[package]]
++name = "block"
++version = "0.1.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
++
++[[package]]
+ name = "block-buffer"
+ version = "0.10.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -941,6 +958,36 @@
+ ]
+
+ [[package]]
++name = "cocoa"
++version = "0.25.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f6140449f97a6e97f9511815c5632d84c8aacf8ac271ad77c559218161a1373c"
++dependencies = [
++ "bitflags 1.3.2",
++ "block",
++ "cocoa-foundation",
++ "core-foundation 0.9.4",
++ "core-graphics",
++ "foreign-types 0.5.0",
++ "libc",
++ "objc",
++]
++
++[[package]]
++name = "cocoa-foundation"
++version = "0.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8c6234cbb2e4c785b456c0644748b1ac416dd045799740356f8363dfe00c93f7"
++dependencies = [
++ "bitflags 1.3.2",
++ "block",
++ "core-foundation 0.9.4",
++ "core-graphics-types 0.1.3",
++ "libc",
++ "objc",
++]
++
++[[package]]
+ name = "colorchoice"
+ version = "1.0.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1040,12 +1087,57 @@
+ ]
+
+ [[package]]
++name = "core-foundation"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
++[[package]]
+ name = "core-foundation-sys"
+ version = "0.8.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+ [[package]]
++name = "core-graphics"
++version = "0.23.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c07782be35f9e1140080c6b96f0d44b739e2278479f64e02fdab4e32dfd8b081"
++dependencies = [
++ "bitflags 1.3.2",
++ "core-foundation 0.9.4",
++ "core-graphics-types 0.1.3",
++ "foreign-types 0.5.0",
++ "libc",
++]
++
++[[package]]
++name = "core-graphics-types"
++version = "0.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "45390e6114f68f718cc7a830514a96f903cccd70d02a8f6d9f643ac4ba45afaf"
++dependencies = [
++ "bitflags 1.3.2",
++ "core-foundation 0.9.4",
++ "libc",
++]
++
++[[package]]
++name = "core-graphics-types"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3d44a101f213f6c4cdc1853d4b78aef6db6bdfa3468798cc1d9912f4735013eb"
++dependencies = [
++ "bitflags 2.13.2",
++ "core-foundation 0.10.1",
++ "libc",
++]
++
++[[package]]
+ name = "corim"
+ version = "0.1.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1597,7 +1689,7 @@
+  "libc",
+  "option-ext",
+  "redox_users",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+
+ [[package]]
+@@ -2619,7 +2711,28 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+ dependencies = [
+- "foreign-types-shared",
++ "foreign-types-shared 0.1.1",
++]
++
++[[package]]
++name = "foreign-types"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d737d9aa519fb7b749cbc3b962edcf310a8dd1f4b67c91c4f83975dbdd17d965"
++dependencies = [
++ "foreign-types-macros",
++ "foreign-types-shared 0.3.1",
++]
++
++[[package]]
++name = "foreign-types-macros"
++version = "0.2.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.4",
+ ]
+
+ [[package]]
+@@ -2629,6 +2742,12 @@
+ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+
+ [[package]]
++name = "foreign-types-shared"
++version = "0.3.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
++
++[[package]]
+ name = "framebuffer"
+ version = "0.0.0"
+ dependencies = [
+@@ -4842,6 +4961,7 @@
+  "minifb",
+  "pal_async",
+  "png",
++ "reims-vgpu 0.1.0-pvg",
+  "serial_core",
+  "serial_pl011",
+  "sparse_mmap",
+@@ -4865,7 +4985,7 @@
+  "mesh",
+  "pci_core",
+  "pci_resources",
+- "reims-vgpu",
++ "reims-vgpu 0.1.0",
+  "reims-vgpu-graphics",
+  "sparse_mmap",
+  "vm_resource",
+@@ -4901,6 +5021,15 @@
+ ]
+
+ [[package]]
++name = "malloc_buf"
++version = "0.0.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
++dependencies = [
++ "libc",
++]
++
++[[package]]
+ name = "mana_driver"
+ version = "0.0.0"
+ dependencies = [
+@@ -5218,6 +5347,29 @@
+ ]
+
+ [[package]]
++name = "metal"
++version = "0.33.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c7047791b5bc903b8cd963014b355f71dc9864a9a0b727057676c1dcae5cbc15"
++dependencies = [
++ "bitflags 2.13.2",
++ "block",
++ "core-graphics-types 0.2.0",
++ "foreign-types 0.5.0",
++ "log",
++ "objc",
++ "paste",
++]
++
++[[package]]
++name = "metal2vulkan"
++version = "0.1.0"
++dependencies = [
++ "spirv",
++ "wait-timeout",
++]
++
++[[package]]
+ name = "metal2vulkan"
+ version = "0.2.0"
+ dependencies = [
+@@ -5240,7 +5392,7 @@
+ dependencies = [
+  "ash",
+  "libc",
+- "metal2vulkan",
++ "metal2vulkan 0.2.0",
+  "sha2 0.11.0",
+  "windows-sys 0.61.2",
+ ]
+@@ -5903,6 +6055,15 @@
+ ]
+
+ [[package]]
++name = "objc"
++version = "0.2.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "915b1b472bc21c53464d6c8461c9d3af805ba1ef837e1cac254428f4a77177b1"
++dependencies = [
++ "malloc_buf",
++]
++
++[[package]]
+ name = "objc2"
+ version = "0.6.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -6227,7 +6388,7 @@
+ dependencies = [
+  "bitflags 2.13.2",
+  "cfg-if",
+- "foreign-types",
++ "foreign-types 0.3.2",
+  "libc",
+  "openssl-macros",
+  "openssl-sys",
+@@ -7894,6 +8055,18 @@
+ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+ [[package]]
++name = "raw-window-metal"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "76e8caa82e31bb98fee12fa8f051c94a6aa36b07cddb03f0d4fc558988360ff1"
++dependencies = [
++ "cocoa",
++ "core-graphics",
++ "objc",
++ "raw-window-handle",
++]
++
++[[package]]
+ name = "rayon"
+ version = "1.11.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -7964,6 +8137,34 @@
+
+ [[package]]
+ name = "reims-vgpu"
++version = "0.1.0-pvg"
++dependencies = [
++ "ash",
++ "ash-window",
++ "block",
++ "cc",
++ "core-graphics-types 0.2.0",
++ "foreign-types 0.5.0",
++ "libc",
++ "metal",
++ "metal2vulkan 0.1.0",
++ "objc",
++ "once_cell",
++ "parking_lot",
++ "raw-window-handle",
++ "reims-vgpu-config",
++ "reims-vgpu-core",
++ "reims-vgpu-memory",
++ "reims-vgpu-observe",
++ "reims-vgpu-paging",
++ "reims-vgpu-protocol",
++ "reims-vgpu-testkit",
++ "reims-vgpu-vulkan 0.1.0-pvg",
++ "reims-vgpu-wire",
++]
++
++[[package]]
++name = "reims-vgpu"
+ version = "0.1.0"
+ dependencies = [
+  "log",
+@@ -7971,7 +8172,7 @@
+  "parking_lot",
+  "reims-vgpu-graphics",
+  "reims-vgpu-video",
+- "reims-vgpu-vulkan",
++ "reims-vgpu-vulkan 0.1.0",
+  "reims-vgpu-window",
+  "sha2 0.10.9",
+  "windows-sys 0.61.2",
+@@ -7979,6 +8180,18 @@
+ ]
+
+ [[package]]
++name = "reims-vgpu-config"
++version = "0.1.0"
++
++[[package]]
++name = "reims-vgpu-core"
++version = "0.1.0"
++dependencies = [
++ "reims-vgpu-protocol",
++ "reims-vgpu-testkit",
++]
++
++[[package]]
+ name = "reims-vgpu-graphics"
+ version = "0.1.0"
+ dependencies = [
+@@ -7990,6 +8203,45 @@
+ ]
+
+ [[package]]
++name = "reims-vgpu-memory"
++version = "0.1.0"
++dependencies = [
++ "reims-vgpu-observe",
++ "reims-vgpu-paging",
++ "reims-vgpu-protocol",
++]
++
++[[package]]
++name = "reims-vgpu-observe"
++version = "0.1.0"
++dependencies = [
++ "reims-vgpu-config",
++]
++
++[[package]]
++name = "reims-vgpu-paging"
++version = "0.1.0"
++dependencies = [
++ "reims-vgpu-wire",
++]
++
++[[package]]
++name = "reims-vgpu-protocol"
++version = "0.1.0"
++dependencies = [
++ "reims-vgpu-observe",
++ "reims-vgpu-paging",
++ "reims-vgpu-wire",
++]
++
++[[package]]
++name = "reims-vgpu-testkit"
++version = "0.1.0"
++dependencies = [
++ "serde_json",
++]
++
++[[package]]
+ name = "reims-vgpu-video"
+ version = "0.1.0"
+ dependencies = [
+@@ -8001,13 +8253,23 @@
+
+ [[package]]
+ name = "reims-vgpu-vulkan"
++version = "0.1.0-pvg"
++dependencies = [
++ "ash",
++ "reims-vgpu-config",
++ "reims-vgpu-core",
++ "reims-vgpu-observe",
++]
++
++[[package]]
++name = "reims-vgpu-vulkan"
+ version = "0.1.0"
+ dependencies = [
+  "ash",
+  "libc",
+  "log",
+  "mach2",
+- "metal2vulkan",
++ "metal2vulkan 0.2.0",
+  "metal2vulkan-runtime",
+  "objc2",
+  "objc2-foundation",
+@@ -8033,12 +8295,19 @@
+  "objc2-foundation",
+  "objc2-metal",
+  "objc2-quartz-core",
+- "reims-vgpu-vulkan",
++ "reims-vgpu-vulkan 0.1.0",
+  "sdl3-sys",
+  "windows-sys 0.61.2",
+ ]
+
+ [[package]]
++name = "reims-vgpu-wire"
++version = "0.1.0"
++dependencies = [
++ "reims-vgpu-testkit",
++]
++
++[[package]]
+ name = "resolv-conf"
+ version = "0.7.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -8414,7 +8683,7 @@
+ checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+ dependencies = [
+  "bitflags 2.13.2",
+- "core-foundation",
++ "core-foundation 0.9.4",
+  "core-foundation-sys",
+  "libc",
+  "security-framework-sys",
+@@ -8964,6 +9233,15 @@
+ ]
+
+ [[package]]
++name = "spirv"
++version = "0.4.0+sdk-1.4.341.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
++dependencies = [
++ "bitflags 2.13.2",
++]
++
++[[package]]
+ name = "spki"
+ version = "0.8.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -12403,6 +12681,15 @@
+ ]
+
+ [[package]]
++name = "wait-timeout"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
++dependencies = [
++ "libc",
++]
++
++[[package]]
+ name = "walkdir"
+ version = "2.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"

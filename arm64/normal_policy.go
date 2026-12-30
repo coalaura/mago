@@ -159,7 +159,7 @@ func (n *bootNetwork) observe(line []byte) {
 		)
 
 		_, err := fmt.Sscanf(string(line), "VMApple | TCP path mode=%s guest_csum=%t unscaled_syn=%d SYNACK_hints=%d readback_bad=%d zero_window=%d invalid_tx=%d tcp443_payload_tx/rx=%d/%d", &mode, &negotiated, &unscaled, &hints, &a, &zero, &badTX, &b, &c)
-		if err == nil && (mode == "Compat" || mode == "Standard" || mode == "Software" || mode == "Wire") {
+		if err == nil && (mode == "Compat" || mode == "Standard" || mode == "Software" || mode == "Wire" || mode == "Minimal") {
 			n.mode = mode
 			n.guestChecksum = negotiated
 			n.unscaled = unscaled

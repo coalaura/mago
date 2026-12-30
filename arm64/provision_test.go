@@ -393,3 +393,62 @@ func TestGuestSessionReport(t *testing.T) {
 		}
 	}
 }
+
+func TestTrialSectorView(t *testing.T) {
+	var p trialISC
+
+	disk := bytes.NewReader(make([]byte, 2048))
+	part := bootPartition{"iSC", 512, 1536}
+	io.WriteString(&p, "MAGOiSC1")
+	p.Write([]byte{1, 0, 0, 0, 0, 0, 0, 0})
+	p.Write([]byte{0, 2, 0, 0, 0, 0, 0, 0})
+
+	if p.view(disk, part) != nil {
+		t.Fatal("truncated")
+	}
+
+	p.Write(bytes.Repeat([]byte{7}, 512))
+
+	v := p.view(disk, part)
+	if v == nil {
+		t.Fatal("missing overlay")
+	}
+
+	buf := make([]byte, 514)
+	n, err := v.ReadAt(buf, 511)
+
+	if err != nil || n != 514 || buf[0] != 0 || buf[513] != 0 || !bytes.Equal(buf[1:513], p.data[24:]) {
+		t.Fatal("edge read", n, err)
+	}
+
+	p.data[17] = 6
+
+	if p.view(disk, part) != nil {
+		t.Fatal("outside iSC")
+	}
+
+	p.data[17] = 2
+	p.data[16] = 1
+
+	if p.view(disk, part) != nil {
+		t.Fatal("unaligned")
+	}
+}
+
+func TestProbeReports(t *testing.T) {
+	var b bootEvidence
+
+	io.WriteString(&b, "VMApple | UCRT endpoint dns_questions=7 tls_name_hints=3\nVMApple | TCP probes minimal_syn=5 client_hello=2 server_hello=1 alert=0\nVMApple | WindowServer events pthread_kill=1 kill=2 terminate=0 payload=1 reaped_abrt=3\nVMApple | PVG drains=56 gfx_irq=29 iosfc_irq=3 painted=4 failed=0\nVMApple | framebuffer summary pngs=6 gfx_accesses=6 iosurface_accesses=2 display_backend=PVG pvg_painted=4\n")
+
+	var out bytes.Buffer
+
+	b.report(nil, &out)
+
+	expected := []string{"dns_questions=7 tls_name_hints=3", "client_hello=2 server_hello=1", "reaped_abrt=3", "gfx_irq=29", "backend=PVG pngs=6 pvg_painted=4"}
+
+	for _, want := range expected {
+		if !strings.Contains(out.String(), want) {
+			t.Fatal(out.String())
+		}
+	}
+}

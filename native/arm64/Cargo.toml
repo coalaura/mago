@@ -4,6 +4,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pvg = { package = "reims-vgpu", path = "../../../pvg/crates/reims-vgpu", default-features = false, features = ["backend-vulkan"] }
 aarch64defs.workspace = true
 aarch64emu.workspace = true
 aes = "0.8.4"

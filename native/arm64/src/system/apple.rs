@@ -8,6 +8,7 @@ mod input;
 mod net;
 mod pci;
 pub(super) mod platform;
+mod pvg;
 mod queue;
 mod usb;
 mod xnu;
@@ -305,15 +306,16 @@ impl Devices {
     }
 
     pub(super) fn finish_diagnostics(&mut self, ram: &GuestMemory) {
+        self.platform.report_display();
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, true);
-            self.platform.report_display();
             eprintln!(
-                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_backend={} pvg_channels=0",
+                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_backend={} pvg_painted={}",
                 capture.count(),
                 self.platform.gfx_accesses,
                 self.platform.surface_accesses,
-                capture.backend()
+                capture.backend(),
+                self.platform.pvg.as_ref().map_or(0, |p| p.scans)
             );
         }
         if self.shutdown_requested() {
@@ -431,6 +433,11 @@ impl Devices {
             false
         };
 
+        let transition = if let Some(display) = &mut self.platform.pvg {
+            display.service(cache, dist, self.capture.as_mut())? || transition
+        } else {
+            transition
+        };
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, false);
         }

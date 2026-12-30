@@ -1,12 +1,15 @@
 // The Go supervisor re-execs itself for every boot. OpenVMM terminates
 // that process on power-off or reset, leaving the supervisor in control.
+#[cfg(not(mago_arm64_only))]
 extern crate openvmm_hypervisors as _;
+#[cfg(not(mago_arm64_only))]
 extern crate openvmm_resources as _;
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process;
 
+#[cfg(not(mago_arm64_only))]
 crypto::ensure_single_backend!();
 
 #[allow(unsafe_code)]
@@ -18,7 +21,13 @@ pub extern "C" fn mago_openvmm() {
         run_arm64(args);
     }
 
-    openvmm_entry::openvmm_main()
+    #[cfg(not(mago_arm64_only))]
+    openvmm_entry::openvmm_main();
+    #[cfg(mago_arm64_only)]
+    {
+        eprintln!("This build supports only ARM64 guests");
+        process::exit(2)
+    }
 }
 
 fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {

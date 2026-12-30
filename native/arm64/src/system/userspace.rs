@@ -11,6 +11,9 @@ const MAX_PENDING: usize = 16;
 const MAX_RECENT_CALLS: usize = 24;
 const MAX_STACK_ENTRIES: u64 = 256;
 const MAX_STARTUP_ENTRY_BYTES: usize = 256;
+const SYS_KILL: i32 = 37;
+const SYS_PTHREAD_KILL: i32 = 328;
+const SYS_OS_FAULT_WITH_PAYLOAD: i32 = 529;
 const SYS_EXIT: i32 = 1;
 const SYS_WAIT4: i32 = 7;
 const SYS_WAIT4_NOCANCEL: i32 = 400;
@@ -210,6 +213,9 @@ pub(super) struct UserspaceTrace {
     connects: u64,
     window_pids: BTreeSet<u32>,
     window_reaped: u64,
+    window_requests: [u64; 4],
+    window_sigabrt: u64,
+    window_stderr: u64,
     window_signaled: u64,
     socket_errors: [u64; 5],
     reboots: u64,
@@ -260,6 +266,61 @@ impl UserspaceTrace {
         self.dit_writes += 1;
     }
 
+    fn window_event(&mut self, f: &Frame, ram: &GuestMemory, live: &Mmu, selector: i32) {
+        let own = self.current_space.startup_hint() == "WindowServer";
+        let targeted = matches!(selector, SYS_KILL | SYS_TERMINATE_WITH_PAYLOAD);
+        let target = if targeted {
+            f.x[0] as u32
+        } else {
+            self.current_space.pid.unwrap_or(0)
+        };
+        if (targeted && !self.window_pids.contains(&target)) || (!targeted && !own) {
+            return;
+        }
+        let mmu = diagnostic_mmu(live);
+        let (kind, signal, namespace, code, reason) = match selector {
+            4 | 397 => {
+                // Only classify a small stderr prefix. Never copy guest text into logs.
+                if f.x[0] == 2 && self.window_stderr < 32 {
+                    if let Some(tag) = window_category(ram, &mmu, f.x[1], f.x[2]) {
+                        self.window_stderr += 1;
+                        eprintln!("VMApple | WindowServer stderr pid_hint={target} category={tag}");
+                    }
+                }
+                return;
+            }
+            SYS_KILL | SYS_PTHREAD_KILL if (1..=31).contains(&f.x[1]) => {
+                (if selector == SYS_KILL { 1 } else { 0 }, f.x[1], 0, 0, 0)
+            }
+            SYS_TERMINATE_WITH_PAYLOAD => (2, 0, f.x[1] as u32, f.x[2], f.x[5]),
+            SYS_ABORT_WITH_PAYLOAD | SYS_OS_FAULT_WITH_PAYLOAD => {
+                (3, 0, f.x[0] as u32, f.x[1], f.x[4])
+            }
+            _ => return,
+        };
+        self.window_requests[kind] += 1;
+        if self.window_requests.iter().sum::<u64>() > 64 {
+            return;
+        }
+        let tag = window_category(ram, &mmu, reason, 160).unwrap_or("unknown");
+        let sender = self.current_space.startup_hint();
+        let pcs = window_stack(f, ram, &mmu);
+        eprintln!(
+            "VMApple | WindowServer request pid_hint={target} sender={sender} syscall={selector} signal={signal} namespace={namespace} code={code:#x} category={tag} pc={:#x} return_pc_hints={pcs:x?}",
+            f.pc
+        );
+    }
+
+    fn retire_window(&mut self, pid: u32) {
+        self.window_pids.remove(&pid);
+        self.roots.retain(|_, s| s.pid != Some(pid));
+        self.root_order.retain(|r| self.roots.contains_key(r));
+        self.pending.retain(|p| p.trap.space.pid != Some(pid));
+        if self.current_space.pid == Some(pid) {
+            self.current_root = None;
+        }
+    }
+
     pub fn record_svc(&mut self, frame: &Frame, ram: &GuestMemory, live: &Mmu) {
         self.svc_calls += 1;
         if self.recent_calls.len() == MAX_RECENT_CALLS {
@@ -267,6 +328,18 @@ impl UserspaceTrace {
         }
 
         let selector = frame.x[16] as i32;
+        if matches!(
+            selector,
+            SYS_KILL
+                | SYS_PTHREAD_KILL
+                | SYS_TERMINATE_WITH_PAYLOAD
+                | SYS_ABORT_WITH_PAYLOAD
+                | SYS_OS_FAULT_WITH_PAYLOAD
+                | 4
+                | 397
+        ) {
+            self.window_event(frame, ram, live, selector);
+        }
         let mut trap = Trap {
             space: self.current_space,
             pc: frame.pc,
@@ -431,6 +504,14 @@ impl UserspaceTrace {
 
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
+        eprintln!(
+            "VMApple | WindowServer events pthread_kill={} kill={} terminate={} payload={} reaped_abrt={}",
+            self.window_requests[0],
+            self.window_requests[1],
+            self.window_requests[2],
+            self.window_requests[3],
+            self.window_sigabrt
+        );
         eprintln!(
             "VMApple | WindowServer spaces={} exit_requests={} abort_requests={}",
             self.window_starts, self.window_exits, self.window_aborts
@@ -621,7 +702,8 @@ impl UserspaceTrace {
                             let signal = status & 127;
                             // Stop and continue notifications do not reap the child.
                             if signal != 127 {
-                                self.window_pids.remove(&pid);
+                                self.retire_window(pid);
+                                self.window_sigabrt += u64::from(signal == 6);
                                 self.window_reaped += 1;
                                 self.window_signaled += u64::from(signal != 0);
                                 if self.window_reaped <= MAX_DETAIL_LINES as u64 {
@@ -632,7 +714,7 @@ impl UserspaceTrace {
                                 }
                             }
                         } else if addr == 0 {
-                            self.window_pids.remove(&pid);
+                            self.retire_window(pid);
                         }
                     }
                 }
@@ -689,6 +771,61 @@ fn trap_name(selector: i32) -> &'static str {
         SYS_ABORT_WITH_PAYLOAD => "abort_with_payload",
         _ => "unknown",
     }
+}
+
+fn window_category(ram: &GuestMemory, mmu: &Mmu, addr: u64, n: u64) -> Option<&'static str> {
+    if addr == 0 || n == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 160];
+    let b = &mut buf[..n.min(160) as usize];
+    read_ram(ram, mmu, addr, b)?;
+    b.make_ascii_lowercase();
+    let b = b.split(|&v| v == 0).next()?;
+    [
+        "iosurface",
+        "iomobileframebuffer",
+        "framebuffer",
+        "metal",
+        "gpu",
+        "display",
+        "watchdog",
+        "timeout",
+        "assert",
+        "sandbox",
+        "dyld",
+    ]
+    .into_iter()
+    .find(|tag| b.windows(tag.len()).any(|s| s == tag.as_bytes()))
+}
+
+// Frame-pointer hints only. Mask high address tags. Stop on non-forward,
+// misaligned, unreadable or distant frames and never dump the stack itself.
+fn window_stack(f: &Frame, ram: &GuestMemory, mmu: &Mmu) -> Vec<u64> {
+    let mut out = Vec::with_capacity(8);
+    let mut fp = f.x[29];
+    let mut lr = f.x[30];
+    for _ in 0..8 {
+        let pc = lr & 0x0000_ffff_ffff_ffff;
+        if pc >= 0x4000 && pc % 4 == 0 {
+            out.push(pc)
+        }
+        if fp == 0 || fp % 16 != 0 {
+            break;
+        }
+        let mut pair = [0; 16];
+        if read_ram(ram, mmu, fp, &mut pair).is_none() {
+            break;
+        }
+        let next = u64::from_le_bytes(pair[..8].try_into().unwrap());
+        lr = u64::from_le_bytes(pair[8..].try_into().unwrap());
+        fp = if next > fp && next - fp <= 1024 * 1024 {
+            next
+        } else {
+            0
+        };
+    }
+    out
 }
 
 fn diagnostic_mmu(live: &Mmu) -> Mmu {
@@ -1027,6 +1164,36 @@ mod tests {
         }
         assert_eq!((t.window_reaped, t.window_signaled), (1, 1));
         assert!(t.window_pids.is_empty());
+    }
+
+    #[test]
+    fn window_faults_are_targeted_and_bounded() {
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mmu = Mmu::default();
+        let mut f = Frame::default();
+        let mut t = UserspaceTrace::default();
+        t.enter(&ram, &mmu, &f, 0);
+        f.x[16] = SYS_PTHREAD_KILL as u64;
+        f.x[1] = 6;
+        t.record_svc(&f, &ram, &mmu);
+        assert_eq!(t.window_requests, [0; 4]);
+        t.current_space.startup_image = Some("WindowServer");
+        f.x[29] = BASE;
+        f.x[30] = 0xffff000100010000;
+        ram.write_plain(0, &BASE).unwrap();
+        ram.write_plain(8, &0x100020000u64).unwrap();
+        assert_eq!(window_stack(&f, &ram, &mmu), [0x100010000, 0x100020000]);
+        t.record_svc(&f, &ram, &mmu);
+        t.window_pids.insert(5);
+        f.x[16] = SYS_KILL as u64;
+        f.x[0] = 5;
+        t.record_svc(&f, &ram, &mmu);
+        t.retire_window(5);
+        t.record_svc(&f, &ram, &mmu);
+        assert_eq!(t.window_requests, [1, 1, 0, 0]);
+        ram.write_at(0, b"IOSurface failure\0GPU").unwrap();
+        assert_eq!(window_category(&ram, &mmu, BASE, 200), Some("iosurface"));
+        assert_eq!(window_category(&ram, &mmu, u64::MAX, 200), None);
     }
 
     #[test]

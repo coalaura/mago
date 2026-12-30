@@ -438,7 +438,7 @@ func TestARM64BootCLI(t *testing.T) {
 func TestProvisioningModes(t *testing.T) {
 	boot := "--boot install-0011223344556677 "
 
-	valid := []string{"--diagnose-provisioning --runtime-log sample", boot + "--diagnose-provisioning --runtime-log sample --restore-log install", boot + "--provision-session --tcp-mode compat --shutdown-grace 60s --verify-provisioning", boot + "--network --tcp-mode standard", boot + "--probe-recovery --network --tcp-mode wire --power-hold 1s", boot + "--network --tcp-mode software", boot + "--provision-session --tcp-mode wire", "--diagnose-provisioning --restore-log sample", boot + "--diagnose-provisioning", boot + "--diagnose-provisioning --restore-log sample", boot + "--provision-session --boot-timeout 45m --capture-dir frames", boot + "--resume-macos --network --watch --input"}
+	valid := []string{"--diagnose-provisioning --runtime-log sample", boot + "--diagnose-provisioning --runtime-log sample --restore-log install", boot + "--provision-session --tcp-mode compat --shutdown-grace 60s --verify-provisioning", boot + "--network --tcp-mode standard", boot + "--probe-recovery --network --tcp-mode wire --power-hold 1s", boot + "--network --tcp-mode software", boot + "--probe-recovery --network --pvg --tcp-mode minimal", boot + "--provision-session --tcp-mode wire", "--diagnose-provisioning --restore-log sample", boot + "--diagnose-provisioning", boot + "--diagnose-provisioning --restore-log sample", boot + "--provision-session --boot-timeout 45m --capture-dir frames", boot + "--resume-macos --network --watch --input"}
 
 	for _, args := range valid {
 		called := false

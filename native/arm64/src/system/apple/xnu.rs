@@ -670,7 +670,7 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
     let capture = std::env::var_os("MAGO_ARM64_CAPTURE").filter(|p| !p.is_empty());
     let mut attempt = 0;
 
-    restart_disks(|retry_without_writes| {
+    let result = restart_disks(|retry_without_writes| {
         ensure!(!stop.load(Ordering::Acquire), "boot cancelled before reset");
 
         attempt += 1;
@@ -732,6 +732,9 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
             );
         }
         let ram = dev.memory(&bytes)?;
+        if std::env::var("MAGO_ARM64_PVG").as_deref() == Ok("true") {
+            dev.platform.pvg = Some(super::pvg::Display::new(dev.board, &ram)?);
+        }
         super::super::boot(
             ram,
             Boot {
@@ -742,7 +745,33 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
             },
         )?;
         Ok(())
-    })
+    });
+    if let Some(disks) = trial
+        && std::env::var("MAGO_ARM64_PROBE_ISC").as_deref() == Ok("1")
+    {
+        use std::io::IsTerminal;
+        let ranges = std::env::var("MAGO_ARM64_BOOT_RANGES").unwrap_or_default();
+        let mut isc = ranges
+            .split(',')
+            .filter_map(parse_boot_range)
+            .filter(|r| r.name == "iSC");
+        if let Some(r) = isc.next()
+            && isc.next().is_none()
+            && !std::io::stdout().is_terminal()
+        {
+            if disks[0]
+                .send_isc(
+                    r.start,
+                    r.end,
+                    std::io::BufWriter::new(std::io::stdout().lock()),
+                )
+                .is_err()
+            {
+                eprintln!("VMApple | trial iSC transfer unavailable");
+            }
+        }
+    }
+    result
 }
 
 fn parse_boot_range(partition: &str) -> Option<BootRange> {

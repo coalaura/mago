@@ -184,6 +184,7 @@ pub(super) struct Capture {
     attempt: usize,
     video: Option<Video>,
     efi: Option<Video>,
+    presented: Option<(Video, Vec<u8>)>,
     pages: Vec<u64>,
     pe_marker: Option<u64>,
     next_refresh: Instant,
@@ -206,6 +207,7 @@ impl Capture {
             attempt,
             video: None,
             efi: None,
+            presented: None,
             pages: Vec::new(),
             pe_marker: None,
             next_refresh: Instant::now(),
@@ -304,7 +306,34 @@ impl Capture {
         }
     }
 
+    pub(super) fn present(&mut self, width: usize, height: usize, bgra: Vec<u8>) {
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || width * height * 4 != bgra.len()
+            || bgra.len() > MAX_FRAME_BYTES
+        {
+            return;
+        }
+        let video = Video {
+            width,
+            height,
+            stride: width * 4,
+            depth: 32,
+            offset: 0,
+        };
+        if self.presented.as_ref().map(|(v, _)| *v) != Some(video) {
+            self.next = Instant::now();
+            eprintln!("VMApple | framebuffer source=PVG {width}x{height}");
+        }
+        self.presented = Some((video, bgra));
+    }
+
     pub fn backend(&self) -> &'static str {
+        if self.presented.is_some() {
+            return "PVG";
+        }
         if self.efi.is_some() {
             return "EFI";
         }
@@ -472,7 +501,13 @@ impl Capture {
     }
 
     pub fn sample(&mut self, ram: &GuestMemory, final_frame: bool) {
-        let Some(video) = self.efi.or(self.video) else {
+        let Some(video) = self
+            .presented
+            .as_ref()
+            .map(|(v, _)| *v)
+            .or(self.efi)
+            .or(self.video)
+        else {
             return;
         };
         let now = Instant::now();
@@ -496,14 +531,22 @@ impl Capture {
             self.next_preview =
                 now + Duration::from_millis(if self.input.is_some() { 80 } else { 200 });
         }
-        let rgb = match video.image(ram, if self.efi.is_some() { &[] } else { &self.pages }) {
-            Ok(rgb) => rgb,
-            Err(err) => {
-                self.failed = true;
-                self.watch = false;
-                self.preview = None;
-                eprintln!("VMApple | boot framebuffer read failed: {err:#}");
-                return;
+        let rgb = if let Some((_, bgra)) = &self.presented {
+            let mut rgb = Vec::with_capacity(video.width * video.height * 3);
+            for p in bgra.chunks_exact(4) {
+                rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+            }
+            rgb
+        } else {
+            match video.image(ram, if self.efi.is_some() { &[] } else { &self.pages }) {
+                Ok(rgb) => rgb,
+                Err(err) => {
+                    self.failed = true;
+                    self.watch = false;
+                    self.preview = None;
+                    eprintln!("VMApple | boot framebuffer read failed: {err:#}");
+                    return;
+                }
             }
         };
         if show {
@@ -875,6 +918,17 @@ mod tests {
         assert!(Video::parse(board, &args).is_none());
         args[72..80].fill(255);
         assert!(Video::parse(board, &args).is_none());
+    }
+
+    #[test]
+    fn scanout_requires_a_complete_bgra_image() {
+        let mut c = Capture::new(PathBuf::new(), 1);
+        c.present(2, 1, vec![0; 7]);
+        assert_eq!(c.backend(), "unavailable");
+        c.present(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+        c.present(usize::MAX, 1, vec![]);
+        assert_eq!(c.backend(), "PVG");
+        assert_eq!(c.presented.unwrap().1, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
     #[test]
