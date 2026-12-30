@@ -572,10 +572,10 @@ func removeRecoveryCommand(bank []byte) error {
 }
 
 // Used only for explicit normal startup requests. Clear a restore-time
-// recovery request only for a complete group with a normal policy entry.
+// recovery request only for a complete group with a nonempty normal policy file.
 // This does not write iSC or authenticate a policy. iBoot does the latter.
 func selectProvisionedMacOS(dir string, expected bankInfo, state bootGroup) error {
-	if !state.matches() || !state.normal || volumeGroup(expected.volume) == "" {
+	if !state.matches() || !state.normal || !state.normalFile || volumeGroup(expected.volume) == "" {
 		return errors.New("no matching provisioned startup group")
 	}
 

@@ -319,3 +319,77 @@ func TestProvisionLogsAreIndependent(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestUCRTRetryIsolation(t *testing.T) {
+	var out bytes.Buffer
+
+	trace := provisioningTrace{warnings: &out}
+
+	exchange := func(headers string) {
+		t.Helper()
+		io.WriteString(&trace, ucrtURL+"\n----------REQUEST END----------\n---------RESPONSE START---------\n"+headers+"\n----------RESPONSE END----------\n")
+		trace.summary(&out)
+	}
+
+	exchange("HTTP Status Code: 400\nContent-Length: 0\nX-Apple-Error-Id: PRIVATE")
+
+	if trace.latestOutcome != "bad_request_empty" || !trace.latestAppleError || strings.Contains(out.String(), "PRIVATE") {
+		t.Fatal(out.String())
+	}
+
+	exchange("HTTP Status Code: 429\nRetry-After: PRIVATE")
+
+	if trace.latestOutcome != "rate_limited" || trace.latestAppleError || !trace.latestRetry || strings.Contains(out.String(), "PRIVATE") {
+		t.Fatal(out.String())
+	}
+
+	exchange("HTTP Status Code: 200")
+
+	if trace.latestOutcome != "http_success_unverified" || trace.latestRetry {
+		t.Fatal(out.String())
+	}
+
+	io.WriteString(&trace, ucrtURL+"\n")
+
+	if trace.ucrtHTTP != 0 || trace.latestOutcome != "awaiting_response" {
+		t.Fatal("stale response")
+	}
+}
+
+func TestGuestSessionReport(t *testing.T) {
+	dir := t.TempDir()
+
+	var b bootEvidence
+
+	io.WriteString(&b, "VMApple | boot attempt=1 trial=true\nVMApple | guest lifecycle window_reaped=5 window_signaled=2 reboot_requests=0\nVMApple | boot attempt=2 trial=true\n")
+
+	if b.diagnostics.lifecycle {
+		t.Fatal("previous boot leaked")
+	}
+
+	io.WriteString(&b, "VMApple | TCP pending repeat_after_reply=7 guest_rst=1 wrong_ack=0 first_reply_ge_1s=2\nVMApple | guest SO_ERROR clear=2 timeout=4 refused=1 reset=0 other=3 (all sockets)\nVMApple | guest lifecycle window_reaped=2 window_signaled=1 reboot_requests=0\nVMApple | PVG requested=62 negotiated=0 fifo_requested=false iosurface_ring=true efi_writes=0\nVMApple | framebuffer summary pngs=5 gfx_accesses=6 iosurface_accesses=2 display_backend=PE_Video pvg_channels=0\nVMApple | framebuffer summary pngs=6 gfx_accesses=6 iosurface_accesses=2 display_backend=PRIVATE pvg_channels=4\nVMApple | host stopped VP during shutdown, guest poweroff unconfirmed, both disks flushed\n")
+
+	opts := Options{ProbeRecovery: true}
+
+	err := opts.saveGuestReport(dir, &b, &provisioningTrace{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if opts.saveGuestReport(dir, &b, nil) == nil {
+		t.Fatal("overwrote prior report")
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "provisioning.txt"))
+	if err != nil || bytes.Contains(data, []byte("PRIVATE")) {
+		t.Fatal(err)
+	}
+
+	markers := []string{"disposable=true", "repeat_after_reply=7", "timeout=4", "window_signaled=1", "PVG requested=62", "backend=PE_Video pngs=5", "guest_off=false host_stop=true flushed=true", "last_outcome=unseen"}
+
+	for _, marker := range markers {
+		if !strings.Contains(string(data), marker) {
+			t.Fatal(marker, string(data))
+		}
+	}
+}

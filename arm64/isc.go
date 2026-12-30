@@ -30,6 +30,8 @@ const (
 
 // bootGroup records directory entries without checking signatures.
 type bootGroup struct {
+	objects                               [len(prebootObjects)]bool
+	iscGroup, iscPolicyDir                bool
 	system, data, active                  int
 	normal, paired                        bool
 	normalFile, pairFiles, systemRecovery bool
@@ -635,6 +637,8 @@ func inspectInventory(disk io.ReaderAt, size int64, group string, w io.Writer, s
 	isc.recoveryGroups = recoveryGroups
 	err = isc.volumes(group, w, true)
 	state.payloads = payloads
+	state.iscGroup = isc.selected.iscGroup
+	state.iscPolicyDir = isc.selected.iscPolicyDir
 	state.normal = isc.selected.normal
 	state.paired = isc.selected.paired
 	state.normalFile = isc.selected.normalFile

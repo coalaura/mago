@@ -179,6 +179,11 @@ func (files *prebootFiles) report(reader *iscReader, dirs iscDirectory, group, l
 
 		if label == "Preboot" && key == group && active != "" && dirs[boot][active] != 0 {
 			reader.selected.active++
+
+			for index, object := range prebootObjects {
+				id := dirs.lookup(dirs[boot][active], object.path)
+				reader.selected.objects[index] = id != 0 && files.inodes[id].size > 0
+			}
 		}
 
 		var hashes []string

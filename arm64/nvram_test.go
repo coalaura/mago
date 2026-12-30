@@ -283,6 +283,12 @@ func TestFreshPolicyGate(t *testing.T) {
 
 	state.normal = true
 
+	if selectProvisionedMacOS(dir, before, state) == nil {
+		t.Fatal("unconfirmed policy size passed startup gate")
+	}
+
+	state.normalFile = true
+
 	err = selectProvisionedMacOS(dir, before, state)
 	if err != nil {
 		t.Fatal(err)

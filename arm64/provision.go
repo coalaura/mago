@@ -97,6 +97,12 @@ func (files *prebootFiles) policies(dirs iscDirectory, group string, recoveryGro
 		}
 
 		policy := dirs[id]["LOCALPOLICY"]
+
+		if name == group {
+			state.iscGroup = true
+			state.iscPolicyDir = policy != 0
+		}
+
 		if policy == 0 {
 			continue
 		}
@@ -168,7 +174,41 @@ func inspectProvisioning(dir string, w io.Writer) (provisionState, error) {
 	fmt.Fprintf(w, "Startup group_matches=%t recovery_command=%t active_preboot_payload=%t system_recovery_payload=%t\n", state.matches(), state.bank.command != "", state.payload("main", "Preboot"), state.payload("recovery", "Recovery"))
 	fmt.Fprintf(w, "iSC normal_entry=%t paired_entry=%t normal_nonempty=%t same_stem_nonempty_pair=%t system_recovery_nonempty=%t (metadata only)\n", state.normal, state.paired, state.normalFile, state.pairFiles, state.systemRecovery)
 
+	state.reportReadiness(w)
+
 	return state, nil
+}
+
+// Report eligibility to *attempt* provisioning independently of firmware
+// acceptance. Missing files and unparsed stream sizes are both inconclusive.
+func (s provisionState) reportReadiness(w io.Writer) {
+	fmt.Fprint(w, "VMApple | active Preboot nonempty")
+
+	for i, object := range prebootObjects {
+		fmt.Fprintf(w, " %s=%t", object.label, s.objects[i])
+	}
+
+	fmt.Fprintln(w)
+	stage := "no_group_directory"
+
+	switch {
+	case !s.matches():
+		stage = "startup_group_mismatch"
+	case s.normalFile && s.pairFiles:
+		stage = "normal_and_paired"
+	case s.normalFile:
+		stage = "normal_only"
+	case s.normal:
+		stage = "normal_size_unconfirmed"
+	case s.paired:
+		stage = "paired_only"
+	case s.iscPolicyDir:
+		stage = "no_normal_entry"
+	case s.iscGroup:
+		stage = "no_policy_directory"
+	}
+
+	fmt.Fprintf(w, "VMApple | selected iSC stage=%s recovery_session_ready=%t normal_trial_candidate=%t (metadata only)\n", stage, s.ready(false) == nil, s.ready(true) == nil)
 }
 
 func (s provisionState) payload(partition, volume string) bool {

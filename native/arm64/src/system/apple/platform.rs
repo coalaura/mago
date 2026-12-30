@@ -35,6 +35,9 @@ pub(super) struct Platform {
     pub power_polled: bool,
     power_cleared: bool,
     surface: [u64; 5],
+    requested_version: u32,
+    fifo_requested: bool,
+    efi: EfiDisplay,
     pub gfx_accesses: u64,
     pub surface_accesses: u64,
     pub aes: Engine,
@@ -50,6 +53,62 @@ pub(in crate::system) fn handles(pa: u64, len: usize) -> bool {
         MSI | RTC | GPIO => pa & 0xffff < 0x1000,
         GFX | IOSFC | AES | AES_CONTROL | AVP_RTC => pa & 0xffff < 0x4000,
         _ => contains(ECAM, PCI_SIZE, pa, len),
+    }
+}
+
+// Single unaccelerated EFI mode. These offsets follow the Apple PVG
+// register layout documented in Orchard's reims-vgpu model/regs.rs.
+// FB_START is one 64-bit register or a low word followed by FB_LENGTH.
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 720;
+#[derive(Default)]
+struct EfiDisplay {
+    base: u64,
+    length: u32,
+    stride: u32,
+    depth: u32,
+    display: u32,
+    selected: u32,
+    mode: u32,
+    writes: u64,
+}
+
+impl EfiDisplay {
+    fn access(&mut self, off: usize, size: usize, write: Option<u64>) -> u64 {
+        if let Some(data) = write {
+            self.writes = self.writes.saturating_add(1);
+            let low = data as u32;
+            match off {
+                0x1200 => self.display = low,
+                0x1208 => self.selected = low,
+                0x1210 => {
+                    self.base = if size == 8 {
+                        data
+                    } else {
+                        (self.base & !0xffff_ffff) | u64::from(low)
+                    }
+                }
+                0x1214 => self.length = low,
+                0x1218 => self.depth = low,
+                0x121c => self.mode = low,
+                0x1228 => self.stride = low,
+                _ => {}
+            }
+        }
+        let word = match off {
+            0x1200 => self.display,
+            0x1204 | 0x122c | 0x1234 => 1,
+            0x1208 => self.selected,
+            0x120c if self.selected == 0 => WIDTH << 16 | HEIGHT,
+            0x1210 => return self.base,
+            0x1214 => self.length,
+            0x1218 => self.depth,
+            0x121c => self.mode,
+            0x1224 => 64,
+            0x1228 => self.stride,
+            _ => 0,
+        };
+        u64::from(word)
     }
 }
 
@@ -87,6 +146,16 @@ impl Vp {
         }
 
         dev.platform.access(pa, bytes, load)?;
+        if !load
+            && pa & !0xffff == GFX
+            && (0x1200..=0x1234).contains(&(pa & 0xffff))
+            && let Some(capture) = &mut dev.capture
+        {
+            let e = &dev.platform.efi;
+            let surface = (e.selected == 0 && e.display == 0 && e.mode != 0)
+                .then_some((e.base, e.length, e.stride, e.depth));
+            capture.efi_display(dev.board, WIDTH, HEIGHT, surface);
+        }
         if pa & !0xffff == GPIO {
             self.gic
                 .dist
@@ -98,6 +167,16 @@ impl Vp {
 }
 
 impl Platform {
+    pub(super) fn report_display(&self) {
+        eprintln!(
+            "VMApple | PVG requested={} negotiated=0 fifo_requested={} iosurface_ring={} efi_writes={}",
+            self.requested_version,
+            self.fifo_requested,
+            self.surface[0] != 0 && self.surface[1] != 0 && self.surface[2] != 0,
+            self.efi.writes
+        );
+    }
+
     // VMApple PL061 input 3. GPIOIS, GPIOIBE, GPIOIEV and GPIOIE
     // determine level/edge, polarity and whether the interrupt is masked.
     fn power_raw(&self) -> bool {
@@ -277,8 +356,23 @@ impl Platform {
                 (*reg).into()
             }
             (AES_CONTROL, 0, 4, _) => 0,
-            // No display channels or IOSurface mapper are advertised.
-            (GFX, 0x1000 | 0x1014 | 0x1018 | 0x1034, 4, _) => 0,
+            // The EFI scanout is independent of accelerated FIFO support.
+            // Never accept a command stream we cannot execute.
+            (GFX, 0x1034, 4, _) => {
+                if !read {
+                    self.requested_version = data as u32;
+                }
+                0
+            }
+            (GFX, 0x1000..=0x1030, 4, _) => {
+                if !read && off == 0x1000 && data != 0 {
+                    self.fifo_requested = true;
+                }
+                0
+            }
+            (GFX, 0x1200..=0x1234, 4, _) | (GFX, 0x1210, 8, _) => {
+                self.efi.access(off, bytes.len(), (!read).then_some(data))
+            }
             (IOSFC, 0x1028, 8, true) => 0,
             (IOSFC, 0x1000..=0x1020, 8, _) => {
                 let reg = &mut self.surface[(off - 0x1000) / 8];
@@ -331,6 +425,25 @@ mod tests {
         assert!(!platform.power_irq());
     }
 
+    #[test]
+    fn efi_registers_keep_length_separate_and_decline_acceleration() {
+        let mut p = Platform::default();
+        p.access(GFX + 0x1210, &mut 0x1_8000_0000u64.to_le_bytes(), false)
+            .unwrap();
+        p.access(GFX + 0x1214, &mut (WIDTH * HEIGHT * 4).to_le_bytes(), false)
+            .unwrap();
+        let mut base = [0; 8];
+        p.access(GFX + 0x1210, &mut base, true).unwrap();
+        assert_eq!(u64::from_le_bytes(base), 0x1_8000_0000);
+        let mut word = [0; 4];
+        p.access(GFX + 0x120c, &mut word, true).unwrap();
+        assert_eq!(u32::from_le_bytes(word), WIDTH << 16 | HEIGHT);
+        p.access(GFX + 0x1034, &mut 62u32.to_le_bytes(), false)
+            .unwrap();
+        p.access(GFX + 0x1034, &mut word, true).unwrap();
+        assert_eq!(word, [0; 4]);
+        assert_eq!(p.requested_version, 62);
+    }
     #[test]
     fn probe_windows_are_bounded_and_unpopulated() {
         let mut platform = Platform::default();

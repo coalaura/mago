@@ -26,6 +26,8 @@ type ucrtExchange struct {
 	body                       []byte
 	headerID                   string
 	post, xmlType, appleError  bool
+	retryAfter, contentType    bool
+	requestCheck               string
 }
 
 type ucrtEnvelope struct {
@@ -71,16 +73,17 @@ func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
 		*u = ucrtExchange{request: true, length: -1}
 	case "----------REQUEST END----------":
 		if u.request {
-			u.report(machine, w)
+			check := u.report(machine, w)
 			clear(u.body)
-			*u = ucrtExchange{pending: true}
+			*u = ucrtExchange{pending: true, requestCheck: check}
 		}
 	case "---------RESPONSE START---------":
 		clear(u.body)
-		*u = ucrtExchange{response: u.pending, length: -1}
+		*u = ucrtExchange{response: u.pending, length: -1, requestCheck: u.requestCheck}
 	case "----------RESPONSE END----------":
 		if u.response {
 			fmt.Fprintf(w, "UCRT response http_status=%d declared_body_bytes=%d apple_error_id_present=%t (HTTP response only)\n", u.status, u.length, u.appleError)
+			fmt.Fprintf(w, "UCRT outcome request_fields=%s response=%s retry_after_present=%t content_type_present=%t (headers only)\n", u.requestCheck, u.outcome(), u.retryAfter, u.contentType)
 			*u = ucrtExchange{}
 		}
 	default:
@@ -110,8 +113,15 @@ func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
 			u.xmlType = u.xmlType || header && bytes.EqualFold(name, []byte("Content-Type")) && bytes.EqualFold(value, []byte("application/xml"))
 		}
 
-		if u.response && header && bytes.EqualFold(name, []byte("X-Apple-Error-Id")) && len(value) > 0 {
-			u.appleError = true
+		if u.response && header && len(value) > 0 {
+			switch {
+			case bytes.EqualFold(name, []byte("X-Apple-Error-Id")):
+				u.appleError = true
+			case bytes.EqualFold(name, []byte("Retry-After")):
+				u.retryAfter = true
+			case bytes.EqualFold(name, []byte("Content-Type")):
+				u.contentType = true
+			}
 		}
 
 		if header && len(u.body) == 0 && bytes.EqualFold(name, []byte("Content-Length")) {
@@ -133,7 +143,7 @@ func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
 			if len(u.body)+len(line)+1 > maxUCRTBody {
 				clear(u.body)
 				fmt.Fprintln(w, "UCRT request inspection skipped (size limit)")
-				*u = ucrtExchange{pending: true}
+				*u = ucrtExchange{pending: true, requestCheck: "unavailable"}
 
 				return
 			}
@@ -143,7 +153,26 @@ func (u *ucrtExchange) observe(line []byte, machine uint64, w io.Writer) {
 	}
 }
 
-func (u *ucrtExchange) report(machine uint64, w io.Writer) {
+func (u *ucrtExchange) outcome() string {
+	switch {
+	case u.status == 400 && u.length == 0:
+		return "bad_request_empty"
+	case u.status == 429:
+		return "rate_limited"
+	case u.status >= 500:
+		return "server_error"
+	case u.status >= 400:
+		return "client_error"
+	case u.status >= 300:
+		return "redirect"
+	case u.status >= 200:
+		return "http_success_unverified"
+	default:
+		return "unknown"
+	}
+}
+
+func (u *ucrtExchange) report(machine uint64, w io.Writer) string {
 	var (
 		envelope ucrtEnvelope
 		info     ucrtInfo
@@ -186,7 +215,7 @@ func (u *ucrtExchange) report(machine uint64, w io.Writer) {
 	if !decode(u.body, &envelope) || !decode(envelope.ActivationInfoXML, &info) {
 		fmt.Fprintln(w, "UCRT request XML unavailable or incomplete in log")
 
-		return
+		return "unavailable"
 	}
 
 	chip, id, _ := strings.Cut(info.DeviceID.UniqueDeviceID, "-")
@@ -220,8 +249,23 @@ func (u *ucrtExchange) report(machine uint64, w io.Writer) {
 	}
 
 	profile := device.DeviceClass == "Mac" && device.OSType == "macOS" && device.ModelNumber == "VM0001" && device.RegionInfo == "D/A" && device.ReleaseType == "Restore"
+	nonceReady := len(nonce) == 48 && len(bytes.Trim(nonce, "\x00")) > 0
+	rkReady := certificationV2(envelope.RKCertification)
+	uikReady := certificationV2(uik)
+	sigReady := ucrtSequence(envelope.RKSignature) != nil
 	fmt.Fprintf(w, "UCRT fields post=%t xml_type=%t header_id_match=%s restore_profile_match=%t signing_fuse=%t remote_nonce_present=%t rk_envelope_v2=%t uik_envelope_v2=%t signature_sequence=%t (structure only)\n",
-		u.post, u.xmlType, headerMatch, profile, device.SigningFuse, len(nonce) == 48 && len(bytes.Trim(nonce, "\x00")) > 0, certificationV2(envelope.RKCertification), certificationV2(uik), ucrtSequence(envelope.RKSignature) != nil)
+		u.post, u.xmlType, headerMatch, profile, device.SigningFuse, nonceReady, rkReady, uikReady, sigReady)
+
+	switch {
+	case localMatch == "false" || headerMatch == "false" || !same || !serialOK || !model || !profile:
+		return "identity_mismatch"
+	case !u.post || !u.xmlType || u.length != len(u.body) || !nonceReady || !rkReady || !uikReady || !sigReady:
+		return "incomplete_or_malformed"
+	case localMatch == "unknown" || headerMatch == "unknown":
+		return "partial_identity"
+	default:
+		return "structure_matches"
+	}
 }
 
 // The two opaque certification blobs in 26C91 use a version and a sequence

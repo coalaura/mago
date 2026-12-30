@@ -646,7 +646,7 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
             .context("reading trial startup banks")?;
         overlays[1].write(AUX_NVRAM_OFFSET, &banks)?;
         eprintln!(
-            "VMApple | normal startup trial: root.img and aux.img read-only, writes in RAM across resets"
+            "VMApple | disposable startup trial: root.img and aux.img read-only, writes in RAM across resets"
         );
         Some(overlays)
     } else {
@@ -681,6 +681,14 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
             let ms = value.parse::<u64>()?;
             ensure!((1000..=300000).contains(&ms), "invalid shutdown grace");
             dev.shutdown_grace = std::time::Duration::from_millis(ms);
+        }
+        if let Ok(value) = std::env::var("MAGO_ARM64_POWER_HOLD_MS") {
+            let ms = value.parse::<u64>()?;
+            ensure!(
+                (100..=3000).contains(&ms) && u128::from(ms) < dev.shutdown_grace.as_millis(),
+                "invalid power hold"
+            );
+            dev.power_press = std::time::Duration::from_millis(ms);
         }
         // The supervisor verified the GPT CRCs. Ranges only label reads.
         let ranges = std::env::var("MAGO_ARM64_BOOT_RANGES").unwrap_or_default();

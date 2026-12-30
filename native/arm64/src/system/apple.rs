@@ -152,6 +152,7 @@ pub(super) struct Devices {
     capture: Option<capture::Capture>,
     stop: Arc<AtomicBool>,
     shutdown_grace: Duration,
+    power_press: Duration,
     power_keyboard_pulse: bool,
     shutdown_started: Option<Instant>,
     power_pressed_at: Option<Instant>,
@@ -306,6 +307,7 @@ impl Devices {
     pub(super) fn finish_diagnostics(&mut self, ram: &GuestMemory) {
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, true);
+            self.platform.report_display();
             eprintln!(
                 "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_backend={} pvg_channels=0",
                 capture.count(),
@@ -358,7 +360,7 @@ impl Devices {
         if let Some(press) = self.power_pressed_at
             && !self.power_released
         {
-            if expired || press.elapsed() >= POWER_PRESS {
+            if expired || press.elapsed() >= self.power_press {
                 self.platform.power(false, dist);
                 if let Some(bus) = &mut self.platform.bus {
                     bus.power_key(false);
@@ -396,7 +398,7 @@ impl Devices {
             let start = *self.shutdown_started.get_or_insert_with(|| {
                 eprintln!(
                     "VMApple | shutdown request received, power key armed={armed} pulse={}ms grace={}ms",
-                    POWER_PRESS.as_millis(),
+                    self.power_press.as_millis(),
                     self.shutdown_grace.as_millis()
                 );
                 Instant::now()
@@ -523,6 +525,7 @@ impl Devices {
             capture: None,
             stop: Arc::default(),
             shutdown_grace: SHUTDOWN_GRACE,
+            power_press: POWER_PRESS,
             power_keyboard_pulse: false,
             shutdown_started: None,
             power_pressed_at: None,

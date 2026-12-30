@@ -21,6 +21,7 @@ type bootEvidence struct {
 	network                                 bootNetwork
 	windowSpaces, windowExits, windowAborts uint64
 	windowSummary                           bool
+	diagnostics                             guestDiagnostics
 	launchd, recovery, desktop              bool
 	activation, policyTool, installer       bool
 }
@@ -158,7 +159,7 @@ func (n *bootNetwork) observe(line []byte) {
 		)
 
 		_, err := fmt.Sscanf(string(line), "VMApple | TCP path mode=%s guest_csum=%t unscaled_syn=%d SYNACK_hints=%d readback_bad=%d zero_window=%d invalid_tx=%d tcp443_payload_tx/rx=%d/%d", &mode, &negotiated, &unscaled, &hints, &a, &zero, &badTX, &b, &c)
-		if err == nil && (mode == "Compat" || mode == "Standard" || mode == "Software") {
+		if err == nil && (mode == "Compat" || mode == "Standard" || mode == "Software" || mode == "Wire") {
 			n.mode = mode
 			n.guestChecksum = negotiated
 			n.unscaled = unscaled
@@ -208,6 +209,7 @@ func (b *bootEvidence) observe(line []byte) {
 
 	if bytes.HasPrefix(line, []byte("VMApple | boot attempt=")) {
 		b.network = bootNetwork{}
+		b.diagnostics = guestDiagnostics{}
 		b.windowSpaces = 0
 		b.windowExits = 0
 		b.windowAborts = 0
@@ -219,6 +221,8 @@ func (b *bootEvidence) observe(line []byte) {
 		b.policyTool = false
 		b.installer = false
 	}
+
+	b.diagnostics.observe(line)
 
 	if len(line) <= 512 && bytes.HasPrefix(line, []byte("VMApple | EL0 entry space=")) && bytes.Contains(line, []byte(" startup_hint=WindowServer instructions=")) && !b.windowSummary {
 		b.windowSpaces++
@@ -303,6 +307,8 @@ func (b *bootEvidence) report(payloads []bootExtents, w io.Writer) bool {
 	} else if b.windowSpaces > 0 {
 		fmt.Fprintf(w, "VMApple | display evidence WindowServer_spaces=%d (entry hints only)\n", b.windowSpaces)
 	}
+
+	b.diagnostics.report(w)
 
 	return installed && b.desktop
 }

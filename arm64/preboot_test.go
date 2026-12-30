@@ -57,7 +57,7 @@ func TestPrebootSelectorAndSizes(t *testing.T) {
 
 	files.report(reader, dirs, iscTestGroup, "Preboot", &out)
 
-	if reader.selected.active != 1 {
+	if reader.selected.active != 1 || !reader.selected.objects[0] || reader.selected.objects[1] {
 		t.Fatal("missing active selection")
 	}
 

@@ -58,6 +58,7 @@ enum TcpMode {
     Compat,
     Standard,
     Software,
+    Wire,
 }
 
 impl TcpMode {
@@ -66,6 +67,7 @@ impl TcpMode {
             Err(std::env::VarError::NotPresent) | Ok("") | Ok("compat") => Ok(Self::Compat),
             Ok("standard") => Ok(Self::Standard),
             Ok("software") => Ok(Self::Software),
+            Ok("wire") => Ok(Self::Wire),
             _ => anyhow::bail!("invalid VMApple TCP mode"),
         }
     }
@@ -123,6 +125,10 @@ struct Drops {
     limited_mss: AtomicU64,
     syn_replies: AtomicU64,
     coalesced: AtomicU64,
+    outstanding_retries: AtomicU64,
+    guest_resets: AtomicU64,
+    delayed: AtomicU64,
+    wrong_ack: AtomicU64,
     matched: AtomicU64,
     unmatched: AtomicU64,
     completed: AtomicU64,
@@ -130,6 +136,7 @@ struct Drops {
 }
 
 struct Adapter {
+    mode: TcpMode,
     drops: Arc<Drops>,
     driver: DefaultDriver,
     pending_syn: Vec<SynReply>,
@@ -271,6 +278,17 @@ fn mark_tcp_valid(frame: &mut [u8], negotiated: bool) -> bool {
     false
 }
 
+// VirtIO does not require the physical Ethernet minimum. Strip trailing
+// bytes only after both IP and TCP lengths and checksums are verified.
+fn trim_tcp_padding(frame: &mut Vec<u8>) {
+    if let Some(eth) = frame.get(HEADER..)
+        && handshake(eth, false).is_some()
+    {
+        let n = u16::from_be_bytes([eth[16], eth[17]]) as usize;
+        frame.truncate(HEADER + ETHERNET_HEADER_BYTES + n);
+    }
+}
+
 impl Adapter {
     // Track a SYN before starting the host connect, including the time before
     // the first SYN-ACK exists. Never send a duplicate into SYN-RECEIVED.
@@ -289,6 +307,16 @@ impl Adapter {
             let old = &self.pending_syn[i];
             if flags == TCP_SYN && expected == old.expected {
                 if let Some(reply) = &old.frame {
+                    // Consomme already retransmits SYN-ACKs. In wire mode
+                    // let its timer drive retries rather than adding a second
+                    // burst on each repeated guest SYN. Never feed duplicates
+                    // to the host socket in SYN-RECEIVED.
+                    self.drops
+                        .outstanding_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                    if self.mode == TcpMode::Wire {
+                        return true;
+                    }
                     if self.rx.try_send(reply.clone()).is_ok() {
                         self.drops.syn_replies.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -303,6 +331,9 @@ impl Adapter {
                     return true;
                 }
             }
+            if flags & TCP_RST != 0 && old.frame.is_some() {
+                self.drops.guest_resets.fetch_add(1, Ordering::Relaxed);
+            }
             if flags == TCP_ACK
                 && let Some(reply) = &old.frame
             {
@@ -311,6 +342,8 @@ impl Adapter {
                     && tcp_numbers(frame).1 == server.wrapping_add(1)
                 {
                     self.drops.completed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.drops.wrong_ack.fetch_add(1, Ordering::Relaxed);
                 }
             }
             self.pending_syn.swap_remove(i);
@@ -355,6 +388,9 @@ impl Adapter {
             }) {
                 if old.frame.is_none() {
                     self.drops.matched.fetch_add(1, Ordering::Relaxed);
+                    if old.created.elapsed() >= Duration::from_secs(1) {
+                        self.drops.delayed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 old.frame = Some(frame.to_vec());
             } else {
@@ -386,6 +422,9 @@ impl Client for Adapter {
             self.drops.limited_mss.fetch_add(1, Ordering::Relaxed);
         }
 
+        if self.mode == TcpMode::Wire {
+            trim_tcp_padding(&mut frame);
+        }
         self.remember_syn_ack(&frame);
         if self.rx.try_send(frame).is_err() {
             self.drops.rx.fetch_add(1, Ordering::Relaxed);
@@ -394,6 +433,7 @@ impl Client for Adapter {
 }
 
 fn worker(
+    mode: TcpMode,
     drops: Arc<Drops>,
     params: ConsommeParams,
     mut tx: mpsc::Receiver<Vec<u8>>,
@@ -401,6 +441,7 @@ fn worker(
 ) {
     let mut pool = DefaultPool::new();
     let mut adapter = Adapter {
+        mode,
         driver: pool.driver(),
         pending_syn: Vec::new(),
         drops: Arc::clone(&drops),
@@ -563,7 +604,7 @@ impl Net {
         let stats = Arc::clone(&drops);
         let worker = thread::Builder::new()
             .name("VMApple NAT".into())
-            .spawn(move || worker(stats, params, input, output))?;
+            .spawn(move || worker(mode, stats, params, input, output))?;
 
         let mut config = [0; 8];
         config[..6].copy_from_slice(&mac);
@@ -590,7 +631,7 @@ impl Net {
     }
 
     pub fn offer_checksum(&self) -> bool {
-        self.mode != TcpMode::Software
+        !matches!(self.mode, TcpMode::Software | TcpMode::Wire)
     }
 
     pub fn isr(&mut self, pending: bool) {
@@ -638,6 +679,13 @@ impl Net {
                 rx.suppressed,
                 rx.isr_reads,
                 rx.isr_pending
+            );
+            eprintln!(
+                "VMApple | TCP pending repeat_after_reply={} guest_rst={} wrong_ack={} first_reply_ge_1s={}",
+                self.drops.outstanding_retries.load(Ordering::Relaxed),
+                self.drops.guest_resets.load(Ordering::Relaxed),
+                self.drops.wrong_ack.load(Ordering::Relaxed),
+                self.drops.delayed.load(Ordering::Relaxed)
             );
             let traffic = &self.traffic;
             eprintln!(
@@ -757,11 +805,11 @@ impl Net {
                 self.last_tcp = Some(WallInstant::now());
                 // Apply the same negotiated, verified RX metadata to SYN-ACKs,
                 // retransmissions and established traffic.
-                if mark_tcp_valid(&mut frame, guest_csum) {
+                if self.offer_checksum() && mark_tcp_valid(&mut frame, guest_csum) {
                     self.validated_rx += 1;
                 }
                 // Pad short control segments outside the IP datagram.
-                if frame.len() < HEADER + 60 && chain.writable >= HEADER + 60 {
+                if self.mode != TcpMode::Wire && frame.len() < HEADER + 60 && chain.writable >= HEADER + 60 {
                     frame.resize(HEADER + 60, 0);
                 }
             }
@@ -1037,6 +1085,7 @@ mod tests {
         let pool = DefaultPool::new();
         let (rx, _) = sync_mpsc::sync_channel(1);
         let mut a = Adapter {
+            mode: TcpMode::Compat,
             driver: pool.driver(),
             rx,
             drops: Arc::default(),
@@ -1075,13 +1124,27 @@ mod tests {
     }
 
     #[test]
+    fn wire_keeps_payload_and_does_not_trim_bad_checksums() {
+        let original = segment(443, 10, 20, TCP_ACK, b"abc");
+        let mut frame = original.clone();
+        frame.extend([0; 7]);
+        trim_tcp_padding(&mut frame);
+        assert_eq!(frame, original);
+        frame[HEADER + 24] ^= 1;
+        frame.extend([0; 7]);
+        let bad = frame.clone();
+        trim_tcp_padding(&mut frame);
+        assert_eq!(frame, bad);
+    }
+
+    #[test]
     fn tcp_worker_handshake_and_data() {
-        for compat in [false, true] {
-            check_worker(compat);
+        for mode in [TcpMode::Standard, TcpMode::Compat, TcpMode::Wire] {
+            check_worker(mode);
         }
     }
 
-    fn check_worker(compat: bool) {
+    fn check_worker(mode: TcpMode) {
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -1095,10 +1158,10 @@ mod tests {
         let (output, rx) = sync_mpsc::sync_channel(8);
         let stats = Arc::new(Drops::default());
         let drops = stats.clone();
-        let task = thread::spawn(move || worker(drops, params, input, output));
+        let task = thread::spawn(move || worker(mode, drops, params, input, output));
         let timeout = Duration::from_secs(3);
         let mut syn = segment(port, 100, 0, TCP_SYN, &[]);
-        if compat {
+        if mode == TcpMode::Compat {
             let eth = &mut syn[HEADER..];
             let (ip, tcp) = eth[14..].split_at_mut(20);
             tcp[20..].copy_from_slice(&[1, 3, 3, 7]);
@@ -1117,7 +1180,9 @@ mod tests {
         assert_eq!(&eth[42..46], &101u32.to_be_bytes());
         let ack = u32::from_be_bytes(eth[38..42].try_into().unwrap()).wrapping_add(1);
         tx.try_send(syn).unwrap();
-        let repeated = rx.recv_timeout(timeout).unwrap();
+        // Simulate loss of the first SYN-ACK. Wire must recover via the
+        // stack's timer alone, without a cached reply from the adapter.
+        let repeated = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(repeated, reply);
         tx.try_send(segment(port, 101, ack, 0x10, &[])).unwrap();
         tx.try_send(segment(port, 101, ack, 0x18, b"hello"))
@@ -1143,7 +1208,11 @@ mod tests {
         assert!(received);
         tx.close_channel();
         task.join().unwrap();
-        assert_eq!(stats.syn_replies.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.syn_replies.load(Ordering::Relaxed),
+            u64::from(mode != TcpMode::Wire)
+        );
+        assert_eq!(stats.outstanding_retries.load(Ordering::Relaxed), 1);
         assert_eq!(stats.matched.load(Ordering::Relaxed), 1);
         assert_eq!(stats.completed.load(Ordering::Relaxed), 1);
         assert_eq!(stats.rejected.load(Ordering::Relaxed), 0);

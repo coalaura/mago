@@ -183,11 +183,13 @@ pub(super) struct Capture {
     dir: PathBuf,
     attempt: usize,
     video: Option<Video>,
+    efi: Option<Video>,
     pages: Vec<u64>,
     pe_marker: Option<u64>,
     next_refresh: Instant,
     changes: u64,
     finished_probe: bool,
+    platform_checked: bool,
     last_x0: u64,
     kernel_seen: bool,
     candidate: Option<u64>,
@@ -203,11 +205,13 @@ impl Capture {
             dir,
             attempt,
             video: None,
+            efi: None,
             pages: Vec::new(),
             pe_marker: None,
             next_refresh: Instant::now(),
             changes: 0,
             finished_probe: false,
+            platform_checked: false,
             last_x0: 0,
             kernel_seen: false,
             candidate: None,
@@ -263,7 +267,47 @@ impl Capture {
         );
     }
 
+    // A guest-provided EFI scanout must be a complete linear RAM range.
+    // Keep PE_Video independently tracked so disarming EFI resumes it.
+    pub(super) fn efi_display(
+        &mut self,
+        board: Board,
+        width: u32,
+        height: u32,
+        surface: Option<(u64, u32, u32, u32)>,
+    ) {
+        let next = surface.and_then(|(base, length, stride, depth)| {
+            if !matches!(depth, 30 | 32)
+                || !base.is_multiple_of(4)
+                || !stride.is_multiple_of(64)
+                || stride.checked_mul(height)? > length
+            {
+                return None;
+            }
+            board.ram(base, length as usize)?;
+            let mut args = [0; BOOT_ARGS_BYTES];
+            for (at, value) in [
+                (40, base),
+                (56, stride.into()),
+                (64, width.into()),
+                (72, height.into()),
+                (80, depth.into()),
+            ] {
+                args[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            Video::parse(board, &args)
+        });
+        if next != self.efi {
+            self.efi = next;
+            self.last.clear();
+            self.next = Instant::now();
+        }
+    }
+
     pub fn backend(&self) -> &'static str {
+        if self.efi.is_some() {
+            return "EFI";
+        }
         match (self.video, self.pe_marker) {
             (None, _) => "unavailable",
             (Some(_), Some(_)) => "PE_Video",
@@ -313,44 +357,50 @@ impl Capture {
         userspace: bool,
         mmu: Option<&Mmu>,
     ) {
-        if self.finished_probe {
-            if userspace {
-                self.refresh(board, ram, mmu);
-            }
-            return;
-        }
-        if userspace {
+        if userspace && !self.platform_checked {
+            // A valid iBoot framebuffer can remain mapped long after the
+            // kernel changes its display. Resolve PE_Video once even if we
+            // already captured the initial buffer from a register.
+            self.platform_checked = true;
             self.finished_probe = true;
-            // Re-read in case iBoot filled the Video fields in place.
-            let saved = self.candidate.filter(|&offset| {
-                descriptor(board, ram, offset).is_some_and(|(_, root)| plausible_tree(ram, root))
-            });
             let mut pe_video = None;
             let mut marker = None;
-            let offset = saved
-                .filter(|&offset| {
-                    descriptor(board, ram, offset)
-                        .is_some_and(|(args, _)| Video::parse(board, &args).is_some())
-                })
-                .or_else(|| scan_handoff(board, ram, mmu, &mut pe_video, &mut marker))
-                .or(saved);
-            if let Some(offset) = offset {
-                self.handoff(board, ram, offset);
-            }
+            let scanned = scan_handoff(board, ram, mmu, &mut pe_video, &mut marker);
             if self.video.is_none() {
-                if let Some((video, pages)) = pe_video {
+                let saved = self.candidate.filter(|&offset| {
+                    descriptor(board, ram, offset)
+                        .is_some_and(|(_, root)| plausible_tree(ram, root))
+                });
+                if let Some(offset) = scanned.or(saved) {
+                    self.handoff(board, ram, offset);
+                }
+            }
+            if let Some((video, pages)) = pe_video {
+                // Refuse conflicting initial sources. Once correlated,
+                // follow this descriptor across later remaps.
+                if self.video.is_none_or(|v| v.offset == video.offset) {
                     self.pages = pages;
+                    self.video = Some(video);
+                    self.pe_marker = marker;
+                    self.next = Instant::now();
+                    self.last.clear();
                     eprintln!(
                         "VMApple | framebuffer source=PE_Video {}x{} stride={} depth={}",
                         video.width, video.height, video.stride, video.depth
                     );
-                    self.video = Some(video);
-                    self.pe_marker = marker;
                 } else {
-                    eprintln!(
-                        "VMApple | framebuffer unavailable: no unique mapped boot video or PE_Video by XNU userspace"
-                    );
+                    eprintln!("VMApple | framebuffer sources disagree, retaining boot_args");
                 }
+            } else if self.video.is_none() {
+                eprintln!(
+                    "VMApple | framebuffer unavailable: no unique mapped boot video or PE_Video by XNU userspace"
+                );
+            }
+            return;
+        }
+        if self.finished_probe {
+            if userspace {
+                self.refresh(board, ram, mmu);
             }
             return;
         }
@@ -422,7 +472,9 @@ impl Capture {
     }
 
     pub fn sample(&mut self, ram: &GuestMemory, final_frame: bool) {
-        let Some(video) = self.video else { return };
+        let Some(video) = self.efi.or(self.video) else {
+            return;
+        };
         let now = Instant::now();
         let save = !self.failed
             && !self.dir.as_os_str().is_empty()
@@ -444,7 +496,7 @@ impl Capture {
             self.next_preview =
                 now + Duration::from_millis(if self.input.is_some() { 80 } else { 200 });
         }
-        let rgb = match video.image(ram, &self.pages) {
+        let rgb = match video.image(ram, if self.efi.is_some() { &[] } else { &self.pages }) {
             Ok(rgb) => rgb,
             Err(err) => {
                 self.failed = true;
@@ -719,6 +771,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn efi_scanout_is_bounded_and_reversible() {
+        let board = Board::apple(65536);
+        let mut c = Capture::new(PathBuf::new(), 1);
+        for bad in [
+            (board.base, 1023, 64, 32),
+            (board.base + 65536, 1024, 64, 32),
+            (board.base, 1024, 64, 16),
+            (board.base, 1024, 32, 32),
+        ] {
+            c.efi_display(board, 16, 16, Some(bad));
+            assert_eq!(c.backend(), "unavailable");
+        }
+        c.efi_display(board, 16, 16, Some((board.base, 1024, 64, 32)));
+        assert_eq!(c.backend(), "EFI");
+        c.efi_display(board, 16, 16, None);
+        assert_eq!(c.backend(), "unavailable");
+    }
+    #[test]
     fn platform_video_fallback_requires_unique_mapped_surface() {
         let board = Board::apple(65536);
         let ram = GuestMemory::allocate(board.size);
@@ -738,6 +808,11 @@ mod tests {
         let mut capture = Capture::new(PathBuf::new(), 1);
         capture.observe(board, &ram, 0, true, None);
         assert_eq!(capture.video.unwrap().offset, 32768);
+        let mut early = Capture::new(PathBuf::new(), 1);
+        early.video = capture.video;
+        early.finished_probe = true;
+        early.observe(board, &ram, 0, true, None);
+        assert_eq!(early.backend(), "PE_Video");
         pe[..8].copy_from_slice(&(board.base + 40960).to_le_bytes());
         ram.write_at(8192, &pe).unwrap();
         let mut ambiguous = Capture::new(PathBuf::new(), 1);
@@ -746,6 +821,8 @@ mod tests {
         ram.write_at(4096, &pe).unwrap();
         capture.observe(board, &ram, 0, true, None);
         assert_eq!(capture.video.unwrap().offset, 40960);
+        early.observe(board, &ram, 0, true, None);
+        assert_eq!(early.video, capture.video);
         assert_eq!(capture.backend(), "PE_Video");
         ram.write_at(4096 + 24, &[0; 8]).unwrap();
         capture.next_refresh = Instant::now();

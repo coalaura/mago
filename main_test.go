@@ -438,7 +438,7 @@ func TestARM64BootCLI(t *testing.T) {
 func TestProvisioningModes(t *testing.T) {
 	boot := "--boot install-0011223344556677 "
 
-	valid := []string{"--diagnose-provisioning --runtime-log sample", boot + "--diagnose-provisioning --runtime-log sample --restore-log install", boot + "--provision-session --tcp-mode compat --shutdown-grace 60s --verify-provisioning", boot + "--network --tcp-mode standard", boot + "--network --tcp-mode software", "--diagnose-provisioning --restore-log sample", boot + "--diagnose-provisioning", boot + "--diagnose-provisioning --restore-log sample", boot + "--provision-session --boot-timeout 45m --capture-dir frames", boot + "--resume-macos --network --watch --input"}
+	valid := []string{"--diagnose-provisioning --runtime-log sample", boot + "--diagnose-provisioning --runtime-log sample --restore-log install", boot + "--provision-session --tcp-mode compat --shutdown-grace 60s --verify-provisioning", boot + "--network --tcp-mode standard", boot + "--probe-recovery --network --tcp-mode wire --power-hold 1s", boot + "--network --tcp-mode software", boot + "--provision-session --tcp-mode wire", "--diagnose-provisioning --restore-log sample", boot + "--diagnose-provisioning", boot + "--diagnose-provisioning --restore-log sample", boot + "--provision-session --boot-timeout 45m --capture-dir frames", boot + "--resume-macos --network --watch --input"}
 
 	for _, args := range valid {
 		called := false
@@ -458,7 +458,7 @@ func TestProvisioningModes(t *testing.T) {
 		}
 	}
 
-	invalid := []string{boot + "--runtime-log disk", boot + "--diagnose-provisioning --runtime-log sample --provision-session", boot + "--verify-provisioning", boot + "--network --tcp-mode bogus", boot + "--tcp-mode compat", boot + "--shutdown-grace 0s", boot + "--shutdown-grace 6m", boot + "--diagnose-provisioning --shutdown-grace 15s", "--diagnose-provisioning", "--resume-macos", "--provision-session", boot + "--diagnose-provisioning --network", boot + "--diagnose-provisioning --repair-boot", boot + "--diagnose-provisioning --provision-session", boot + "--provision-session --resume-macos", boot + "--provision-session --network=false", boot + "--resume-macos --try-macos", boot + "--resume-macos --restore-log sample", boot + "--resume-macos --firmware installed"}
+	invalid := []string{boot + "--runtime-log disk", "--probe-recovery", boot + "--probe-recovery --try-macos", boot + "--probe-recovery --provision-session", boot + "--probe-recovery --repair-boot", boot + "--power-hold 99ms", boot + "--shutdown-grace 1s --power-hold 1s", boot + "--diagnose-provisioning --runtime-log sample --provision-session", boot + "--verify-provisioning", boot + "--network --tcp-mode bogus", boot + "--tcp-mode compat", boot + "--shutdown-grace 0s", boot + "--shutdown-grace 6m", boot + "--diagnose-provisioning --shutdown-grace 15s", "--diagnose-provisioning", "--resume-macos", "--provision-session", boot + "--diagnose-provisioning --network", boot + "--diagnose-provisioning --repair-boot", boot + "--diagnose-provisioning --provision-session", boot + "--provision-session --resume-macos", boot + "--provision-session --network=false", boot + "--resume-macos --try-macos", boot + "--resume-macos --restore-log sample", boot + "--resume-macos --firmware installed"}
 
 	for _, args := range invalid {
 		err := cliRun(strings.Fields("mago arm64 "+args), func(_ context.Context, _ options) error {

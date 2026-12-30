@@ -12,6 +12,12 @@ const MAX_RECENT_CALLS: usize = 24;
 const MAX_STACK_ENTRIES: u64 = 256;
 const MAX_STARTUP_ENTRY_BYTES: usize = 256;
 const SYS_EXIT: i32 = 1;
+const SYS_WAIT4: i32 = 7;
+const SYS_WAIT4_NOCANCEL: i32 = 400;
+const SYS_GETSOCKOPT: i32 = 118;
+const SYS_REBOOT: i32 = 55;
+const SOL_SOCKET: u32 = 0xffff;
+const SO_ERROR: u32 = 0x1007;
 const SYS_GETPID: i32 = 20;
 const SYS_EXECVE: i32 = 59;
 const SYS_SOCKET: i32 = 97;
@@ -139,7 +145,15 @@ impl Trap {
     }
 }
 
+// Output pointers are ephemeral, retained only until a paired return.
+// Never include guest addresses or buffers in the diagnostic details.
+enum ReturnValue {
+    None,
+    Wait(u64),
+    SocketError(u64, u64),
+}
 struct PendingReturn {
+    output: ReturnValue,
     trap: Trap,
     stack_pointer: u64,
     thread_pointer: u64,
@@ -194,6 +208,11 @@ pub(super) struct UserspaceTrace {
     aborts: u64,
     inet_sockets: u64,
     connects: u64,
+    window_pids: BTreeSet<u32>,
+    window_reaped: u64,
+    window_signaled: u64,
+    socket_errors: [u64; 5],
+    reboots: u64,
     window_starts: u64,
     window_exits: u64,
     window_aborts: u64,
@@ -225,7 +244,7 @@ impl UserspaceTrace {
         }
 
         if !self.pending.is_empty() {
-            self.observe_return(frame);
+            self.observe_return(frame, ram, mmu);
         }
     }
 
@@ -256,7 +275,22 @@ impl UserspaceTrace {
         };
         // Avoid page walks for ordinary system calls. Use independent MMU
         // bookkeeping and only print approved basenames, families and ports.
+        let output = match selector {
+            SYS_WAIT4 | SYS_WAIT4_NOCANCEL if !self.window_pids.is_empty() => {
+                ReturnValue::Wait(frame.x[1])
+            }
+            SYS_GETSOCKOPT if frame.x[1] as u32 == SOL_SOCKET && frame.x[2] as u32 == SO_ERROR => {
+                ReturnValue::SocketError(frame.x[3], frame.x[4])
+            }
+            _ => ReturnValue::None,
+        };
+        let silent = !matches!(output, ReturnValue::None);
         let lines = match selector {
+            SYS_REBOOT => {
+                self.reboots += 1;
+                &mut self.priority_lines
+            }
+            _ if silent => &mut self.lifecycle_lines,
             SYS_GETPID if self.current_space.pid.is_none() => &mut self.pid_lines,
             SYS_EXIT => {
                 self.exits += 1;
@@ -341,7 +375,7 @@ impl UserspaceTrace {
         } else {
             lines
         };
-        let logged = *lines < MAX_DETAIL_LINES;
+        let logged = !silent && *lines < MAX_DETAIL_LINES;
         if logged {
             *lines += 1;
             if selector != SYS_GETPID {
@@ -350,15 +384,18 @@ impl UserspaceTrace {
         }
 
         // Keep matching connection outcomes beyond the detail limit.
-        if matches!(
-            selector,
-            SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX | SYS_GETPID
-        ) || logged && matches!(selector, SYS_SOCKET | SYS_POSIX_SPAWN)
+        if silent
+            || matches!(
+                selector,
+                SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX | SYS_GETPID
+            )
+            || logged && matches!(selector, SYS_SOCKET | SYS_POSIX_SPAWN)
         {
             if self.pending.len() == MAX_PENDING {
                 self.pending.pop_front();
             }
             self.pending.push_back(PendingReturn {
+                output,
                 trap,
                 stack_pointer: frame.x[31],
                 thread_pointer: frame.tpidrro_el0,
@@ -397,6 +434,14 @@ impl UserspaceTrace {
         eprintln!(
             "VMApple | WindowServer spaces={} exit_requests={} abort_requests={}",
             self.window_starts, self.window_exits, self.window_aborts
+        );
+        let [ok, timeout, refused, reset, other] = self.socket_errors;
+        eprintln!(
+            "VMApple | guest SO_ERROR clear={ok} timeout={timeout} refused={refused} reset={reset} other={other} (all sockets)"
+        );
+        eprintln!(
+            "VMApple | guest lifecycle window_reaped={} window_signaled={} reboot_requests={}",
+            self.window_reaped, self.window_signaled, self.reboots
         );
         eprintln!("VMApple | boot process hints {:?}", self.milestones);
         if pstate & EL_MASK == 0 {
@@ -504,7 +549,7 @@ impl UserspaceTrace {
 
     // Pair only direct returns to the instruction after the SVC. XNU arm64
     // reports BSD errors with carry set and errno in x0.
-    fn observe_return(&mut self, frame: &Frame) -> Option<i32> {
+    fn observe_return(&mut self, frame: &Frame, ram: &GuestMemory, mmu: &Mmu) -> Option<i32> {
         let pending_index = self.pending.iter().rposition(|pending| {
             pending.trap.space.id == self.current_space.id
                 && pending.trap.pc.wrapping_add(4) == frame.pc
@@ -525,7 +570,14 @@ impl UserspaceTrace {
         };
 
         if trap.selector == SYS_GETPID && errno == 0 && (1..=99999).contains(&frame.x[0]) {
-            self.current_space.pid = Some(frame.x[0] as u32);
+            let pid = frame.x[0] as u32;
+            self.window_pids.remove(&pid);
+            if self.current_space.startup_hint() == "WindowServer"
+                && self.window_pids.len() < MAX_ROOTS
+            {
+                self.window_pids.insert(pid);
+            }
+            self.current_space.pid = Some(pid);
             if let Some(space) = self.current_root.and_then(|root| self.roots.get_mut(&root)) {
                 *space = self.current_space;
             }
@@ -539,6 +591,54 @@ impl UserspaceTrace {
             }
         }
 
+        if errno == 0 {
+            let word = |addr| {
+                if addr == 0 {
+                    return None;
+                }
+                let mut out = [0; 4];
+                read_ram(ram, &diagnostic_mmu(mmu), addr, &mut out)?;
+                Some(u32::from_le_bytes(out))
+            };
+            match pending.output {
+                ReturnValue::SocketError(addr, len) if word(len) == Some(4) => {
+                    if let Some(value) = word(addr) {
+                        // BSD errno values. SO_ERROR covers local sockets too.
+                        let bucket = match value {
+                            0 => 0,
+                            60 => 1,
+                            61 => 2,
+                            54 => 3,
+                            _ => 4,
+                        };
+                        self.socket_errors[bucket] += 1;
+                    }
+                }
+                ReturnValue::Wait(addr) if (1..=99999).contains(&frame.x[0]) => {
+                    let pid = frame.x[0] as u32;
+                    if self.window_pids.contains(&pid) {
+                        if let Some(status) = word(addr) {
+                            let signal = status & 127;
+                            // Stop and continue notifications do not reap the child.
+                            if signal != 127 {
+                                self.window_pids.remove(&pid);
+                                self.window_reaped += 1;
+                                self.window_signaled += u64::from(signal != 0);
+                                if self.window_reaped <= MAX_DETAIL_LINES as u64 {
+                                    let exit = if signal == 0 { (status >> 8) & 255 } else { 0 };
+                                    eprintln!(
+                                        "VMApple | WindowServer wait4 pid_hint={pid} exit={exit} signal={signal}"
+                                    );
+                                }
+                            }
+                        } else if addr == 0 {
+                            self.window_pids.remove(&pid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if pending.logged {
             eprintln!(
                 "VMApple | EL0 return hint space={} startup_hint={} call={} errno={errno} pid_hint={}{}",
@@ -567,6 +667,9 @@ fn trap_name(selector: i32) -> &'static str {
         4 => "write",
         5 => "open",
         6 => "close",
+        SYS_WAIT4 | SYS_WAIT4_NOCANCEL => "wait4",
+        SYS_GETSOCKOPT => "getsockopt",
+        SYS_REBOOT => "reboot",
         SYS_GETPID => "getpid",
         24 => "getuid",
         47 => "getgid",
@@ -793,25 +896,25 @@ mod tests {
         frame.pc = BASE;
         trace.record_svc(&frame, &ram, &mmu);
         assert_eq!(trace.connects, 1);
-        assert_eq!(trace.observe_return(&frame), None);
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), None);
 
         frame.pc += 4;
         trace.current_space.id = 8;
-        assert_eq!(trace.observe_return(&frame), None);
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), None);
 
         trace.current_space.id = 7;
         frame.tpidrro_el0 = 8;
-        assert_eq!(trace.observe_return(&frame), None);
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), None);
 
         frame.tpidrro_el0 = 0;
         frame.x[31] = 16;
-        assert_eq!(trace.observe_return(&frame), None);
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), None);
 
         frame.x[31] = 0;
         frame.nzcv[2] = 1;
         frame.x[0] = 51;
-        assert_eq!(trace.observe_return(&frame), Some(51));
-        assert_eq!(trace.observe_return(&frame), None);
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), Some(51));
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), None);
 
         frame.x[16] = SYS_SOCKET as u64;
         for domain in [1, AF_INET, AF_INET6] {
@@ -822,14 +925,14 @@ mod tests {
         assert_eq!(trace.inet_sockets, 2);
         frame.pc += 4;
         frame.nzcv[2] = 0;
-        assert_eq!(trace.observe_return(&frame), Some(0));
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), Some(0));
 
         frame.x[16] = SYS_CONNECT as u64;
         trace.record_svc(&frame, &ram, &mmu);
         frame.pc += 4;
         frame.nzcv[2] = 1;
         frame.x[0] = u64::MAX;
-        assert_eq!(trace.observe_return(&frame), None);
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), None);
     }
 
     #[test]
@@ -882,7 +985,7 @@ mod tests {
         frame.pc += 4;
         frame.nzcv[2] = 1;
         frame.x[0] = 51;
-        assert_eq!(trace.observe_return(&frame), Some(51));
+        assert_eq!(trace.observe_return(&frame, &ram, &mmu), Some(51));
         assert_eq!(trace.connect_errors, 1);
         frame.x[1] = BASE + 128;
         frame.x[2] = 6;
@@ -890,6 +993,40 @@ mod tests {
         assert_eq!(destination(&ram, &mmu, &frame, SYS_CONNECT), Some((1, 0)));
         frame.x[1] = u64::MAX;
         assert!(destination(&ram, &mmu, &frame, SYS_CONNECTX).is_none());
+    }
+
+    #[test]
+    fn paired_socket_and_wait_outputs_are_bounded() {
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mmu = Mmu::default();
+        let mut f = Frame::default();
+        let mut t = UserspaceTrace::default();
+        t.enter(&ram, &mmu, &f, 0);
+        f.x[16] = SYS_GETSOCKOPT as u64;
+        f.x[1] = SOL_SOCKET as u64;
+        f.x[2] = SO_ERROR as u64;
+        f.x[3] = BASE;
+        f.x[4] = BASE + 8;
+        ram.write_plain(0, &60u32).unwrap();
+        for len in [2u32, 4] {
+            ram.write_plain(8, &len).unwrap();
+            t.record_svc(&f, &ram, &mmu);
+            f.pc += 4;
+            t.enter(&ram, &mmu, &f, 0);
+        }
+        assert_eq!(t.socket_errors, [0, 1, 0, 0, 0]);
+        t.window_pids.insert(63);
+        f.x[16] = SYS_WAIT4_NOCANCEL as u64;
+        f.x[1] = BASE;
+        for status in [127u32, 9] {
+            t.record_svc(&f, &ram, &mmu);
+            ram.write_plain(0, &status).unwrap();
+            f.pc += 4;
+            f.x[0] = 63;
+            t.enter(&ram, &mmu, &f, 0);
+        }
+        assert_eq!((t.window_reaped, t.window_signaled), (1, 1));
+        assert!(t.window_pids.is_empty());
     }
 
     #[test]

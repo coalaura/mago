@@ -20,7 +20,7 @@ func TestColdBootControl(t *testing.T) {
 			os.Exit(2)
 		}
 
-		if os.Getenv("MAGO_ARM64_TCP_MODE") != "software" || os.Getenv("MAGO_ARM64_SHUTDOWN_GRACE_MS") != "45000" {
+		if os.Getenv("MAGO_ARM64_POWER_HOLD_MS") != "1200" || os.Getenv("MAGO_ARM64_TCP_MODE") != "software" || os.Getenv("MAGO_ARM64_SHUTDOWN_GRACE_MS") != "45000" {
 			os.Exit(8)
 		}
 
@@ -84,7 +84,7 @@ func TestColdBootControl(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		done <- runColdBoot(ctx, cmd, dir, Options{Network: true, TCPMode: "software", ShutdownGrace: 45 * time.Second, CaptureDir: dir, TryMacOS: true})
+		done <- runColdBoot(ctx, cmd, dir, Options{Network: true, TCPMode: "software", ShutdownGrace: 45 * time.Second, PowerHold: 1200 * time.Millisecond, CaptureDir: dir, TryMacOS: true})
 	}()
 
 	for {
@@ -144,5 +144,66 @@ func TestBootLimitCompletion(t *testing.T) {
 
 	if bootLimitCompleted(parent, true, context.DeadlineExceeded) {
 		t.Fatal("swallowed parent timeout")
+	}
+}
+
+func TestRecoveryProbeSeed(t *testing.T) {
+	if os.Getenv("MAGO_TEST_PROBE_CHILD") == "yes" {
+		seed := make([]byte, chrpBankCount*chrpSize)
+
+		_, err := io.ReadFull(os.Stdin, seed)
+		if err != nil || os.Getenv("MAGO_ARM64_TCP_MODE") != "wire" {
+			os.Exit(3)
+		}
+
+		err = os.WriteFile(filepath.Join(os.Getenv("MAGO_ARM64_CAPTURE"), "seed"), seed, 0600)
+		if err != nil {
+			os.Exit(4)
+		}
+
+		fmt.Fprintln(os.Stderr, "VMApple | boot attempt=1 trial=true")
+		os.Exit(0)
+	}
+
+	dir := t.TempDir()
+	aux := make([]byte, restoreDisks[0].size)
+
+	for i := range bankPair(aux) {
+		bankPair(aux)[i] = byte(i + 1)
+	}
+
+	err := os.WriteFile(filepath.Join(dir, "aux.img"), aux, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(filepath.Join(dir, "ecid"), []byte("1234567890ABCDEF\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRecoveryProbeSeed$")
+	cmd.Env = append(os.Environ(), "MAGO_TEST_PROBE_CHILD=yes")
+
+	err = runColdBoot(ctx, cmd, dir, Options{Network: true, TCPMode: "wire", CaptureDir: dir, ProbeRecovery: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	paths, _ := filepath.Glob(filepath.Join(dir, "boot-*", "seed"))
+	if len(paths) != 1 {
+		t.Fatal(paths)
+	}
+
+	seed, err := os.ReadFile(paths[0])
+	if err != nil || !bytes.Equal(seed, bankPair(aux)) {
+		t.Fatal("probe changed startup banks", err)
+	}
+
+	report, err := os.ReadFile(filepath.Join(filepath.Dir(paths[0]), "provisioning.txt"))
+	if err != nil || !bytes.Contains(report, []byte("disposable=true recovery_probe=true")) {
+		t.Fatal(err, string(report))
 	}
 }

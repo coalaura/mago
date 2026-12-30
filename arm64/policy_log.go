@@ -30,21 +30,24 @@ type provisionLogSource struct {
 // Child stderr and the USB restore transport are independent streams. Match
 // fixed markers without retaining complete logs or logging identity values.
 type provisioningTrace struct {
-	clock                               ucrtClock
-	exchange                            ucrtExchange
-	machine                             uint64
-	ucrtHTTP                            int
-	statusFromGuest                     bool
-	requests, responses                 int
-	nonceReset, normalWrite             bool
-	pairedWrite, recoveryWrite          bool
-	dcrtFailed                          bool
-	warnings                            io.Writer
-	pending                             []byte
-	oversized                           bool
-	unsupported, warnedUCRT, warnedSkip bool
-	rejectedUCRT                        bool
-	continuedDCRT                       atomic.Bool
+	clock                                                      ucrtClock
+	exchange                                                   ucrtExchange
+	machine                                                    uint64
+	ucrtHTTP                                                   int
+	statusFromGuest                                            bool
+	requests, responses                                        int
+	latestOutcome, latestCheck                                 string
+	issueStarted, ownerKey, pkaUnsupported, attestationMissing bool
+	latestFailure, latestRetry, latestAppleError               bool
+	nonceReset, normalWrite                                    bool
+	pairedWrite, recoveryWrite                                 bool
+	dcrtFailed                                                 bool
+	warnings                                                   io.Writer
+	pending                                                    []byte
+	oversized                                                  bool
+	unsupported, warnedUCRT, warnedSkip                        bool
+	rejectedUCRT                                               bool
+	continuedDCRT                                              atomic.Bool
 }
 
 // Compare both first extents against one candidate and one firmware attempt.
@@ -155,12 +158,40 @@ func (trace *provisioningTrace) observe(line []byte) {
 	line = bytes.TrimSpace(raw)
 	if bytes.Equal(line, []byte(ucrtURL)) {
 		trace.requests++
+		trace.latestOutcome = "awaiting_response"
+		trace.latestCheck = "unavailable"
+		trace.latestFailure = false
+		trace.latestRetry = false
+		trace.latestAppleError = false
 		trace.ucrtHTTP = 0
 		trace.statusFromGuest = false
 		trace.rejectedUCRT = false
 	}
 
+	switch {
+	case bytes.Contains(line, []byte("avp_pka: unsupported host")):
+		trace.pkaUnsupported = true
+	case bytes.Contains(line, []byte("oik initialized")):
+		trace.ownerKey = true
+	case bytes.Contains(line, []byte("Host does not support restore attestation")) || bytes.Contains(line, []byte("(optional): RestoreAttestation")):
+		trace.attestationMissing = true
+	case bytes.Contains(line, []byte("Issuing UCRT request")):
+		trace.issueStarted = true
+	case bytes.HasPrefix(line, []byte("Retrieving production UCRT failed")) || ucrtBadRequest(line):
+		trace.latestFailure = true
+	}
+
 	pending := trace.exchange.pending
+
+	// Snapshot before RESPONSE END clears the exchange. Store only fixed
+	// categories and header presence, never the request or error identifier.
+	if trace.exchange.response && bytes.Equal(line, []byte("----------RESPONSE END----------")) {
+		trace.latestOutcome = trace.exchange.outcome()
+		trace.latestCheck = trace.exchange.requestCheck
+		trace.latestRetry = trace.exchange.retryAfter
+		trace.latestAppleError = trace.exchange.appleError
+	}
+
 	trace.exchange.observe(raw, trace.machine, trace.warnings)
 
 	if pending && trace.exchange.response {
@@ -223,6 +254,26 @@ func (trace *provisioningTrace) summary(w io.Writer) {
 		source = "response"
 	}
 
+	outcome := trace.latestOutcome
+	if outcome == "" {
+		outcome = "unseen"
+
+		if trace.issueStarted || trace.latestFailure {
+			outcome = "guest_attempt_only"
+		}
+	}
+
+	if trace.statusFromGuest && trace.ucrtHTTP == 400 {
+		outcome = "guest_reported_400"
+	}
+
+	fields := trace.latestCheck
+	if fields == "" {
+		fields = "unavailable"
+	}
+
+	fmt.Fprintf(w, "VMApple | UCRT last_outcome=%s request_fields=%s guest_failure=%t apple_error_id_present=%t retry_after_present=%t\n", outcome, fields, trace.latestFailure, trace.latestAppleError, trace.latestRetry)
+	fmt.Fprintf(w, "VMApple | restore context owner_key_initialized=%t pka_unsupported_host=%t attestation_missing_marker=%t (markers only)\n", trace.ownerKey, trace.pkaUnsupported, trace.attestationMissing)
 	fmt.Fprintf(w, "VMApple | UCRT requests_seen=%d responses_seen=%d last_http_source=%s (serial evidence)\n", trace.requests, trace.responses, source)
 	fmt.Fprintf(w, "VMApple | provisioning UCRT_last_http=%d UCRT_failure_seen=%t remote_nonce_reset_seen=%t DCRT_failure_seen=%t DCRT_unsupported_type_1=%t normal_skip_seen=%t normal_write_seen=%t paired_write_seen=%t recovery_write_seen=%t (serial markers only, zero HTTP means unseen)\n",
 		trace.ucrtHTTP, trace.warnedUCRT, trace.nonceReset, trace.dcrtFailed, trace.unsupported, trace.warnedSkip, trace.normalWrite, trace.pairedWrite, trace.recoveryWrite)
@@ -433,6 +484,10 @@ func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []boot
 
 	if len(evidence.reads) != 0 {
 		fmt.Fprintf(w, "Last boot attempt iBoot+kernel offset match=%s (read evidence only, execution unverified)\n", evidence.reads.match(payloads))
+	}
+
+	if trace.latestOutcome == "bad_request_empty" {
+		fmt.Fprintln(w, "VMApple | UCRT request reached an HTTP responder. No response body was declared. The rejection reason and device eligibility remain unknown.")
 	}
 
 	if seen["normal_policy_offered"] != 0 && seen["normal_policy_request"] == 0 {
