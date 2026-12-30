@@ -306,7 +306,7 @@ impl Capture {
         }
     }
 
-    pub(super) fn present(&mut self, width: usize, height: usize, bgra: Vec<u8>) {
+    pub(super) fn present(&mut self, width: usize, height: usize, bgra: Vec<u8>) -> Vec<u8> {
         if width == 0
             || height == 0
             || width > 8192
@@ -314,7 +314,7 @@ impl Capture {
             || width * height * 4 != bgra.len()
             || bgra.len() > MAX_FRAME_BYTES
         {
-            return;
+            return bgra;
         }
         let video = Video {
             width,
@@ -327,7 +327,12 @@ impl Capture {
             self.next = Instant::now();
             eprintln!("VMApple | framebuffer source=PVG {width}x{height}");
         }
-        self.presented = Some((video, bgra));
+        // The VM thread alone owns both buffers. Recycle the previous front
+        // buffer only after a complete paint replaced it.
+        self.presented
+            .replace((video, bgra))
+            .map(|(_, old)| old)
+            .unwrap_or_default()
     }
 
     pub fn backend(&self) -> &'static str {

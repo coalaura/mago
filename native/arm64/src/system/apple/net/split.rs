@@ -106,7 +106,28 @@ impl Hello {
     }
 }
 
+// A private endpoint disconnected from the VM. Never relax the real
+// network's public-address filter for the standalone check.
+pub(super) fn local_probe(
+    p: &ConsommeParams,
+    port: u16,
+) -> anyhow::Result<impl FnMut(Option<&[u8]>, &mut Adapter) -> anyhow::Result<()>> {
+    let cfg = Split::new(p);
+    let mut flow = Flow::new(
+        &cfg,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        cfg.now(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("local TCP endpoint unavailable"))?;
+    Ok(move |frame: Option<&[u8]>, adapter: &mut Adapter| {
+        flow.link.incoming = frame.map(<[u8]>::to_vec);
+        anyhow::ensure!(flow.pump(cfg.now(), adapter), "local TCP endpoint closed");
+        Ok(())
+    })
+}
+
 struct Flow {
+    initial: Option<u32>,
     hello: Hello,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -151,6 +172,7 @@ impl Flow {
         sock.listen((*target.ip(), target.port())).ok()?;
         let handle = sockets.add(sock);
         Some(Self {
+            initial: None,
             iface,
             sockets,
             handle,
@@ -271,6 +293,12 @@ impl Flow {
     fn pump(&mut self, now: Instant, adapter: &mut Adapter) -> bool {
         self.iface.poll(now, &mut self.link, &mut self.sockets);
         if self.relay(now, adapter).is_err() {
+            let counter = if matches!(self.upstream, Upstream::Connected(_)) {
+                &adapter.drops.split_relay_error
+            } else {
+                &adapter.drops.split_dial_error
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
             self.upstream = Upstream::Failed;
             adapter.drops.split_errors.fetch_add(1, Ordering::Relaxed);
             self.sockets.get_mut::<Socket>(self.handle).abort();
@@ -326,7 +354,7 @@ impl Split {
         Instant::from_millis(self.start.elapsed().as_millis() as i64)
     }
     pub(super) fn submit(&mut self, eth: &[u8], adapter: &mut Adapter) -> bool {
-        let Some((key, _, flags)) = handshake(eth, true) else {
+        let Some((key, expected, flags)) = handshake(eth, true) else {
             return false;
         };
         let target = SocketAddrV4::new(
@@ -344,18 +372,34 @@ impl Split {
             return false;
         }
         let now = self.now();
+        // The guest may recycle a source port after giving up on a SYN.
+        // Never feed the new sequence number to the stale half-open socket.
+        // Leave established streams and their original retransmissions alone.
+        if flags == TCP_SYN
+            && self.flows.get(&key).is_some_and(|f| {
+                matches!(f.upstream, Upstream::Pending) && f.initial != Some(expected)
+            })
+        {
+            self.flows.remove(&key);
+            adapter
+                .drops
+                .split_restarted
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if !self.flows.contains_key(&key) {
             if flags != TCP_SYN {
                 return true;
             }
             if self.flows.len() >= MAX_FLOWS {
+                adapter.drops.split_capacity.fetch_add(1, Ordering::Relaxed);
                 adapter.drops.split_errors.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-            let Some(flow) = Flow::new(self, target, now) else {
+            let Some(mut flow) = Flow::new(self, target, now) else {
                 adapter.drops.split_errors.fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            flow.initial = Some(expected);
             self.flows.insert(key, flow);
             adapter.drops.split_syn.fetch_add(1, Ordering::Relaxed);
         }
@@ -370,12 +414,47 @@ impl Split {
     }
     pub(super) fn poll(&mut self, adapter: &mut Adapter) {
         let now = self.now();
-        self.flows.retain(|_, f| f.pump(now, adapter));
+        self.flows.retain(|_, f| {
+            // Reserve capacity for later services even when the guest
+            // abandons a group of parallel connects without sending RST.
+            if matches!(f.upstream, Upstream::Pending) && now - f.last >= Timeout::from_secs(30) {
+                adapter.drops.split_expired.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            f.pump(now, adapter)
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replace_only_stale_initial_sequences() {
+        use super::super::{Adapter, DefaultPool, HEADER, TcpMode, probe::segment};
+        use super::*;
+        let mut p = ConsommeParams::new().unwrap();
+        p.client_mac.0 = [2, 1, 2, 3, 4, 5];
+        p.allow_host_local_access = true;
+        let mut split = Split::new(&p);
+        let pool = DefaultPool::new();
+        let (rx, _) = mpsc::sync_channel(8);
+        let mut adapter = Adapter {
+            mode: TcpMode::Split,
+            driver: pool.driver(),
+            pending_syn: Vec::new(),
+            drops: Default::default(),
+            rx,
+        };
+        for seq in [100, 200] {
+            assert!(split.submit(&segment(443, seq, 0, TCP_SYN, &[])[HEADER..], &mut adapter));
+            assert_eq!(split.flows.len(), 1);
+        }
+        assert_eq!(adapter.drops.split_restarted.load(Ordering::Relaxed), 1);
+        assert_eq!(adapter.drops.split_open.load(Ordering::Relaxed), 0);
+        split.start -= Duration::from_secs(31);
+        split.poll(&mut adapter);
+        assert!(split.flows.is_empty());
+    }
     #[test]
     fn restrict_targets() {
         for dest in [

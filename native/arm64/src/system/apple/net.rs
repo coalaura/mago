@@ -1,6 +1,7 @@
 //! Modern VirtIO network device. The worker owns the userspace NAT and never
 //! sees guest pointers. Only the VP touches the two split rings and IRQ state.
 
+mod probe;
 mod split;
 use super::queue::{Dma, Queue};
 use anyhow::{Result, ensure};
@@ -11,6 +12,7 @@ use pal_async::{
     driver::Driver,
     timer::{Instant, PolledTimer},
 };
+pub use probe::check_network;
 use std::{
     pin::Pin,
     sync::{
@@ -259,6 +261,11 @@ struct Drops {
     split_open: AtomicU64,
     split_connected: AtomicU64,
     split_errors: AtomicU64,
+    split_capacity: AtomicU64,
+    split_expired: AtomicU64,
+    split_dial_error: AtomicU64,
+    split_relay_error: AtomicU64,
+    split_restarted: AtomicU64,
     split_dialing: AtomicU64,
     split_hello: AtomicU64,
     split_tbsc: AtomicU64,
@@ -492,8 +499,9 @@ impl Adapter {
         let Some((tuple, expected, flags)) = handshake(frame, true) else {
             return false;
         };
-        self.pending_syn
-            .retain(|old| old.created.elapsed() < Duration::from_secs(60));
+        // Never suppress a retry after the split endpoint expires.
+        let ttl = Duration::from_secs(if self.mode == TcpMode::Split { 30 } else { 60 });
+        self.pending_syn.retain(|old| old.created.elapsed() < ttl);
         if let Some(i) = self.pending_syn.iter().position(|old| old.tuple == tuple) {
             let old = &self.pending_syn[i];
             if flags == TCP_SYN && expected == old.expected {
@@ -505,7 +513,7 @@ impl Adapter {
                     self.drops
                         .outstanding_retries
                         .fetch_add(1, Ordering::Relaxed);
-                    if matches!(self.mode, TcpMode::Wire | TcpMode::Minimal) {
+                    if matches!(self.mode, TcpMode::Wire | TcpMode::Minimal | TcpMode::Split) {
                         return true;
                     }
                     if self.rx.try_send(reply.clone()).is_ok() {
@@ -819,6 +827,63 @@ impl RxDelivery {
         self.mac_mismatch += u64::from(frame.get(..6) != Some(mac));
     }
 }
+// Do not retain frame contents, addresses or names.
+#[derive(Default)]
+struct LinkCounters {
+    arp: u64,
+    ipv4: u64,
+    ipv6: u64,
+    other: u64,
+    discover: u64,
+    request: u64,
+}
+
+impl LinkCounters {
+    fn observe(&mut self, eth: &[u8]) {
+        match eth.get(12..14) {
+            Some([8, 6]) => self.arp += 1,
+            Some([0x86, 0xdd]) => self.ipv6 += 1,
+            Some([8, 0]) => {
+                self.ipv4 += 1;
+                if let Some(Packet::Udp(DHCP_SERVER_PORT)) = Packet::parse(eth, true) {
+                    let off = 14 + usize::from(eth[14] & 15) * 4;
+                    let end = 14 + usize::from(u16::from_be_bytes([eth[16], eth[17]]));
+                    let len = usize::from(u16::from_be_bytes([eth[off + 4], eth[off + 5]]));
+                    if off + len > end
+                        || len < 248
+                        || eth.get(off + 244..off + 248) != Some(&[99, 130, 83, 99])
+                    {
+                        return;
+                    }
+                    let mut opts = &eth[off + 248..off + len];
+                    while let Some((&code, tail)) = opts.split_first() {
+                        opts = tail;
+                        if code == 0 {
+                            continue;
+                        }
+                        if code == 255 {
+                            break;
+                        }
+                        let Some((&n, rest)) = opts.split_first() else {
+                            break;
+                        };
+                        if rest.len() < n as usize {
+                            break;
+                        }
+                        if code == 53 && n == 1 {
+                            self.discover += u64::from(rest[0] == 1);
+                            self.request += u64::from(rest[0] == 3);
+                            break;
+                        }
+                        opts = &rest[n as usize..];
+                    }
+                }
+            }
+            _ => self.other += 1,
+        }
+    }
+}
+
 pub(super) struct Net {
     delivery: RxDelivery,
     mode: TcpMode,
@@ -833,6 +898,7 @@ pub(super) struct Net {
     traffic: Traffic,
     last_tcp: Option<WallInstant>,
     validated_rx: u64,
+    link: LinkCounters,
     dhcp_tx: u64,
     dhcp_rx: u64,
     dns_tx: u64,
@@ -881,6 +947,7 @@ impl Net {
             validated_rx: 0,
             delivery: RxDelivery::default(),
             mode,
+            link: LinkCounters::default(),
             dhcp_tx: 0,
             dhcp_rx: 0,
             dns_tx: 0,
@@ -912,6 +979,18 @@ impl Net {
     }
 
     pub fn report(&self, ready: bool) {
+        let c = &self.link;
+        eprintln!(
+            "VMApple | link tx arp={} ipv4={} ipv6={} other={} discover={} request={} offer={} ack={}",
+            c.arp,
+            c.ipv4,
+            c.ipv6,
+            c.other,
+            c.discover,
+            c.request,
+            self.traffic.offers,
+            self.traffic.acks
+        );
         eprintln!(
             "VMApple | VirtIO net ready={ready} tx={} rx={} queue_drops={} nat_rejected={} rx_drops={} DHCPv4_tx/rx={}/{} DNSv4_tx/rx={}/{}",
             self.sent,
@@ -935,6 +1014,14 @@ impl Net {
             );
             if self.mode == TcpMode::Split {
                 let d = &self.drops;
+                eprintln!(
+                    "VMApple | TCP flow capacity={} half_open_expired={} restarted={} dial_errors={} relay_errors={}",
+                    d.split_capacity.load(Ordering::Relaxed),
+                    d.split_expired.load(Ordering::Relaxed),
+                    d.split_restarted.load(Ordering::Relaxed),
+                    d.split_dial_error.load(Ordering::Relaxed),
+                    d.split_relay_error.load(Ordering::Relaxed)
+                );
                 eprintln!(
                     "VMApple | TCP split syn={} established={} upstream_connected={} errors={}",
                     d.split_syn.load(Ordering::Relaxed),
@@ -1086,6 +1173,7 @@ impl Net {
                     }
                 }
 
+                self.link.observe(&frame[HEADER..]);
                 if let Err(err) = self.tx.try_send(frame) {
                     ensure!(!err.is_disconnected(), "VMApple NAT worker stopped");
                     self.dropped += 1;
@@ -1359,48 +1447,7 @@ mod tests {
     use super::super::{Cache, Devices};
     use super::*;
 
-    fn segment(port: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
-        let mut frame = vec![0; HEADER + 14 + 20 + 24];
-        frame.extend_from_slice(payload);
-        let eth = &mut frame[HEADER..];
-        eth[..14].copy_from_slice(&[0x52, 0x55, 10, 0, 0, 1, 2, 1, 2, 3, 4, 5, 8, 0]);
-        let (ip, tcp) = eth[14..].split_at_mut(20);
-        ip.copy_from_slice(&[
-            0x45,
-            0,
-            0,
-            44 + payload.len() as u8,
-            0,
-            0,
-            0,
-            0,
-            64,
-            6,
-            0,
-            0,
-            10,
-            0,
-            0,
-            2,
-            127,
-            0,
-            0,
-            1,
-        ]);
-        let sum = checksum(ip, 0);
-        ip[10..12].copy_from_slice(&sum.to_be_bytes());
-        tcp[..2].copy_from_slice(&40000u16.to_be_bytes());
-        tcp[2..4].copy_from_slice(&port.to_be_bytes());
-        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12..16].copy_from_slice(&[0x60, flags, 0xff, 0xff]);
-        if flags & 2 != 0 {
-            tcp[20..24].copy_from_slice(&[2, 4, 0xff, 0xff]);
-        }
-        let sum = tcp_checksum(ip, tcp);
-        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
-        frame
-    }
+    use super::probe::segment;
 
     #[test]
     fn checksum_offload_roundtrip() {
@@ -1700,7 +1747,10 @@ mod tests {
         task.join().unwrap();
         assert_eq!(
             stats.syn_replies.load(Ordering::Relaxed),
-            u64::from(!matches!(mode, TcpMode::Wire | TcpMode::Minimal))
+            u64::from(!matches!(
+                mode,
+                TcpMode::Wire | TcpMode::Minimal | TcpMode::Split
+            ))
         );
         assert_eq!(stats.outstanding_retries.load(Ordering::Relaxed), 1);
         assert_eq!(stats.matched.load(Ordering::Relaxed), 1);
@@ -1712,20 +1762,15 @@ mod tests {
     fn dhcp_discover_gets_an_offer() {
         let mac = [2, 1, 2, 3, 4, 5];
         let mut net = Net::new(mac).unwrap();
-        let mut packet = vec![0; HEADER + 14 + 20 + 8 + 300];
-        let eth = &mut packet[HEADER..];
-        eth[..6].fill(255);
-        eth[6..12].copy_from_slice(&mac);
-        eth[12..14].copy_from_slice(&[8, 0]);
-        // IPv4 broadcast, 328 bytes. UDP checksum omitted, legal for IPv4.
-        eth[14..34].copy_from_slice(&[
-            0x45, 0, 1, 72, 0, 0, 0, 0, 64, 17, 0x79, 0xa6, 0, 0, 0, 0, 255, 255, 255, 255,
-        ]);
-        eth[34..42].copy_from_slice(&[0, 68, 0, 67, 1, 52, 0, 0]);
-        let bootp = &mut eth[42..];
-        bootp[..8].copy_from_slice(&[1, 1, 6, 0, 1, 2, 3, 4]);
-        bootp[28..34].copy_from_slice(&mac);
-        bootp[236..244].copy_from_slice(&[99, 130, 83, 99, 53, 1, 1, 255]);
+        let packet = probe::discover(mac);
+        let eth = &packet[HEADER..];
+        let mut link = LinkCounters::default();
+        for n in 0..eth.len() {
+            link.observe(&eth[..n]);
+        }
+        link.observe(eth);
+        assert_eq!(link.discover, 1);
+        assert_eq!(link.request, 0);
         assert_eq!(Packet::parse(eth, true), Some(Packet::Udp(67)));
         net.tx.try_send(packet).unwrap();
         let frame = net.rx.recv_timeout(Duration::from_secs(2)).unwrap();

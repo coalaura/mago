@@ -228,6 +228,10 @@ pub(super) struct UserspaceTrace {
     window_signaled: u64,
     socket_errors: [u64; 5],
     reboots: u64,
+    window_exec: u64,
+    window_exec_error: u64,
+    window_exec_errno: u32,
+    window_proxies: u64,
     window_starts: u64,
     window_exits: u64,
     window_aborts: u64,
@@ -477,9 +481,11 @@ impl UserspaceTrace {
                 let spawn = selector == SYS_POSIX_SPAWN;
                 self.spawns += u64::from(spawn);
                 let path = frame.x[usize::from(spawn)];
-                trap.detail = Detail::Image(
-                    target_hint(ram, &diagnostic_mmu(live), path).unwrap_or("unknown"),
-                );
+                let hint = target_hint(ram, &diagnostic_mmu(live), path).unwrap_or("unknown");
+                if hint == "WindowServer" {
+                    self.window_exec += 1;
+                }
+                trap.detail = Detail::Image(hint);
                 &mut self.lifecycle_lines
             }
             _ => {
@@ -496,22 +502,24 @@ impl UserspaceTrace {
         }
         // Keep a separate bounded budget for late launches when the
         // general getpid/exit budgets have already been spent.
-        let priority = matches!(
-            selector,
-            SYS_GETPID | SYS_EXIT | SYS_ABORT_WITH_PAYLOAD | SYS_TERMINATE_WITH_PAYLOAD
-        ) && matches!(
-            image,
-            "WindowServer"
-                | "bootpolicyd"
-                | "bootpolicyhelper"
-                | "mobileactivationd"
-                | "activationd"
-                | "activationfired"
-                | "ActivationUI"
-                | "Activate Mac"
-                | "Mac Activation"
-                | "MobileActivation"
-        );
+        let window_exec = matches!(trap.detail, Detail::Image("WindowServer"));
+        let priority = window_exec
+            || matches!(
+                selector,
+                SYS_GETPID | SYS_EXIT | SYS_ABORT_WITH_PAYLOAD | SYS_TERMINATE_WITH_PAYLOAD
+            ) && matches!(
+                image,
+                "WindowServer"
+                    | "bootpolicyd"
+                    | "bootpolicyhelper"
+                    | "mobileactivationd"
+                    | "activationd"
+                    | "activationfired"
+                    | "ActivationUI"
+                    | "Activate Mac"
+                    | "Mac Activation"
+                    | "MobileActivation"
+            );
         let lines = if priority {
             &mut self.priority_lines
         } else {
@@ -527,6 +535,7 @@ impl UserspaceTrace {
 
         // Keep matching connection outcomes beyond the detail limit.
         if silent
+            || window_exec
             || matches!(
                 selector,
                 SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_CONNECTX | SYS_GETPID
@@ -579,6 +588,16 @@ impl UserspaceTrace {
             self.provision_calls[1],
             self.provision_calls[2],
             self.provision_calls[3]
+        );
+        eprintln!(
+            "VMApple | WindowServer startup proxy={} exec={} exec_errors={} last_errno={} entries={} reaped={} abrt={}",
+            self.window_proxies,
+            self.window_exec,
+            self.window_exec_error,
+            self.window_exec_errno,
+            self.window_starts,
+            self.window_reaped,
+            self.window_sigabrt
         );
         eprintln!(
             "VMApple | WindowServer diagnosis cache_frames={} repeated_stacks={} unresolved={}",
@@ -649,6 +668,15 @@ impl UserspaceTrace {
             pid: None,
             startup_image: startup_image_hint(ram, mmu, frame.x[31]),
         };
+        if space.startup_hint() == "xpcproxy" && window_proxy(ram, mmu, frame.x[31]) {
+            self.window_proxies += 1;
+            if self.window_proxies.is_power_of_two() {
+                eprintln!(
+                    "VMApple | WindowServer proxy space={} instructions={instructions}",
+                    space.id
+                );
+            }
+        }
         if space.startup_hint() == "WindowServer" {
             self.window_starts += 1;
             if self.window_starts <= 16 || self.window_starts.is_power_of_two() {
@@ -663,6 +691,13 @@ impl UserspaceTrace {
                 name,
                 "launchd"
                     | "recoveryosd"
+                    | "configd"
+                    | "mDNSResponder"
+                    | "networkd"
+                    | "trustd"
+                    | "nsurlsessiond"
+                    | "timed"
+                    | "softwareupdated"
                     | "Recovery"
                     | "RecoveryOS"
                     | "Recovery Assistant"
@@ -735,6 +770,11 @@ impl UserspaceTrace {
 
             value
         };
+
+        if matches!(trap.detail, Detail::Image("WindowServer")) && errno != 0 {
+            self.window_exec_error += 1;
+            self.window_exec_errno = errno as u32;
+        }
 
         if trap.selector == SYS_GETPID && errno == 0 && (1..=99999).contains(&frame.x[0]) {
             let pid = frame.x[0] as u32;
@@ -1007,6 +1047,23 @@ fn destination(ram: &GuestMemory, mmu: &Mmu, frame: &Frame, selector: i32) -> Op
     Some((family, u16::from_be_bytes(port)))
 }
 
+// Only recognize exact launchd job labels at argv[1]. A proxy may exit
+// before exec. Do not count this as an entry or log raw argument strings.
+fn window_proxy(ram: &GuestMemory, live: &Mmu, sp: u64) -> bool {
+    let mmu = diagnostic_mmu(live);
+    let mut args = [0; 32];
+    if read_ram(ram, &mmu, sp, &mut args).is_none() {
+        return false;
+    }
+    let argc = u64::from_le_bytes(args[8..16].try_into().unwrap());
+    if !(2..=MAX_STACK_ENTRIES).contains(&argc) {
+        return false;
+    }
+    let address = u64::from_le_bytes(args[24..32].try_into().unwrap());
+    let mut name = [0; 23];
+    read_ram(ram, &mmu, address, &mut name).is_some() && &name == b"com.apple.WindowServer\0"
+}
+
 fn target_hint(ram: &GuestMemory, mmu: &Mmu, address: u64) -> Option<&'static str> {
     let mut path = [0; MAX_STARTUP_ENTRY_BYTES];
     let mut used = 0;
@@ -1093,6 +1150,19 @@ fn read_ram(ram: &GuestMemory, mmu: &Mmu, mut address: u64, mut output: &mut [u8
 mod tests {
     use super::*;
     use crate::system::BASE;
+
+    #[test]
+    fn window_proxy_requires_exact_job_label() {
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mmu = Mmu::default();
+        ram.write_plain(8, &2u64).unwrap();
+        ram.write_plain(24, &(BASE + 128)).unwrap();
+        ram.write_at(128, b"com.apple.WindowServer\0").unwrap();
+        assert!(window_proxy(&ram, &mmu, BASE));
+        ram.write_at(128, b"com.apple.WindowServer.extra\0")
+            .unwrap();
+        assert!(!window_proxy(&ram, &mmu, BASE));
+    }
 
     #[test]
     fn bounded_stack_hint_crosses_pages_and_redacts_unknown_names() {

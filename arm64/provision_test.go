@@ -538,3 +538,46 @@ func TestSplitEvidenceSeparateFromPolicy(t *testing.T) {
 		t.Fatal(buf.String())
 	}
 }
+
+func TestBootStartupStages(t *testing.T) {
+	var (
+		b   bootEvidence
+		out bytes.Buffer
+	)
+
+	lines := []string{
+		"link tx arp=0 ipv4=0 ipv6=4 other=0 discover=0 request=0 offer=0 ack=0 PRIVATE",
+		"PVG pacing hz=12 ticks=120 doorbells=60 fault_reads=0 firmware=2 early=3 product=0",
+		"PVG copy calls=20 unchanged=20 painted=0 failed=0 denied=0 headless=0 width=1920 height=1080",
+		"PVG state online=true channels=4 mappings=8 epochs=6 boundary=false retained=false unpainted=0 held=0",
+		"WindowServer startup proxy=1 exec=0 exec_errors=0 last_errno=0 entries=0 reaped=0 abrt=0",
+		"WindowServer spaces=0 exit_requests=0 abort_requests=0",
+		"link tx arp=0 ipv4=1 ipv6=4 other=0 discover=1 request=1 offer=1 ack=PRIVATE",
+	}
+
+	for _, line := range lines {
+		b.observe([]byte("VMApple | " + line))
+	}
+
+	b.report(nil, &out)
+
+	wants := []string{"stage=no_ipv4_tx", "stage=online_before_first_boundary", "stage=proxy_without_entry", "calls=20 unchanged=20", "hz=12 ticks=120"}
+
+	for _, want := range wants {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %s in %s", want, out.String())
+		}
+	}
+
+	if strings.Contains(out.String(), "PRIVATE") {
+		t.Fatal("untrusted detail")
+	}
+
+	b.observe([]byte("VMApple | boot attempt=2 trial=true"))
+	out.Reset()
+	b.report(nil, &out)
+
+	if strings.Contains(out.String(), "stage=") {
+		t.Fatal(out.String())
+	}
+}

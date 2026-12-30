@@ -9,7 +9,6 @@ mod net;
 mod pci;
 pub(super) mod platform;
 mod pvg;
-pub use pvg::check_pvg;
 mod queue;
 mod usb;
 mod xnu;
@@ -34,6 +33,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use virt_support_gic::Distributor;
 
+pub use net::check_network;
+pub use pvg::check_pvg;
 pub(super) use xnu::{RestoreWatch, booted, waiting_for_host};
 pub use xnu::{cold_boot, xnu};
 

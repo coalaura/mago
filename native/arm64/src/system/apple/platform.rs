@@ -204,7 +204,13 @@ impl Vp {
             let e = &dev.platform.efi;
             let surface = (e.selected == 0 && e.display == 0 && e.mode != 0)
                 .then_some((e.base, e.length, e.stride, e.depth));
-            capture.efi_display(dev.board, WIDTH, HEIGHT, surface);
+            // The Reims device owns the advertised mode when enabled.
+            let (width, height) = if dev.platform.pvg.is_some() {
+                super::pvg::BOOT_SIZE
+            } else {
+                (WIDTH, HEIGHT)
+            };
+            capture.efi_display(dev.board, width, height, surface);
         }
         if pa & !0xffff == GPIO {
             self.gic

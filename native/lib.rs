@@ -46,6 +46,7 @@ fn run_arm64(args: impl Iterator<Item = OsString>) -> ! {
             .map(|iterations| {
                 mago_arm64::probe(iterations).map(|suite| print_arm64_probe(&suite, verbose))
             }),
+        (Some("network-check"), None, None, None) => Some(mago_arm64::check_network()),
         (Some("vulkan"), None, None, None) => {
             Some(mago_arm64::vulkan::probe().and_then(|(kind, version)| {
                 eprintln!("VMApple | Vulkan probe readback=true device_type={kind} api={version}");

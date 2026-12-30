@@ -15,6 +15,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub(super) const BOOT_SIZE: (u32, u32) = pvg::MAGO_BOOT_SIZE;
 const GFX_IRQ: u32 = 32 + 0x11;
 const IOSFC_IRQ: u32 = 32 + 0x10;
 
@@ -453,7 +454,32 @@ impl Fifo {
     }
 }
 
+fn refresh_period(hz: u32) -> Result<Duration> {
+    let hz = if hz == 0 { 60 } else { hz };
+    ensure!((5..=120).contains(&hz), "PVG refresh rate out of range");
+    Ok(Duration::from_nanos(1_000_000_000 / u64::from(hz)))
+}
+
+#[derive(Default)]
+struct Output {
+    back: Vec<u8>,
+    unchanged: u64,
+    copies: u64,
+    no_viewer: u64,
+    doorbells: u64,
+    fault_reads: u64,
+    width: u64,
+    height: u64,
+    ticks: u64,
+    early: u64,
+    product: u64,
+    firmware: u64,
+}
+
 pub(super) struct Display {
+    out: Output,
+    period: Duration,
+    next_report: Instant,
     fifo: Fifo,
     id: u64,
     mem: Box<Memory>,
@@ -475,6 +501,8 @@ impl Drop for Display {
 }
 impl Display {
     pub fn new(board: Board, ram: &GuestMemory) -> Result<Self> {
+        let hz = std::env::var("MAGO_ARM64_PVG_HZ").unwrap_or_default();
+        let period = refresh_period(if hz.is_empty() { 0 } else { hz.parse()? })?;
         let mem = Box::new(Memory {
             maps: Mutex::default(),
             handoff: Mutex::default(),
@@ -521,6 +549,9 @@ impl Display {
         );
         eprintln!("VMApple | PVG Reims ABI={abi_version} backend=Vulkan guest_page_shift=14");
         Ok(Self {
+            period,
+            next_report: Instant::now() + Duration::from_secs(30),
+            out: Output::default(),
             fifo: Fifo::default(),
             id: dev.handle,
             mem,
@@ -601,9 +632,13 @@ impl Display {
         ensure!(rc == 0, "PVG MMIO failed offset={off:#x} status={rc}");
         if gfx && !load {
             self.fifo.register(off, val as u32);
+            self.out.doorbells += u64::from(off == 0x1020);
         }
         if load {
             buf.copy_from_slice(&val.to_le_bytes()[..buf.len()]);
+            if gfx && off == 0x102c && val != 0 {
+                self.out.fault_reads += 1;
+            }
             if gfx && off == 0x1034 {
                 self.negotiated = val as u32;
             }
@@ -625,7 +660,14 @@ impl Display {
             return Ok(false);
         }
         if tick {
-            self.next = now + Duration::from_micros(16667);
+            // Pace display polls only. FIFO doorbells and completion
+            // interrupts remain immediate, even with a slow virtual CPU.
+            self.next = now + self.period;
+            self.out.ticks += 1;
+            if now >= self.next_report {
+                self.next_report = now + Duration::from_secs(30);
+                self.report_display();
+            }
             ensure!(
                 unsafe { reims_vgpu_qemu_device_poll(self.id) } == 0,
                 "PVG poll failed"
@@ -675,9 +717,9 @@ impl Display {
                 }
                 HostActionKind::ScanoutUpdate => {
                     self.fifo.updates += 1;
-                    if let Some(video) = capture.as_deref_mut() {
-                        self.present(video, action);
-                    }
+                    // The CPU scanout copy also acknowledges a present. Skipping
+                    // it without --watch/--capture-dir can stall all child FIFOs.
+                    self.present(capture.as_deref_mut(), action);
                 }
                 _ => {}
             }
@@ -699,14 +741,22 @@ impl Display {
                     &mut generation,
                 )
             };
-            if status == 0 && kind == 1 {
-                self.present(video, HostAction::scanout_gen(id, w, h, generation));
+            if status == 0 {
+                match kind {
+                    0 => self.out.firmware += 1,
+                    1 => {
+                        self.out.early += 1;
+                        self.present(Some(video), HostAction::scanout_gen(id, w, h, generation));
+                    }
+                    2 => self.out.product += 1,
+                    _ => {}
+                }
             }
         }
         self.invalidate(cache)?;
         Ok(irq)
     }
-    fn present(&mut self, video: &mut Capture, a: HostAction) {
+    fn present(&mut self, video: Option<&mut Capture>, a: HostAction) {
         let mut allow = 0;
         if unsafe { reims_vgpu_qemu_scanout_may_paint(self.id, a.a0 as u32, &mut allow) } != 0
             || allow == 0
@@ -719,12 +769,17 @@ impl Display {
             self.failed += 1;
             return;
         }
-        let mut pixels = vec![0; (w * h * 4) as usize];
+        let o = &mut self.out;
+        o.width = w;
+        o.height = h;
+        o.copies += 1;
+        o.no_viewer += u64::from(video.is_none());
+        o.back.resize((w * h * 4) as usize, 0);
         let rc = unsafe {
             reims_vgpu_qemu_scanout_copy(
                 self.id,
                 a.a0 as u32,
-                pixels.as_mut_ptr(),
+                o.back.as_mut_ptr(),
                 (4 * w) as u32,
                 w as u32,
                 h as u32,
@@ -733,12 +788,63 @@ impl Display {
         };
         if rc == 0 {
             self.scans += 1;
-            video.present(w as usize, h as usize, pixels);
-        } else if rc != REIMS_VGPU_QEMU_EMPTY {
+            if let Some(video) = video {
+                o.back = video.present(w as usize, h as usize, std::mem::take(&mut o.back));
+            }
+        } else if rc == REIMS_VGPU_QEMU_EMPTY {
+            o.unchanged += 1;
+        } else {
             self.failed += 1;
         }
     }
+    fn report_display(&self) {
+        let o = &self.out;
+        let hz = 1_000_000_000 / self.period.as_nanos();
+        eprintln!(
+            "VMApple | PVG pacing hz={hz} ticks={} doorbells={} fault_reads={} firmware={} early={} product={}",
+            o.ticks, o.doorbells, o.fault_reads, o.firmware, o.early, o.product
+        );
+        eprintln!(
+            "VMApple | PVG copy calls={} unchanged={} painted={} failed={} denied={} headless={} width={} height={}",
+            o.copies,
+            o.unchanged,
+            self.scans,
+            self.failed,
+            self.fifo.denied,
+            o.no_viewer,
+            o.width,
+            o.height
+        );
+        if let Some(d) = pvg::mago_display(self.id) {
+            eprintln!(
+                "VMApple | PVG state online={} channels={} mappings={} epochs={} boundary={} retained={} unpainted={} held={}",
+                d.online,
+                d.channels,
+                d.mappings,
+                d.epochs,
+                d.boundary,
+                d.retained,
+                d.unpainted,
+                d.held
+            );
+        }
+        let [
+            black,
+            present,
+            mapper,
+            vulkan,
+            display,
+            channel,
+            draw,
+            other,
+        ] = pvg::observe::sink::mago_categories();
+        eprintln!(
+            "VMApple | PVG categories black={black} present={present} mapper={mapper} vulkan={vulkan} display={display} channel={channel} draw={draw} other={other}"
+        );
+    }
+
     pub fn report(&self) {
+        self.report_display();
         if let Ok(h) = self.mem.handoff.lock() {
             eprintln!(
                 "VMApple | PVG mapper published={} register_reads={} kva_reads={} misses={}",
@@ -824,6 +930,29 @@ pub fn check_pvg() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Check an actual RAM-backed frame at the advertised mode. Probe both
+    // corners to detect wrong pitch, truncated mappings and channel swaps.
+    let (w, h) = BOOT_SIZE;
+    let stride = w * 4;
+    let len = stride * h;
+    let offset = 2u64 << 20;
+    let mut fb = vec![0; len as usize];
+    ram.write_at(offset, &[1, 2, 3, 255])?;
+    ram.write_at(offset + u64::from(len) - 4, &[4, 5, 6, 255])?;
+    display.access(
+        true,
+        0x1210,
+        &mut (board.base + offset).to_le_bytes(),
+        false,
+        &mut cache,
+    )?;
+    display.access(true, 0x1228, &mut stride.to_le_bytes(), false, &mut cache)?;
+    let rc = unsafe { reims_vgpu_qemu_efi_console_copy(display.id, fb.as_mut_ptr(), stride, w, h) };
+    ensure!(
+        rc == 0 && fb[..3] == [1, 2, 3] && fb[fb.len() - 4..fb.len() - 1] == [4, 5, 6],
+        "PVG EFI readback failed (status={rc})"
+    );
+    eprintln!("VMApple | PVG probe EFI_readback=true width={w} height={h}");
     display.report();
     eprintln!("VMApple | PVG probe DeviceInfo=true stamp=0x700 irq=true");
     Ok(())
@@ -832,6 +961,13 @@ pub fn check_pvg() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_display_polling() {
+        assert_eq!(refresh_period(0).unwrap(), refresh_period(60).unwrap());
+        assert_eq!(refresh_period(12).unwrap().as_micros(), 83333);
+        assert!(refresh_period(4).is_err());
+        assert!(refresh_period(121).is_err());
+    }
     #[test]
     fn gpa_callbacks_stay_inside_ram() {
         let board = Board::apple(65536);

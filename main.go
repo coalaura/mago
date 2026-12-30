@@ -26,8 +26,9 @@ type options struct {
 	restorePolicy, wallClock, input                                  bool
 	diagnoseProvisioning, provisionSession, resumeMacOS              bool
 	verifyProvisioning                                               bool
+	pvgHz                                                            int
 	tcpMode                                                          string
-	pvg, checkVulkan                                                 bool
+	pvg, checkVulkan, checkNetwork                                   bool
 	shutdownGrace, powerHold                                         time.Duration
 	repairOnly, repairBoot, inspectISC, tryMacOS, probeRecovery      bool
 	nvramFrom, restoreLog, runtimeLog                                string
@@ -298,6 +299,12 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "try-macos",
 		Usage: "With --boot, try normal startup without the recovery command. Both disk images stay read-only and guest changes are discarded",
 	}, &cli.BoolFlag{
+		Name:  "check-network",
+		Usage: "Test DHCP and split TCP with synthetic packets and a local listener, without a guest or external server",
+	}, &cli.IntFlag{
+		Name:  "pvg-hz",
+		Usage: "Limit PVG display polling to 5–120 Hz (default 60). Try 12 for a software CPU",
+	}, &cli.BoolFlag{
 		Name:  "check-vulkan",
 		Usage: "Check offscreen Vulkan and PVG DeviceInfo, completion and IRQ without starting a guest",
 	}, &cli.BoolFlag{
@@ -400,6 +407,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			timeout:              cmd.Duration("boot-timeout"),
 			tcpMode:              cmd.String("tcp-mode"),
 			pvg:                  cmd.Bool("pvg"),
+			checkNetwork:         cmd.Bool("check-network"),
+			pvgHz:                cmd.Int("pvg-hz"),
 			checkVulkan:          cmd.Bool("check-vulkan"),
 			powerHold:            cmd.Duration("power-hold"),
 			shutdownGrace:        cmd.Duration("shutdown-grace"),
@@ -455,8 +464,10 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		}
 
 		switch {
-		case opts.checkVulkan && (bootSet || liveBootOptions || bootConflict || firmwareSet || persistent || bootModeConflict || opts.diagnoseProvisioning || opts.probeRecovery || opts.tryMacOS || opts.repairOnly || opts.restorePolicy || opts.restoreLog != "" || opts.runtimeLog != ""):
-			return options{}, errors.New("--check-vulkan runs without a guest")
+		case cmd.IsSet("pvg-hz") && (!opts.pvg || opts.pvgHz < 5 || opts.pvgHz > 120):
+			return options{}, errors.New("--pvg-hz requires --pvg and a rate between 5 and 120")
+		case (opts.checkVulkan || opts.checkNetwork) && (opts.checkNetwork && opts.checkVulkan || bootSet || liveBootOptions || bootConflict || firmwareSet || persistent || bootModeConflict || opts.diagnoseProvisioning || opts.probeRecovery || opts.tryMacOS || opts.repairOnly || opts.restorePolicy || opts.restoreLog != "" || opts.runtimeLog != ""):
+			return options{}, errors.New("run one standalone check without a guest")
 		case opts.pvg && !bootSet:
 			return options{}, errors.New("--pvg requires --boot")
 		case opts.probeRecovery && (!bootSet || provisioningConflict || persistent || opts.diagnoseProvisioning):
@@ -701,6 +712,8 @@ func execute(ctx context.Context, opts options) error {
 			BootTimeout:          opts.timeout,
 			TCPMode:              opts.tcpMode,
 			PVG:                  opts.pvg,
+			PVGHz:                opts.pvgHz,
+			CheckNetwork:         opts.checkNetwork,
 			CheckVulkan:          opts.checkVulkan,
 			ShutdownGrace:        opts.shutdownGrace,
 			PowerHold:            opts.powerHold,

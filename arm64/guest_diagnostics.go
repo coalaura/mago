@@ -9,6 +9,13 @@ import (
 )
 
 const (
+	pacingFormat            = "PVG pacing hz=%d ticks=%d doorbells=%d fault_reads=%d firmware=%d early=%d product=%d"
+	copyFormat              = "PVG copy calls=%d unchanged=%d painted=%d failed=%d denied=%d headless=%d width=%d height=%d"
+	stateFormat             = "PVG state online=%t channels=%d mappings=%d epochs=%d boundary=%t retained=%t unpainted=%d held=%d"
+	categoryFormat          = "PVG categories black=%d present=%d mapper=%d vulkan=%d display=%d channel=%d draw=%d other=%d"
+	linkFormat              = "link tx arp=%d ipv4=%d ipv6=%d other=%d discover=%d request=%d offer=%d ack=%d"
+	flowFormat              = "TCP flow capacity=%d half_open_expired=%d restarted=%d dial_errors=%d relay_errors=%d"
+	launchFormat            = "WindowServer startup proxy=%d exec=%d exec_errors=%d last_errno=%d entries=%d reaped=%d abrt=%d"
 	relayFormat             = "TCP relay bytes_out=%d bytes_in=%d client_hello=%d tbsc_hello=%d tbsc_reply=%d"
 	splitFormat             = "TCP split syn=%d established=%d upstream_connected=%d errors=%d"
 	windowDiagnosisFormat   = "WindowServer diagnosis cache_frames=%d repeated_stacks=%d unresolved=%d"
@@ -26,9 +33,13 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	online, boundary, retained bool
+	proxy, exec, execErrors    uint64
+	link                       [8]uint64
+
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [12]string
+	snapshots                                           [19]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -43,6 +54,91 @@ type guestDiagnostics struct {
 	requested, negotiated, efi, pngs, channels          uint64
 	fifo, ring, guestOff, hostStop, flushed             bool
 	backend                                             string
+}
+
+// Keep only cumulative, fully parsed counters. No untrusted suffixes.
+func (d *guestDiagnostics) numeric(line []byte, slot int, format string, count int) ([8]uint64, bool) {
+	var (
+		values [8]uint64
+		args   [8]any
+	)
+
+	for index := range count {
+		args[index] = &values[index]
+	}
+
+	_, err := fmt.Sscanf(string(line), format, args[:count]...)
+	if err != nil {
+		return values, false
+	}
+
+	for index := range count {
+		args[index] = values[index]
+	}
+
+	d.snapshots[slot] = fmt.Sprintf(format, args[:count]...)
+
+	return values, true
+}
+
+func (b *bootEvidence) checkpoints(w io.Writer) {
+	d := &b.diagnostics
+	if d.snapshots[16] != "" {
+		stage := "no_ipv4_tx"
+
+		switch {
+		case b.network.lease || d.link[7] > 0:
+			stage = "ack_observed"
+		case d.link[5] > 0:
+			stage = "request_without_ack"
+		case d.link[6] > 0:
+			stage = "offer_without_request"
+		case d.link[4] > 0:
+			stage = "discover_without_offer"
+		case d.link[1] > 0:
+			stage = "ipv4_without_dhcp_exchange"
+		}
+
+		fmt.Fprintf(w, "VMApple | network startup stage=%s\n", stage)
+	}
+
+	if d.snapshots[14] != "" {
+		stage := "waiting_for_online"
+
+		switch {
+		case d.boundary && d.retained && d.painted > 0:
+			stage = "retained_and_paint_observed"
+		case d.boundary && d.retained:
+			stage = "retained_without_paint"
+		case d.boundary:
+			stage = "boundary_without_retained_frame"
+		case d.online:
+			stage = "online_before_first_boundary"
+		}
+
+		fmt.Fprintf(w, "VMApple | PVG startup stage=%s\n", stage)
+	}
+
+	if b.windowSummary {
+		stage := "no_entry_observed"
+
+		switch {
+		case d.abrt > 0:
+			stage = "abort_observed"
+		case d.signaled > 0:
+			stage = "signal_observed"
+		case b.windowSpaces > 0:
+			stage = "entry_observed"
+		case d.execErrors > 0:
+			stage = "exec_error"
+		case d.exec > 0:
+			stage = "exec_without_entry"
+		case d.proxy > 0:
+			stage = "proxy_without_entry"
+		}
+
+		fmt.Fprintf(w, "VMApple | WindowServer stage=%s (launch hints only)\n", stage)
+	}
 }
 
 func (d *guestDiagnostics) observe(line []byte) {
@@ -65,6 +161,36 @@ func (d *guestDiagnostics) observe(line []byte) {
 	var values [9]uint64
 
 	switch {
+	case bytes.HasPrefix(line, []byte("PVG pacing ")):
+		d.numeric(line, 12, pacingFormat, 7)
+	case bytes.HasPrefix(line, []byte("PVG copy ")):
+		d.numeric(line, 13, copyFormat, 8)
+	case bytes.HasPrefix(line, []byte("PVG state ")):
+		var retained bool
+
+		_, err := fmt.Sscanf(string(line), stateFormat, &x, &a, &b, &c, &y, &retained, &e, &f)
+		if err == nil {
+			d.online = x
+			d.boundary = y
+			d.retained = retained
+			d.snapshots[14] = fmt.Sprintf(stateFormat, x, a, b, c, y, retained, e, f)
+		}
+	case bytes.HasPrefix(line, []byte("PVG categories ")):
+		d.numeric(line, 15, categoryFormat, 8)
+	case bytes.HasPrefix(line, []byte("link tx ")):
+		counters, ok := d.numeric(line, 16, linkFormat, 8)
+		if ok {
+			d.link = counters
+		}
+	case bytes.HasPrefix(line, []byte("TCP flow ")):
+		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("WindowServer startup ")):
+		counters, ok := d.numeric(line, 18, launchFormat, 7)
+		if ok {
+			d.proxy = counters[0]
+			d.exec = counters[1]
+			d.execErrors = counters[2]
+		}
 	case bytes.HasPrefix(line, []byte("PVG mapping ")):
 		_, err := fmt.Sscanf(string(line), pvgMappingFormat, &values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &values[6], &x)
 		if err == nil {

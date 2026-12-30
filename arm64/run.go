@@ -27,7 +27,8 @@ type Options struct {
 	NVRAMFrom, RestoreLog, RuntimeLog                   string
 	BootTimeout, ShutdownGrace, PowerHold               time.Duration
 	TCPMode                                             string
-	PVG, CheckVulkan                                    bool
+	PVGHz                                               int
+	PVG, CheckVulkan, CheckNetwork                      bool
 	VerifyProvisioning                                  bool
 	session                                             *sessionInventory
 	bootEvidence                                        []bootExtents
@@ -57,8 +58,12 @@ func Run(ctx context.Context, opts Options) error {
 	persistent := opts.ProvisionSession || opts.ResumeMacOS
 	provisioningConflict := otherBootMode || restoreRequested || opts.RepairOnly || opts.Kernel != "" || opts.Initrd != "" || opts.Iterations != 0 || opts.RestoreLocalPolicy
 
-	if opts.CheckVulkan && (opts.Boot != "" || persistent || provisioningConflict || liveOptions || opts.DiagnoseProvisioning || opts.ProbeRecovery || opts.RestoreLog != "" || opts.RuntimeLog != "") {
-		return errors.New("Vulkan check requires standalone mode")
+	if opts.PVGHz != 0 && (!opts.PVG || opts.PVGHz < 5 || opts.PVGHz > 120) {
+		return errors.New("invalid PVG refresh rate")
+	}
+
+	if (opts.CheckVulkan || opts.CheckNetwork) && (opts.CheckVulkan && opts.CheckNetwork || opts.Boot != "" || persistent || provisioningConflict || liveOptions || opts.DiagnoseProvisioning || opts.ProbeRecovery || opts.RestoreLog != "" || opts.RuntimeLog != "") {
+		return errors.New("run one standalone check without a guest")
 	}
 
 	if opts.ProbeRecovery && (opts.Boot == "" || provisioningConflict || persistent || opts.DiagnoseProvisioning || opts.Firmware != "" || opts.RestoreLog != "") {
@@ -226,6 +231,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	switch {
+	case opts.CheckNetwork:
+		message = "Checking DHCP and split TCP loopback"
+		args = append(args, "network-check")
 	case opts.CheckVulkan:
 		message = "Checking offscreen Vulkan and PVG DeviceInfo writeback"
 		args = append(args, "vulkan")
@@ -744,6 +752,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 
 	cmd.Env = append(cmd.Environ(),
 		"MAGO_ARM64_TCP_MODE="+mode,
+		"MAGO_ARM64_PVG_HZ="+strconv.Itoa(opts.PVGHz),
 		"MAGO_ARM64_PVG="+strconv.FormatBool(opts.PVG),
 		"MAGO_ARM64_POWER_HOLD_MS="+strconv.FormatInt(hold.Milliseconds(), 10),
 		"MAGO_ARM64_SHUTDOWN_GRACE_MS="+strconv.FormatInt(grace.Milliseconds(), 10),

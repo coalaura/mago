@@ -308,6 +308,7 @@ func (b *bootEvidence) report(payloads []bootExtents, w io.Writer) bool {
 		fmt.Fprintf(w, "VMApple | display evidence WindowServer_spaces=%d (entry hints only)\n", b.windowSpaces)
 	}
 
+	b.checkpoints(w)
 	b.diagnostics.report(w)
 
 	return installed && b.desktop
