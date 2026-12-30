@@ -1,6 +1,7 @@
 //! Single-core ARMv8-A board. The guest physical map is independent of
 //! host pointers. OpenVMM owns the RAM, PL011, GIC and device lifecycle.
 mod apple;
+pub use apple::check_pvg;
 mod atomic;
 mod barrier;
 mod board;

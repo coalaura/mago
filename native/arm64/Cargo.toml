@@ -24,6 +24,7 @@ pal_async.workspace = true
 png = "=0.17.16"
 serial_core.workspace = true
 serial_pl011.workspace = true
+smoltcp = { workspace = true, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "std"] }
 sparse_mmap.workspace = true
 state_unit.workspace = true
 virt.workspace = true

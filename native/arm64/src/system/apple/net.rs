@@ -1,6 +1,7 @@
 //! Modern VirtIO network device. The worker owns the userspace NAT and never
 //! sees guest pointers. Only the VP touches the two split rings and IRQ state.
 
+mod split;
 use super::queue::{Dma, Queue};
 use anyhow::{Result, ensure};
 use consomme::{ChecksumState, Client, Consomme, ConsommeParams};
@@ -61,6 +62,7 @@ enum TcpMode {
     Wire,
     Minimal,
     Offload,
+    Split,
 }
 
 impl TcpMode {
@@ -70,6 +72,7 @@ impl TcpMode {
             Ok("standard") => Ok(Self::Standard),
             Ok("software") => Ok(Self::Software),
             Ok("wire") => Ok(Self::Wire),
+            Ok("split") => Ok(Self::Split),
             Ok("offload") => Ok(Self::Offload),
             Ok("minimal") => Ok(Self::Minimal),
             _ => anyhow::bail!("invalid VMApple TCP mode"),
@@ -194,9 +197,8 @@ fn tls_vector<'a>(input: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
     Some(value)
 }
 
-// Only examine a complete ClientHello at the start of one TCP segment.
-// A matching cleartext server name is a destination hint. Never retain it,
-// follow pointers, reassemble streams or inspect encrypted application data.
+// A complete plaintext ClientHello may come from the packet observer or
+// the split relay's ordered prefix. Retain only the endpoint match.
 fn ucrt_hello(mut input: &[u8]) -> Option<bool> {
     let hello = tls_vector(&mut input, 3)?;
     let mut fields = hello.get(34..)?;
@@ -253,6 +255,16 @@ fn tls_hint(counts: &mut [u64; 4], eth: &[u8], tx: bool, packet: &Option<Packet>
 
 #[derive(Default)]
 struct Drops {
+    split_syn: AtomicU64,
+    split_open: AtomicU64,
+    split_connected: AtomicU64,
+    split_errors: AtomicU64,
+    split_dialing: AtomicU64,
+    split_hello: AtomicU64,
+    split_tbsc: AtomicU64,
+    split_tbsc_reply: AtomicU64,
+    split_written: AtomicU64,
+    split_read: AtomicU64,
     rx: AtomicU64,
     limited_mss: AtomicU64,
     syn_replies: AtomicU64,
@@ -626,6 +638,7 @@ fn worker(
         drops: Arc::clone(&drops),
         rx,
     };
+    let mut split = (mode == TcpMode::Split).then(|| split::Split::new(&params));
     let mut stack = Consomme::new(params);
     let mut timer = PolledTimer::new(&adapter.driver);
     let mut deadline = Instant::now();
@@ -635,6 +648,9 @@ fn worker(
             match Pin::new(&mut tx).poll_next(cx) {
                 Poll::Ready(Some(frame)) => {
                     if !adapter.repeat_syn_ack(&frame[HEADER..])
+                        && !split
+                            .as_mut()
+                            .is_some_and(|s| s.submit(&frame[HEADER..], &mut adapter))
                         && let Err(reason) =
                             stack.access(&mut adapter).send(&frame[HEADER..], &CHECKSUM)
                     {
@@ -672,6 +688,9 @@ fn worker(
             }
         }
 
+        if let Some(s) = &mut split {
+            s.poll(&mut adapter);
+        }
         stack.access(&mut adapter).poll(cx);
         // Retry pending DNS and transport work even without fresh TX.
         if timer.poll_until(cx, deadline).is_ready() {
@@ -875,7 +894,7 @@ impl Net {
     pub fn offer_checksum(&self) -> bool {
         !matches!(
             self.mode,
-            TcpMode::Software | TcpMode::Wire | TcpMode::Minimal
+            TcpMode::Software | TcpMode::Wire | TcpMode::Minimal | TcpMode::Split
         )
     }
 
@@ -914,6 +933,24 @@ impl Net {
                 self.drops.completed.load(Ordering::Relaxed),
                 self.validated_rx
             );
+            if self.mode == TcpMode::Split {
+                let d = &self.drops;
+                eprintln!(
+                    "VMApple | TCP split syn={} established={} upstream_connected={} errors={}",
+                    d.split_syn.load(Ordering::Relaxed),
+                    d.split_open.load(Ordering::Relaxed),
+                    d.split_connected.load(Ordering::Relaxed),
+                    d.split_errors.load(Ordering::Relaxed)
+                );
+                eprintln!(
+                    "VMApple | TCP relay bytes_out={} bytes_in={} client_hello={} tbsc_hello={} tbsc_reply={}",
+                    d.split_written.load(Ordering::Relaxed),
+                    d.split_read.load(Ordering::Relaxed),
+                    d.split_hello.load(Ordering::Relaxed),
+                    d.split_tbsc.load(Ordering::Relaxed),
+                    d.split_tbsc_reply.load(Ordering::Relaxed)
+                );
+            }
             let rx = &self.delivery;
             eprintln!(
                 "VMApple | TCP assist tx_negotiated={} tx_completed={} tx_rejected={} rx_partial={} unchanged={} swapped={} changed={} remapped={}",
@@ -1436,6 +1473,17 @@ mod tests {
         h.extend_from_slice(b"tbsc.apple.com");
         h[2] = (h.len() - 3) as u8;
         assert_eq!(ucrt_hello(&h), Some(true));
+        let mut record = vec![22, 3, 1, 0, (h.len() + 1) as u8, 1];
+        record.extend_from_slice(&h);
+        for at in 0..record.len() {
+            let stats = Drops::default();
+            let mut probe = split::Hello::default();
+            probe.observe(&record[..at], &stats);
+            assert_eq!(stats.split_tbsc.load(Ordering::Relaxed), 0);
+            probe.observe(&record[at..], &stats);
+            probe.observe(&record, &stats);
+            assert_eq!(stats.split_tbsc.load(Ordering::Relaxed), 1);
+        }
         for n in 0..h.len() {
             assert_eq!(ucrt_hello(&h[..n]), None)
         }
@@ -1553,6 +1601,7 @@ mod tests {
     #[test]
     fn tcp_worker_handshake_and_data() {
         for mode in [
+            TcpMode::Split,
             TcpMode::Offload,
             TcpMode::Standard,
             TcpMode::Compat,
@@ -1598,7 +1647,10 @@ mod tests {
         assert_eq!(Packet::parse(eth, false), Some(Packet::Tcp(port, 0x12, 0)));
         assert_eq!(checksum(&eth[14..34], 0), 0);
         assert_eq!(tcp_checksum(&eth[14..34], &eth[34..]), 0);
-        assert_eq!(stats.limited_mss.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.limited_mss.load(Ordering::Relaxed),
+            u64::from(mode != TcpMode::Split)
+        );
         assert_eq!(&eth[42..46], &101u32.to_be_bytes());
         let ack = u32::from_be_bytes(eth[38..42].try_into().unwrap()).wrapping_add(1);
         tx.try_send(syn).unwrap();
@@ -1610,7 +1662,19 @@ mod tests {
         tx.try_send(segment(port, 101, ack, 0x18, b"hello"))
             .unwrap();
         listener.set_nonblocking(true).unwrap();
-        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = WallInstant::now() + timeout;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && WallInstant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("missing host connection in {mode:?}: {e}"),
+            }
+        };
         stream.set_read_timeout(Some(timeout)).unwrap();
         let mut buf = [0; 5];
         stream.read_exact(&mut buf).unwrap();
@@ -1628,6 +1692,10 @@ mod tests {
             }
         }
         assert!(received);
+        if mode == TcpMode::Split {
+            assert_eq!(stats.split_connected.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.split_open.load(Ordering::Relaxed), 1);
+        }
         tx.close_channel();
         task.join().unwrap();
         assert_eq!(

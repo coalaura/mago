@@ -299,7 +299,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "With --boot, try normal startup without the recovery command. Both disk images stay read-only and guest changes are discarded",
 	}, &cli.BoolFlag{
 		Name:  "check-vulkan",
-		Usage: "Run an offscreen Vulkan clear and readback without starting a guest",
+		Usage: "Check offscreen Vulkan and PVG DeviceInfo, completion and IRQ without starting a guest",
 	}, &cli.BoolFlag{
 		Name:  "pvg",
 		Usage: "Experimental ARM64 Vulkan display for an existing disk boot. Requires a Vulkan driver",
@@ -308,7 +308,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "On disk boot (including after --install), enable VirtIO networking via user-mode NAT (outbound host network access)",
 	}, &cli.StringFlag{
 		Name:  "tcp-mode",
-		Usage: "VirtIO NAT TCP mode with --network or --provision-session. compat (default) declines window scaling, standard preserves TCP options, software preserves options and disables checksum hints, wire also delivers exact IPv4 lengths and uses a single source of TCP retransmissions, minimal uses software checksums and negotiates MSS only on plain SYNs, offload negotiates bidirectional checksum assistance",
+		Usage: "VirtIO NAT TCP mode with --network or --provision-session. compat (default) declines window scaling, standard preserves TCP options, software preserves options and disables checksum hints, wire also delivers exact IPv4 lengths and uses a single source of TCP retransmissions, minimal uses software checksums and negotiates MSS only on plain SYNs, offload negotiates bidirectional checksum assistance, split uses smoltcp for public IPv4 HTTPS",
 	}, &cli.DurationFlag{
 		Name:  "power-hold",
 		Usage: "Disk boot power key pulse (100ms to 3s, shorter than shutdown grace, default 150ms)",
@@ -487,8 +487,8 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return options{}, errors.New("--verify-provisioning requires --provision-session")
 		case cmd.IsSet("tcp-mode") && !opts.network && !opts.provisionSession:
 			return options{}, errors.New("--tcp-mode requires --network or --provision-session")
-		case cmd.IsSet("tcp-mode") && opts.tcpMode != "compat" && opts.tcpMode != "software" && opts.tcpMode != "standard" && opts.tcpMode != "wire" && opts.tcpMode != "minimal" && opts.tcpMode != "offload":
-			return options{}, errors.New("--tcp-mode must be compat, standard, software, wire, minimal or offload")
+		case cmd.IsSet("tcp-mode") && opts.tcpMode != "compat" && opts.tcpMode != "software" && opts.tcpMode != "standard" && opts.tcpMode != "wire" && opts.tcpMode != "minimal" && opts.tcpMode != "offload" && opts.tcpMode != "split":
+			return options{}, errors.New("--tcp-mode must be compat, standard, software, wire, minimal, offload or split")
 		case cmd.IsSet("shutdown-grace") && (opts.shutdownGrace < time.Second || opts.shutdownGrace > 5*time.Minute):
 			return options{}, errors.New("--shutdown-grace must be between 1s and 5m")
 		case opts.timeout < 0:

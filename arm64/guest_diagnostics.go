@@ -9,6 +9,11 @@ import (
 )
 
 const (
+	relayFormat             = "TCP relay bytes_out=%d bytes_in=%d client_hello=%d tbsc_hello=%d tbsc_reply=%d"
+	splitFormat             = "TCP split syn=%d established=%d upstream_connected=%d errors=%d"
+	windowDiagnosisFormat   = "WindowServer diagnosis cache_frames=%d repeated_stacks=%d unresolved=%d"
+	pvgEventsFormat         = "PVG events mapping=%d stamp=%d device_info=%d other=%d"
+	pvgMappingFormat        = "PVG mapping mapped=%d released=%d refused=%d fragmented=%d bad_release=%d root_stamp=%d expected=%d info_nonempty=%t"
 	tcpAssistFormat         = "TCP assist tx_negotiated=%t tx_completed=%d tx_rejected=%d rx_partial=%d unchanged=%d swapped=%d changed=%d remapped=%d"
 	vulkanProbeFormat       = "Vulkan probe readback=%t"
 	pvgFIFOFormat           = "PVG FIFO kicks=%d advances=%d sampled=%d decode_errors=%d producer=%d consumer=%d stamp_writes=%d updates=%d denied=%d"
@@ -21,21 +26,23 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
-	snapshots                                   [7]string
-	endpoint                                    bool
-	questions, nameHints                        uint64
-	trial                                       string
-	probes, termination, render, hasPainted     bool
-	minimal, clientHello, serverHello, alerts   uint64
-	pthread, kill, terminate, payload, abrt     uint64
-	drains, gfxIRQ, surfaceIRQ, painted, failed uint64
-	pending, socket, lifecycle, pvg, frame      bool
-	repeats, resets, wrong, slow                uint64
-	clear, timeout, refused, reset, other       uint64
-	reaped, signaled, reboots                   uint64
-	requested, negotiated, efi, pngs, channels  uint64
-	fifo, ring, guestOff, hostStop, flushed     bool
-	backend                                     string
+	splitSeen                                           bool
+	syn, established, connected, helloFlows, replyFlows uint64
+	snapshots                                           [12]string
+	endpoint                                            bool
+	questions, nameHints                                uint64
+	trial                                               string
+	probes, termination, render, hasPainted             bool
+	minimal, clientHello, serverHello, alerts           uint64
+	pthread, kill, terminate, payload, abrt             uint64
+	drains, gfxIRQ, surfaceIRQ, painted, failed         uint64
+	pending, socket, lifecycle, pvg, frame              bool
+	repeats, resets, wrong, slow                        uint64
+	clear, timeout, refused, reset, other               uint64
+	reaped, signaled, reboots                           uint64
+	requested, negotiated, efi, pngs, channels          uint64
+	fifo, ring, guestOff, hostStop, flushed             bool
+	backend                                             string
 }
 
 func (d *guestDiagnostics) observe(line []byte) {
@@ -58,6 +65,37 @@ func (d *guestDiagnostics) observe(line []byte) {
 	var values [9]uint64
 
 	switch {
+	case bytes.HasPrefix(line, []byte("PVG mapping ")):
+		_, err := fmt.Sscanf(string(line), pvgMappingFormat, &values[0], &values[1], &values[2], &values[3], &values[4], &values[5], &values[6], &x)
+		if err == nil {
+			d.snapshots[7] = fmt.Sprintf(pvgMappingFormat, values[0], values[1], values[2], values[3], values[4], values[5], values[6], x)
+		}
+	case bytes.HasPrefix(line, []byte("PVG events ")):
+		_, err := fmt.Sscanf(string(line), pvgEventsFormat, &values[0], &values[1], &values[2], &values[3])
+		if err == nil {
+			d.snapshots[8] = fmt.Sprintf(pvgEventsFormat, values[0], values[1], values[2], values[3])
+		}
+	case bytes.HasPrefix(line, []byte("WindowServer diagnosis ")):
+		_, err := fmt.Sscanf(string(line), windowDiagnosisFormat, &values[0], &values[1], &values[2])
+		if err == nil {
+			d.snapshots[9] = fmt.Sprintf(windowDiagnosisFormat, values[0], values[1], values[2])
+		}
+	case bytes.HasPrefix(line, []byte("TCP split ")):
+		_, err := fmt.Sscanf(string(line), splitFormat, &values[0], &values[1], &values[2], &values[3])
+		if err == nil {
+			d.snapshots[10] = fmt.Sprintf(splitFormat, values[0], values[1], values[2], values[3])
+			d.splitSeen = true
+			d.syn = values[0]
+			d.established = values[1]
+			d.connected = values[2]
+		}
+	case bytes.HasPrefix(line, []byte("TCP relay ")):
+		_, err := fmt.Sscanf(string(line), relayFormat, &values[0], &values[1], &values[2], &values[3], &values[4])
+		if err == nil {
+			d.snapshots[11] = fmt.Sprintf(relayFormat, values[0], values[1], values[2], values[3], values[4])
+			d.helloFlows = values[3]
+			d.replyFlows = values[4]
+		}
 	case bytes.HasPrefix(line, []byte("TCP assist ")):
 		_, err := fmt.Sscanf(string(line), tcpAssistFormat, &x, &values[1], &values[2], &values[3], &values[4], &values[5], &values[6], &values[7])
 		if err == nil {
@@ -196,7 +234,42 @@ func (d *guestDiagnostics) observe(line []byte) {
 	}
 }
 
+// These observations have different scopes. An upstream socket may be for
+// any public HTTPS service. Only a cleartext name on that same stream
+// identifies the certificate endpoint. Neither proves issuance.
+func (d guestDiagnostics) splitReport(w io.Writer) {
+	if !d.splitSeen {
+		return
+	}
+
+	stage := "no_public_https_syn"
+
+	switch {
+	case d.connected > 0:
+		stage = "upstream_connected"
+	case d.established > 0:
+		stage = "guest_established"
+	case d.syn > 0:
+		stage = "waiting_for_guest_ack"
+	}
+
+	endpoint := "unseen"
+
+	switch {
+	case d.replyFlows > 0:
+		endpoint = "reply_bytes"
+	case d.helloFlows > 0:
+		endpoint = "client_hello"
+	case d.questions > 0:
+		endpoint = "dns_only"
+	}
+
+	fmt.Fprintf(w, "VMApple | recovery transport https=%s tbsc=%s (traffic only, issuance unverified)\n", stage, endpoint)
+}
+
 func (d guestDiagnostics) report(w io.Writer) {
+	d.splitReport(w)
+
 	for _, snapshot := range d.snapshots {
 		if snapshot != "" {
 			fmt.Fprintln(w, "VMApple | "+snapshot)

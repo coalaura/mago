@@ -1,6 +1,6 @@
 //! Optional VMApple MMIO display. The pre-PCI Reims device speaks the
 //! built-in AppleParavirtGPU protocol. Only the VP drives its ABI. Memory
-//! callbacks copy through GuestMemory and never export host pointers to RAM.
+//! callbacks borrow only validated runs from the fixed VMApple RAM allocation.
 use super::super::{Access, Mmu};
 use super::{Board, Cache, Distributor, PAGE, capture::Capture};
 use anyhow::{Result, ensure};
@@ -30,12 +30,28 @@ struct Handoff {
     misses: u64,
 }
 
+const GPU_PAGE: usize = 1 << 14;
+
+#[derive(Default)]
+struct Mappings {
+    // A run can be borrowed more than once. Never release the backing
+    // allocation here: it belongs to GuestMemory, through device_destroy.
+    live: std::collections::HashMap<(usize, usize), usize>,
+    mapped: u64,
+    released: u64,
+    refused: u64,
+    fragmented: u64,
+    bad_release: u64,
+}
+
 struct Memory {
+    maps: Mutex<Mappings>,
     handoff: Mutex<Handoff>,
     board: Board,
     ram: GuestMemory,
     start: Instant,
     dirty: Mutex<Vec<(u64, usize)>>,
+    overflow: AtomicBool,
     wake: AtomicBool,
 }
 
@@ -82,6 +98,140 @@ unsafe extern "C" fn write(ctx: *mut c_void, pa: u64, src: *const u8, len: usize
         -1
     }
 }
+// ARM64 Reims ABI v20. Allocation/SharedMem supplies a single fixed view
+// on Windows and Unix. Do not copy fragmented pages into a bounce buffer:
+// consumers require a live alias, including while a view is retained.
+unsafe extern "C" fn map_pages(
+    ctx: *mut c_void,
+    gpas: *const u64,
+    count: usize,
+    out: *mut *mut c_void,
+    failure: *mut pvg::qemu::host_ops::ReimsVgpuMapPagesFailure,
+) -> i32 {
+    if out.is_null() || ctx.is_null() {
+        return -1;
+    }
+    unsafe {
+        out.write(std::ptr::null_mut());
+        if !failure.is_null() {
+            failure.write(Default::default());
+        }
+    }
+    let m = unsafe { context(ctx) };
+    let Ok(mut maps) = m.maps.lock() else {
+        return -1;
+    };
+    let run = (|| {
+        if gpas.is_null()
+            || count == 0
+            || count > m.board.size / GPU_PAGE
+            || maps.live.len() >= 65536
+        {
+            return None;
+        }
+        // Reims owns an array of count guest page addresses for this callback.
+        let pages = unsafe { std::slice::from_raw_parts(gpas, count) };
+        let len = count.checked_mul(GPU_PAGE)?;
+        let offset = m.board.ram(pages[0], len)? as usize;
+        if offset % GPU_PAGE != 0 {
+            return None;
+        }
+        if !pages
+            .iter()
+            .enumerate()
+            .all(|(i, &pa)| pa == pages[0] + (i * GPU_PAGE) as u64)
+        {
+            maps.fragmented += 1;
+            return None;
+        }
+        let (base, size) = m.ram.full_mapping()?;
+        if offset.checked_add(len)? > size {
+            return None;
+        }
+        Some((unsafe { base.add(offset) }, len))
+    })();
+    let Some((ptr, len)) = run else {
+        maps.refused += 1;
+        if maps.refused.is_power_of_two() {
+            eprintln!(
+                "VMApple | PVG mapping refused count={} pages={} fragmented={}",
+                maps.refused, count, maps.fragmented
+            );
+        }
+        return -1;
+    };
+    *maps.live.entry((ptr as usize, len)).or_default() += 1;
+    maps.mapped += 1;
+    unsafe { out.write(ptr.cast()) };
+    0
+}
+
+unsafe extern "C" fn unmap_pages(ctx: *mut c_void, ptr: *mut c_void, len: usize) {
+    if ctx.is_null() {
+        return;
+    }
+    let m = unsafe { context(ctx) };
+    let Ok(mut maps) = m.maps.lock() else { return };
+    let key = (ptr as usize, len);
+    let Some(n) = maps.live.get_mut(&key) else {
+        maps.bad_release += 1;
+        return;
+    };
+    *n -= 1;
+    if *n == 0 {
+        maps.live.remove(&key);
+    }
+    maps.released += 1;
+    // The ABI has no write flag. Conservatively invalidate all translated
+    // code pages covered by this view on the VP, even for read-only users.
+    if let Some((base, _)) = m.ram.full_mapping()
+        && let Ok(mut dirty) = m.dirty.lock()
+    {
+        let pa = m.board.base + (key.0 - base as usize) as u64;
+        if dirty.len() >= 65536 {
+            // Fail the next service instead of silently resuming stale code.
+            m.overflow.store(true, Ordering::Release);
+        } else if dirty.last() != Some(&(pa, len)) {
+            dirty.push((pa, len));
+        }
+    }
+    m.wake.store(true, Ordering::Release);
+}
+
+// Reims can import the board's RAM as a Vulkan buffer on capable
+// drivers. It caches the import process-wide. The single-VM native child
+// must therefore keep that same backing alive until it exits. ROM and
+// configuration pages in the larger allocation are never advertised.
+unsafe extern "C" fn regions(
+    ctx: *mut c_void,
+    out: *mut pvg::runtime::guest_ram::GuestRamRegion,
+    max: usize,
+) -> i32 {
+    static OWNER: std::sync::OnceLock<GuestMemory> = std::sync::OnceLock::new();
+    if max == 0 {
+        return 1;
+    }
+    if out.is_null() || ctx.is_null() {
+        return -1;
+    }
+    let m = unsafe { context(ctx) };
+    let Some((ptr, len)) = m.ram.full_mapping() else {
+        return -1;
+    };
+    if len < m.board.size || OWNER.get_or_init(|| m.ram.clone()).full_mapping() != Some((ptr, len))
+    {
+        return -1;
+    }
+    unsafe {
+        out.write(pvg::runtime::guest_ram::GuestRamRegion {
+            gpa_base: m.board.base,
+            host_va: ptr as u64,
+            len: m.board.size as u64,
+        })
+    };
+    1
+}
+
 unsafe extern "C" fn xreg(ctx: *mut c_void, index: u32, out: *mut u64) -> i32 {
     let m = unsafe { context(ctx) };
     let Ok(mut h) = m.handoff.lock() else {
@@ -191,6 +341,10 @@ struct Fifo {
     progress: u64,
     faults: u64,
     stamp_writes: u64,
+    expected: Option<u32>,
+    last_stamp: u32,
+    info_page: Option<u64>,
+    info_nonempty: bool,
     updates: u64,
     denied: u64,
     pending: bool,
@@ -212,6 +366,29 @@ impl Fifo {
         }
         if self.kicks <= 24 {
             eprintln!("VMApple | PVG register off={off:#x} value={value:#x}");
+        }
+    }
+
+    fn readback(&mut self, mem: &Memory) {
+        if self.expected.is_none() {
+            return;
+        }
+        if let Some(off) = mem.board.ram(self.base, 4) {
+            let mut word = [0; 4];
+            if mem.ram.read_at(off, &mut word).is_ok() {
+                let stamp = u32::from_le_bytes(word);
+                if stamp != self.last_stamp {
+                    self.last_stamp = stamp;
+                    self.stamp_writes += 1;
+                }
+            }
+        }
+        if !self.info_nonempty
+            && let Some(off) = self.info_page
+        {
+            let mut pairs = [0; 64];
+            self.info_nonempty =
+                mem.ram.read_at(off, &mut pairs).is_ok() && pairs.iter().any(|b| *b != 0);
         }
     }
 
@@ -244,6 +421,19 @@ impl Fifo {
             match arrival(&ring, &Observer(mem), cursor, head) {
                 Arrival::Packet(p) => {
                     self.decoded += 1;
+                    self.expected = Some(p.completion_stamp);
+                    if matches!(p.opcode, 0x3a | 0x2d) {
+                        use pvg::protocol::fifo::{DeviceInfoForm, decode_device_info};
+                        let form = if p.opcode == 0x3a {
+                            DeviceInfoForm::WithKeyLimit
+                        } else {
+                            DeviceInfoForm::WithoutKeyLimit
+                        };
+                        self.info_page = decode_device_info(form, &p.payload)
+                            .ok()
+                            .and_then(|q| mem.board.ram(u64::from(q.reply_pfn) << 14, GPU_PAGE));
+                        self.info_nonempty = false;
+                    }
                     eprintln!(
                         "VMApple | PVG consumed opcode={:#x} bytes={} waits={} completion={:#x} next={:#x}",
                         p.opcode,
@@ -286,11 +476,13 @@ impl Drop for Display {
 impl Display {
     pub fn new(board: Board, ram: &GuestMemory) -> Result<Self> {
         let mem = Box::new(Memory {
+            maps: Mutex::default(),
             handoff: Mutex::default(),
             board,
             ram: ram.clone(),
             start: Instant::now(),
             dirty: Mutex::default(),
+            overflow: AtomicBool::new(false),
             wake: AtomicBool::new(false),
         });
         let abi_version = REIMS_VGPU_QEMU_ABI_VERSION;
@@ -299,6 +491,9 @@ impl Display {
             abi_version,
             struct_size: size_of::<ReimsVgpuHostOps>() as u32,
             ctx: std::ptr::from_ref(&*mem).cast_mut().cast(),
+            guest_ram_regions: Some(regions),
+            map_pages: Some(map_pages),
+            unmap_pages: Some(unmap_pages),
             read_gpa: Some(read),
             read_xreg: Some(xreg),
             read_kva: Some(kva),
@@ -339,15 +534,16 @@ impl Display {
         })
     }
     fn invalidate(&mut self, cache: &mut Cache) -> Result<()> {
+        ensure!(
+            !self.mem.overflow.load(Ordering::Acquire),
+            "PVG invalidation backlog exceeded"
+        );
         let mut ranges = self
             .mem
             .dirty
             .lock()
             .map_err(|_| anyhow::anyhow!("PVG dirty list unavailable"))?;
         for (pa, len) in ranges.drain(..) {
-            if len == 4 && pa.wrapping_sub(self.fifo.base) < u64::from(self.fifo.start.min(16384)) {
-                self.fifo.stamp_writes += 1;
-            }
             for page in pa / PAGE..=(pa + len as u64 - 1) / PAGE {
                 cache.written(page * PAGE);
             }
@@ -454,6 +650,7 @@ impl Display {
                 );
             }
         }
+        self.fifo.readback(&self.mem);
         let mut irq = false;
         for _ in 0..256 {
             let mut action = HostAction::default();
@@ -548,7 +745,24 @@ impl Display {
                 h.published, h.register_reads, h.kva_reads, h.misses
             );
         }
+        let [map, stamp, device, other] = pvg::observe::sink::mago_refusals();
+        eprintln!(
+            "VMApple | PVG events mapping={map} stamp={stamp} device_info={device} other={other}"
+        );
         let q = &self.fifo;
+        if let Ok(m) = self.mem.maps.lock() {
+            eprintln!(
+                "VMApple | PVG mapping mapped={} released={} refused={} fragmented={} bad_release={} root_stamp={} expected={} info_nonempty={}",
+                m.mapped,
+                m.released,
+                m.refused,
+                m.fragmented,
+                m.bad_release,
+                q.last_stamp,
+                q.expected.unwrap_or_default(),
+                q.info_nonempty
+            );
+        }
         eprintln!(
             "VMApple | PVG FIFO kicks={} advances={} sampled={} decode_errors={} producer={} consumer={} stamp_writes={} updates={} denied={}",
             q.kicks,
@@ -568,6 +782,53 @@ impl Display {
     }
 }
 
+// Exercise the real device through MMIO, independently of any disk image.
+pub fn check_pvg() -> Result<()> {
+    use sparse_mmap::alloc::{Allocation, SharedMem};
+    let board = Board::apple(16 << 20);
+    let ram = GuestMemory::new(
+        "PVG probe",
+        SharedMem::new(Allocation::new(board.allocation())?),
+    );
+    let mut display = Display::new(board, &ram)?;
+    let mut cache = Cache::default();
+    let dist = Distributor::new(
+        board.gicd,
+        memory_range::MemoryRange::new(board.gicr..board.gicr + 0x20000),
+        288,
+    )?;
+    let pfn = (board.base >> 14) as u32;
+    // Guest FIFO header, CmdDeviceInfo key limit, capacity and reply PFN.
+    let packet = [0x3au32, 24, 0x700, 128, 512, pfn + 8];
+    let bytes = packet.map(u32::to_le_bytes);
+    ram.write_at(GPU_PAGE as u64, bytes.as_flattened())?;
+    for (offset, value) in [
+        (0x1034, 252u32),
+        (0x1030, pfn),
+        (0x1004, 65536),
+        (0x1010, 16384),
+        (0x1000, 1),
+        (0x1008, 24),
+    ] {
+        display.access(true, offset, &mut value.to_le_bytes(), false, &mut cache)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        display.service(&mut cache, &dist, None)?;
+        if display.fifo.last_stamp == 0x700 && display.fifo.info_nonempty && display.irqs[0] != 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            display.report();
+            anyhow::bail!("PVG DeviceInfo writeback or interrupt missing");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    display.report();
+    eprintln!("VMApple | PVG probe DeviceInfo=true stamp=0x700 irq=true");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,11 +836,13 @@ mod tests {
     fn gpa_callbacks_stay_inside_ram() {
         let board = Board::apple(65536);
         let mem = Memory {
+            maps: Mutex::default(),
             handoff: Mutex::default(),
             board,
             ram: GuestMemory::allocate(board.size),
             start: Instant::now(),
             dirty: Mutex::default(),
+            overflow: AtomicBool::new(false),
             wake: AtomicBool::new(false),
         };
         let ctx = std::ptr::from_ref(&mem).cast_mut().cast();
@@ -602,14 +865,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Vulkan ICD"]
+    fn device_info_round_trip() {
+        check_pvg().unwrap();
+    }
+
+    #[test]
+    fn ram_runs_alias_and_release_only_exact_views() {
+        let board = Board::apple(4 * GPU_PAGE);
+        let mem = Memory {
+            handoff: Mutex::default(),
+            maps: Mutex::default(),
+            board,
+            ram: GuestMemory::allocate(board.allocation()),
+            start: Instant::now(),
+            dirty: Mutex::default(),
+            overflow: AtomicBool::new(false),
+            wake: AtomicBool::new(false),
+        };
+        let ctx = std::ptr::from_ref(&mem).cast_mut().cast();
+        let base = board.base;
+        let mut ptr = std::ptr::null_mut();
+        let page = GPU_PAGE as u64;
+        unsafe {
+            for list in [
+                &[base + 1][..],
+                &[base + page * 4],
+                &[base, base + page * 2],
+                &[base, base],
+                &[u64::MAX],
+                &[],
+            ] {
+                assert_ne!(
+                    map_pages(
+                        ctx,
+                        list.as_ptr(),
+                        list.len(),
+                        &mut ptr,
+                        std::ptr::null_mut()
+                    ),
+                    0
+                );
+                assert!(ptr.is_null());
+            }
+            let pages = [base + page, base + 2 * page];
+            for _ in 0..2 {
+                assert_eq!(
+                    map_pages(ctx, pages.as_ptr(), 2, &mut ptr, std::ptr::null_mut()),
+                    0
+                );
+            }
+            let x = ptr.cast::<u8>().add(GPU_PAGE - 1);
+            x.write(9);
+            x.add(1).write(7);
+            let mut pair = [0; 2];
+            mem.ram.read_at(2 * page - 1, &mut pair).unwrap();
+            assert_eq!(pair, [9, 7]);
+            unmap_pages(ctx, ptr, GPU_PAGE);
+            unmap_pages(ctx, ptr, 2 * GPU_PAGE);
+            assert!(!mem.maps.lock().unwrap().live.is_empty());
+            unmap_pages(ctx, ptr, 2 * GPU_PAGE);
+        }
+        let m = mem.maps.lock().unwrap();
+        assert!(m.live.is_empty());
+        assert_eq!((m.mapped, m.released, m.bad_release), (2, 2, 1));
+        assert_eq!(*mem.dirty.lock().unwrap(), [(base + page, 2 * GPU_PAGE)]);
+    }
+
+    #[test]
     fn fifo_observes_consumed_commands_only() {
         let board = Board::apple(65536);
         let mem = Memory {
+            maps: Mutex::default(),
             handoff: Mutex::default(),
             board,
             ram: GuestMemory::allocate(board.size),
             start: Instant::now(),
             dirty: Mutex::default(),
+            overflow: AtomicBool::new(false),
             wake: AtomicBool::new(false),
         };
         let mut fifo = Fifo::default();

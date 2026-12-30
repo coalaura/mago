@@ -221,6 +221,9 @@ pub(super) struct UserspaceTrace {
     window_frames: u64,
     window_images: u64,
     window_reasons: u64,
+    cache_resolved: u64,
+    window_repeat: u64,
+    last_crash: Vec<u64>,
     provision_calls: [u64; 4],
     window_signaled: u64,
     socket_errors: [u64; 5],
@@ -330,15 +333,35 @@ impl UserspaceTrace {
         let tag = window_category(ram, &mmu, reason, 160).unwrap_or("unknown");
         let sender = self.current_space.startup_hint();
         let pcs = window_stack(f, ram, &mmu);
+        if own && signal == 6 && !pcs.is_empty() {
+            // The main binary slides independently. Keep the first shared
+            // library callers in the signature, excluding executable PCs.
+            let shared: Vec<_> = pcs
+                .iter()
+                .copied()
+                .filter(|pc| (0x180000000..0x300000000).contains(pc))
+                .take(10)
+                .collect();
+            self.window_repeat += u64::from(shared.len() >= 3 && shared == self.last_crash);
+            self.last_crash = shared;
+        }
         if own && signal == 6 && self.window_requests.iter().sum::<u64>() <= 3 {
+            let mut index_cache = None;
             for (index, &pc) in pcs.iter().enumerate() {
                 self.window_frames += 1;
                 // An LR names the instruction *after* the call.
-                if let Some(image) = images::resolve(ram, &mmu, pc - 4) {
+                let direct = images::resolve(ram, &mmu, pc - 4);
+                let from_cache = direct.is_none();
+                if let Some(image) = direct.or_else(|| {
+                    index_cache
+                        .get_or_insert_with(|| images::CacheIndex::read(ram, &mmu))
+                        .find(ram, &mmu, pc - 4)
+                }) {
+                    self.cache_resolved += u64::from(from_cache);
                     self.window_images += 1;
                     self.window_reasons += u64::from(image.reason.is_some());
                     eprintln!(
-                        "VMApple | WindowServer frame pid_hint={target} index={index} image={} uuid={:032x} base={:#x} call_offset={:#x} function_offset={:?} reason={}",
+                        "VMApple | WindowServer frame pid_hint={target} index={index} image={} uuid={:032x} base={:#x} call_offset={:#x} via_cache={from_cache} function_offset={:?} reason={}",
                         image.name,
                         image.uuid,
                         image.base,
@@ -556,6 +579,12 @@ impl UserspaceTrace {
             self.provision_calls[1],
             self.provision_calls[2],
             self.provision_calls[3]
+        );
+        eprintln!(
+            "VMApple | WindowServer diagnosis cache_frames={} repeated_stacks={} unresolved={}",
+            self.cache_resolved,
+            self.window_repeat,
+            self.window_frames.saturating_sub(self.window_images)
         );
         eprintln!(
             "VMApple | WindowServer trace frames={} resolved={} reasons={} stderr={}",
@@ -850,13 +879,35 @@ fn window_category(ram: &GuestMemory, mmu: &Mmu, addr: u64, n: u64) -> Option<&'
     if addr == 0 || n == 0 {
         return None;
     }
-    let mut buf = [0u8; 160];
-    let b = &mut buf[..n.min(160) as usize];
-    read_ram(ram, mmu, addr, b)?;
+    let mut buf = [0u8; 512];
+    let end = n.min(512) as usize;
+    let mut used = 0;
+    while used < end {
+        let at = addr.checked_add(used as u64)?;
+        let count = (4096 - (at as usize & 4095)).min(end - used);
+        if read_ram(ram, mmu, at, &mut buf[used..used + count]).is_none() {
+            break;
+        }
+        used += count;
+        if buf[..used].contains(&0) {
+            break;
+        }
+    }
+    let b = &mut buf[..used];
     b.make_ascii_lowercase();
     let b = b.split(|&v| v == 0).next()?;
     [
         "appleparavirtgpu",
+        "ioservice",
+        "iographics",
+        "display not found",
+        "no accelerator",
+        "failed to initialize",
+        "failed to create",
+        "device removed",
+        "mach port",
+        "invalid argument",
+        "ioerror",
         "ioaccelerator",
         "ioframebuffer",
         "cgsinitialize",

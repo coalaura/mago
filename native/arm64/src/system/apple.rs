@@ -9,6 +9,7 @@ mod net;
 mod pci;
 pub(super) mod platform;
 mod pvg;
+pub use pvg::check_pvg;
 mod queue;
 mod usb;
 mod xnu;

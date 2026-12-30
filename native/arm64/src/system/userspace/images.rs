@@ -32,6 +32,19 @@ fn label(path: &[u8]) -> &'static str {
         "libsystem_c.dylib",
         "libdispatch.dylib",
         "libsystem_trace.dylib",
+        "libsystem_asl.dylib",
+        "libsystem_blocks.dylib",
+        "libsystem_notify.dylib",
+        "libsystem_darwin.dylib",
+        "libsystem_featureflags.dylib",
+        "libsystem_info.dylib",
+        "libc++.1.dylib",
+        "IOAccelerator",
+        "CoreVideo",
+        "CoreImage",
+        "DisplayServicesCore",
+        "QuartzDisplayServices",
+        "AppleParavirtGPU",
         "libobjc.A.dylib",
         "libc++abi.dylib",
         "libsystem_platform.dylib",
@@ -51,7 +64,6 @@ fn label(path: &[u8]) -> &'static str {
         "OpenGL",
         "WindowServer",
         "libxpc.dylib",
-        "libsystem_darwin.dylib",
         "dyld",
     ]
     .into_iter()
@@ -82,6 +94,100 @@ fn function_start(data: &[u8], offset: u64) -> Option<u64> {
         shift = 0;
     }
     None
+}
+
+// Apple's dyld_cache_header.imagesTextOffset indexes 32-byte
+// dyld_cache_image_text_info entries. Unlike walking backwards from LR,
+// this works when a dylib's own Mach-O header has been paged out.
+// Limit reads to resident pages in the arm64 shared region. Cache no
+// addresses across address spaces, and never print a cache path.
+pub(super) struct CacheIndex {
+    entries: Vec<(u64, u64, u128, u64)>,
+}
+
+fn table(header: &[u8], base: u64) -> Option<(u64, u64, u64)> {
+    if !header.starts_with(b"dyld_v1")
+        || !header[7..16].windows(5).any(|s| s == b"arm64")
+        || word(header, 16)? < 240
+    {
+        return None;
+    }
+    let offset = wide(header, 136)?;
+    let count = wide(header, 144)?;
+    let start = wide(header, 224)?;
+    let size = wide(header, 232)?;
+    if !(1..=32768).contains(&count)
+        || offset < 240
+        || offset.checked_add(count * 32)? > size
+        || size > 16 << 30
+        || start != 0x180000000
+    {
+        return None;
+    }
+    Some((base.checked_add(offset)?, count, base.checked_sub(start)?))
+}
+
+impl CacheIndex {
+    pub(super) fn read(ram: &GuestMemory, mmu: &Mmu) -> Self {
+        let mut entries = Vec::new();
+        let mut header = [0u8; 240];
+        for base in (0x180000000..0x200000000u64).step_by(16384) {
+            if read_ram(ram, mmu, base, &mut header[..16]).is_none()
+                || !header.starts_with(b"dyld_v1")
+            {
+                continue;
+            }
+            if read_ram(ram, mmu, base, &mut header).is_none() {
+                continue;
+            }
+            let Some((addr, count, slide)) = table(&header, base) else {
+                continue;
+            };
+            for i in 0..count {
+                let mut row = [0; 32];
+                if read_ram(ram, mmu, addr + i * 32, &mut row).is_none() {
+                    continue;
+                }
+                let Some(load) = wide(&row, 16).and_then(|v| v.checked_add(slide)) else {
+                    continue;
+                };
+                let size = u64::from(word(&row, 24).unwrap());
+                let path = u64::from(word(&row, 28).unwrap());
+                let uuid = u128::from_be_bytes(row[..16].try_into().unwrap());
+                if load >= base
+                    && load < base + wide(&header, 232).unwrap()
+                    && (1..=256 << 20).contains(&size)
+                    && uuid != 0
+                {
+                    entries.push((load, size, uuid, base + path));
+                }
+            }
+            if !entries.is_empty() {
+                break;
+            }
+        }
+        Self { entries }
+    }
+
+    pub(super) fn find(&self, ram: &GuestMemory, mmu: &Mmu, pc: u64) -> Option<Image> {
+        let &(base, _, uuid, path) = self
+            .entries
+            .iter()
+            .find(|&&(base, size, _, _)| pc.wrapping_sub(base) < size)?;
+        let mut buf = [0; 384];
+        let name = if read_ram(ram, mmu, path, &mut buf).is_some() && buf.contains(&0) {
+            label(&buf)
+        } else {
+            "other"
+        };
+        Some(Image {
+            name,
+            base,
+            uuid,
+            function: None,
+            reason: None,
+        })
+    }
 }
 
 pub(super) fn resolve(ram: &GuestMemory, mmu: &Mmu, pc: u64) -> Option<Image> {
@@ -154,7 +260,7 @@ fn parse(
                     if sec.starts_with(b"__crash_info\0") && wide(sec, 40)? >= 16 {
                         let addr = wide(sec, 32)?;
                         if addr >= vm && addr.checked_add(16)? <= vm.checked_add(size)? {
-                            crash = Some(addr)
+                            crash = Some((addr, wide(sec, 40)?))
                         }
                     }
                 }
@@ -171,20 +277,35 @@ fn parse(
         let (vm, file, size) = link?;
         let (offset, n) = starts?;
         let delta = offset.checked_sub(file)?;
-        if n == 0 || n > 65536 || delta.checked_add(n as u64)? > size {
+        if n == 0 || n > 512 * 1024 || delta.checked_add(n as u64)? > size {
             return None;
         }
         let mut data = vec![0; n];
-        read_ram(ram, mmu, mapped(vm)?.checked_add(delta)?, &mut data)?;
-        function_start(&data, pc - base)
+        // A missing later page need not discard an already bounded function.
+        let start = mapped(vm)?.checked_add(delta)?;
+        let mut have = 0;
+        while have < n {
+            let at = start.checked_add(have as u64)?;
+            let chunk = (4096 - (at as usize & 4095)).min(n - have);
+            if read_ram(ram, mmu, at, &mut data[have..have + chunk]).is_none() {
+                break;
+            }
+            have += chunk;
+        }
+        function_start(&data[..have], pc - base)
     })();
     let reason = (|| {
-        let mut info = [0; 16];
-        read_ram(ram, mmu, mapped(crash?)?, &mut info)?;
+        let (addr, len) = crash?;
+        let mut info = [0; 40];
+        let used = if len >= 40 { 40 } else { 16 };
+        read_ram(ram, mmu, mapped(addr)?, &mut info[..used])?;
         if !matches!(wide(&info, 0)?, 4 | 5) {
             return None;
         }
-        window_category(ram, mmu, wide(&info, 8)? & 0x7fff_ffff_ffff, 160)
+        // Both message and message2 may carry the assertion category.
+        [8, 32]
+            .into_iter()
+            .find_map(|off| window_category(ram, mmu, wide(&info, off)? & 0x7fff_ffff_ffff, 512))
     })();
     Some(Image {
         name,
@@ -198,6 +319,28 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slid_text_index_is_bounded() {
+        let mut h = [0; 240];
+        h[..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        h[16..20].copy_from_slice(&512u32.to_le_bytes());
+        for (off, value) in [(136, 512u64), (144, 1), (224, 0x180000000), (232, 4096)] {
+            h[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(table(&h, 0x181000000), Some((0x181000200, 1, 0x1000000)));
+        h[136..144].fill(0xff);
+        assert!(table(&h, 0x181000000).is_none());
+        let index = CacheIndex {
+            entries: vec![(0x181000000, 0x4000, 42, 0)],
+        };
+        let ram = GuestMemory::allocate(16384);
+        assert_eq!(
+            index.find(&ram, &Mmu::default(), 0x181003ffc).unwrap().uuid,
+            42
+        );
+        assert!(index.find(&ram, &Mmu::default(), 0x181004000).is_none());
+    }
 
     #[test]
     fn bounded_function_and_image_names() {

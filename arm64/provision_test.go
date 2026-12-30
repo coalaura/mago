@@ -9,6 +9,11 @@ import (
 	"testing"
 )
 
+type splitEvidenceStep struct {
+	input string
+	want  string
+}
+
 func TestProvisionSerialBoundaries(t *testing.T) {
 	exchange := "---------REQUEST START---------\n" + ucrtURL + "\n----------REQUEST END----------\n---------RESPONSE START---------\nHTTP Status Code: 400\nx-apple-error-id: PRIVATE\ncontent-length: 0\n----------RESPONSE END----------\n"
 	unrelated := "---------REQUEST START---------\nURL: https://example.org\n----------REQUEST END----------\n---------RESPONSE START---------\nHTTP Status Code: 200\n----------RESPONSE END----------\n"
@@ -495,5 +500,41 @@ func TestSerialPolicyMilestones(t *testing.T) {
 
 	if !trace.generator || !trace.missingUCRT || !trace.dcrtAttempt || !trace.warnedSkip || trace.creating || trace.defaultMarker {
 		t.Fatal("lost provisioning evidence or treated a skip as success")
+	}
+}
+
+func TestSplitEvidenceSeparateFromPolicy(t *testing.T) {
+	var (
+		b   bootEvidence
+		buf bytes.Buffer
+	)
+
+	steps := []splitEvidenceStep{
+		{"TCP split syn=5 established=0 upstream_connected=0 errors=0", "https=waiting_for_guest_ack tbsc=unseen"},
+		{"TCP split syn=5 established=2 upstream_connected=0 errors=1", "https=guest_established tbsc=unseen"},
+		{"TCP split syn=5 established=2 upstream_connected=1 errors=1", "https=upstream_connected tbsc=unseen"},
+		{"TCP relay bytes_out=500 bytes_in=30 client_hello=2 tbsc_hello=1 tbsc_reply=0", "tbsc=client_hello"},
+		{"TCP relay bytes_out=510 bytes_in=300 client_hello=2 tbsc_hello=1 tbsc_reply=1", "tbsc=reply_bytes"},
+		{"PVG mapping mapped=2 released=2 refused=0 fragmented=0 bad_release=0 root_stamp=1792 expected=1792 info_nonempty=true", "info_nonempty=true"},
+		{"WindowServer diagnosis cache_frames=12 repeated_stacks=10 unresolved=4", "repeated_stacks=10"},
+		{"PVG events mapping=1 stamp=2 device_info=3 other=4", "device_info=3"},
+	}
+
+	for _, step := range steps {
+		io.WriteString(&b, "VMApple | "+step.input+" PRIVATE\n")
+		buf.Reset()
+		b.diagnostics.report(&buf)
+
+		if !strings.Contains(buf.String(), step.want) || strings.Contains(buf.String(), "PRIVATE") {
+			t.Fatal(buf.String())
+		}
+	}
+
+	b.observe([]byte("VMApple | boot attempt=2"))
+	buf.Reset()
+	b.diagnostics.report(&buf)
+
+	if buf.Len() != 0 {
+		t.Fatal(buf.String())
 	}
 }

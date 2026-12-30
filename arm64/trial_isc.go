@@ -117,5 +117,5 @@ func (s *trialISC) inspect(dir, group string, before bootGroup) string {
 		return trialInventoryMissing
 	}
 
-	return fmt.Sprintf("VMApple | trial iSC sectors=%d normal_before=%t normal_trial=%t paired_before=%t paired_trial=%t (nonempty metadata for original group, writes discarded)", len(view.sectors), before.normalFile, after.normalFile, before.pairFiles, after.pairFiles)
+	return fmt.Sprintf("VMApple | trial iSC sectors=%d normal_before=%t normal_trial=%t paired_before=%t paired_trial=%t group_dir=%t policy_dir=%t normal_entry=%t paired_entry=%t (original group metadata, writes discarded)", len(view.sectors), before.normalFile, after.normalFile, before.pairFiles, after.pairFiles, after.iscGroup, after.iscPolicyDir, after.normal, after.paired)
 }

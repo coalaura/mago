@@ -81,8 +81,8 @@ func Run(ctx context.Context, opts Options) error {
 		return errors.New("PVG requires an existing disk boot")
 	}
 
-	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software" && opts.TCPMode != "wire" && opts.TCPMode != "minimal" && opts.TCPMode != "offload")) {
-		return errors.New("expected a network boot using compat, standard, software, wire, minimal or offload TCP mode")
+	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software" && opts.TCPMode != "wire" && opts.TCPMode != "minimal" && opts.TCPMode != "offload" && opts.TCPMode != "split")) {
+		return errors.New("expected a network boot using compat, standard, software, wire, minimal, offload or split TCP mode")
 	}
 
 	if opts.ShutdownGrace != 0 && (opts.ShutdownGrace < time.Second || opts.ShutdownGrace > 5*time.Minute) {
@@ -227,7 +227,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	switch {
 	case opts.CheckVulkan:
-		message = "Checking offscreen Vulkan"
+		message = "Checking offscreen Vulkan and PVG DeviceInfo writeback"
 		args = append(args, "vulkan")
 	case opts.Iterations > 0:
 		iterations := strconv.Itoa(opts.Iterations)

@@ -186,15 +186,18 @@
   "chipset_device",
   "consomme",
   "fdt",
-@@ -4842,6 +4962,7 @@
+@@ -4842,8 +4962,10 @@
   "minifb",
   "pal_async",
   "png",
 + "reims-vgpu 0.1.0-pvg",
   "serial_core",
   "serial_pl011",
++ "smoltcp",
   "sparse_mmap",
-@@ -4865,7 +4986,7 @@
+  "state_unit",
+  "virt",
+@@ -4865,7 +4987,7 @@
   "mesh",
   "pci_core",
   "pci_resources",
@@ -203,7 +206,7 @@
   "reims-vgpu-graphics",
   "sparse_mmap",
   "vm_resource",
-@@ -4901,6 +5022,15 @@
+@@ -4901,6 +5023,15 @@
  ]
 
  [[package]]
@@ -219,7 +222,7 @@
  name = "mana_driver"
  version = "0.0.0"
  dependencies = [
-@@ -5218,6 +5348,29 @@
+@@ -5218,6 +5349,29 @@
  ]
 
  [[package]]
@@ -249,7 +252,7 @@
  name = "metal2vulkan"
  version = "0.2.0"
  dependencies = [
-@@ -5240,7 +5393,7 @@
+@@ -5240,7 +5394,7 @@
  dependencies = [
   "ash",
   "libc",
@@ -258,7 +261,7 @@
   "sha2 0.11.0",
   "windows-sys 0.61.2",
  ]
-@@ -5903,6 +6056,15 @@
+@@ -5903,6 +6057,15 @@
  ]
 
  [[package]]
@@ -274,7 +277,7 @@
  name = "objc2"
  version = "0.6.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -6227,7 +6389,7 @@
+@@ -6227,7 +6390,7 @@
  dependencies = [
   "bitflags 2.13.2",
   "cfg-if",
@@ -283,7 +286,7 @@
   "libc",
   "openssl-macros",
   "openssl-sys",
-@@ -7894,6 +8056,18 @@
+@@ -7894,6 +8057,18 @@
  checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
  [[package]]
@@ -302,7 +305,7 @@
  name = "rayon"
  version = "1.11.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -7964,6 +8138,34 @@
+@@ -7964,6 +8139,34 @@
 
  [[package]]
  name = "reims-vgpu"
@@ -337,7 +340,7 @@
  version = "0.1.0"
  dependencies = [
   "log",
-@@ -7971,7 +8173,7 @@
+@@ -7971,7 +8174,7 @@
   "parking_lot",
   "reims-vgpu-graphics",
   "reims-vgpu-video",
@@ -346,7 +349,7 @@
   "reims-vgpu-window",
   "sha2 0.10.9",
   "windows-sys 0.61.2",
-@@ -7979,6 +8181,18 @@
+@@ -7979,6 +8182,18 @@
  ]
 
  [[package]]
@@ -365,7 +368,7 @@
  name = "reims-vgpu-graphics"
  version = "0.1.0"
  dependencies = [
-@@ -7990,6 +8204,45 @@
+@@ -7990,6 +8205,45 @@
  ]
 
  [[package]]
@@ -411,7 +414,7 @@
  name = "reims-vgpu-video"
  version = "0.1.0"
  dependencies = [
-@@ -8001,13 +8254,23 @@
+@@ -8001,13 +8255,23 @@
 
  [[package]]
  name = "reims-vgpu-vulkan"
@@ -436,7 +439,7 @@
   "metal2vulkan-runtime",
   "objc2",
   "objc2-foundation",
-@@ -8033,12 +8296,19 @@
+@@ -8033,12 +8297,19 @@
   "objc2-foundation",
   "objc2-metal",
   "objc2-quartz-core",
@@ -457,7 +460,7 @@
  name = "resolv-conf"
  version = "0.7.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -8414,7 +8684,7 @@
+@@ -8414,7 +8685,7 @@
  checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
  dependencies = [
   "bitflags 2.13.2",
@@ -466,7 +469,7 @@
   "core-foundation-sys",
   "libc",
   "security-framework-sys",
-@@ -8964,6 +9234,15 @@
+@@ -8964,6 +9235,15 @@
  ]
 
  [[package]]
@@ -482,7 +485,7 @@
  name = "spki"
  version = "0.8.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -12403,6 +12682,15 @@
+@@ -12403,6 +12683,15 @@
  ]
 
  [[package]]
