@@ -3,6 +3,8 @@ package arm64
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -149,6 +151,34 @@ func TestProvisioningGate(t *testing.T) {
 		t.Fatalf("bad transition %v %+v", err, s)
 	}
 
+	session := sessionInventory{before: s, after: s, checked: true}
+	session.before.normalFile = false
+
+	err = session.verifyReady()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session.after.bank.volume = "different"
+
+	if session.verifyReady() == nil {
+		t.Fatal("changed volume accepted")
+	}
+
+	session.after = s
+	session.after.normalFile = false
+
+	if session.verifyReady() == nil {
+		t.Fatal("missing policy accepted")
+	}
+
+	session.after = s
+	session.checked = false
+
+	if session.verifyReady() == nil {
+		t.Fatal("unchecked after-state accepted")
+	}
+
 	s.slotReady = false
 	if s.ready(true) == nil {
 		t.Fatal("identity mismatch accepted")
@@ -213,5 +243,79 @@ func TestProvisionRuntimeReport(t *testing.T) {
 
 	if b.network.seen || b.activation {
 		t.Fatal("stale network or activation hints")
+	}
+}
+
+func TestProvisionTransportEvidence(t *testing.T) {
+	var b bootEvidence
+
+	prefix := "VMApple | "
+
+	lines := []string{
+		"boot attempt=1 trial=false",
+		"EL0 entry space=1 PC=0x100 startup_hint=WindowServer instructions=1",
+		"WindowServer spaces=13 exit_requests=12 abort_requests=1",
+		"TCPv4 SYN_coalesced=0 SYNACK_matched=23 SYNACK_unmatched=0 handshake_ACK=0 data_valid_rx=23",
+		"TCPv4 SYN_coalesced=0 SYNACK_matched=1 SYNACK_unmatched=0 handshake_ACK=4",
+		"VirtIO RX SYNACK_dma=256 head_reused=239 invalid=0 mac_mismatch=0",
+		"TCPv4 ACK_tx/rx=0/0 payload_bytes_tx/rx=0/0",
+		"TCP path mode=Compat guest_csum=true unscaled_syn=2 SYNACK_hints=6 readback_bad=0 zero_window=0 invalid_tx=0 tcp443_payload_tx/rx=0/0",
+	}
+
+	for _, line := range lines {
+		b.observe([]byte(prefix + line))
+	}
+
+	var report bytes.Buffer
+
+	b.report(nil, &report)
+
+	expected := []string{"stage=reply_without_observed_ack matched=23 dma=256 handshake_ACK=0", "port443_bytes_tx/rx=0/0", "WindowServer_spaces=13 exit_requests=12 abort_requests=1"}
+
+	for _, want := range expected {
+		if !strings.Contains(report.String(), want) {
+			t.Fatal(report.String())
+		}
+	}
+
+	b.observe([]byte(prefix + "TCPv4 SYN_coalesced=0 SYNACK_matched=24 SYNACK_unmatched=0 handshake_ACK=1 data_valid_rx=24"))
+	report.Reset()
+
+	if b.report(nil, &report) || !strings.Contains(report.String(), "stage=handshake_observed") {
+		t.Fatal(report.String())
+	}
+
+	b.observe([]byte(prefix + "boot attempt=2 trial=false"))
+
+	if b.windowSpaces != 0 || b.windowSummary || b.network != (bootNetwork{}) {
+		t.Fatal("previous attempt leaked")
+	}
+}
+
+func TestProvisionLogsAreIndependent(t *testing.T) {
+	dir := t.TempDir()
+
+	opts := Options{RestoreLog: filepath.Join(dir, "install"), RuntimeLog: filepath.Join(dir, "boot")}
+
+	err := os.WriteFile(opts.RestoreLog, []byte("Failed to issue UCRT: Server error: 400 (bad request)\nSkipping local policy generation.\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(opts.RuntimeLog, []byte("VMApple | boot attempt=2 trial=false\nVMApple | boot process hint=ActivationUI instructions=1\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+
+	err = opts.provisionReports("", provisionState{}, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	install, boot, ok := strings.Cut(out.String(), "evidence input=runtime-log")
+	if !ok || !strings.Contains(install, "UCRT_last_http=400") || strings.Contains(boot, "UCRT_last_http=400") || !strings.Contains(boot, "activation=true") || !strings.Contains(boot, "No UCRT exchange") || strings.Contains(out.String(), dir) {
+		t.Fatal(out.String())
 	}
 }

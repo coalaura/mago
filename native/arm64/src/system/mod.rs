@@ -796,6 +796,9 @@ impl Vp {
                     }
 
                     if self.entries.is_multiple_of(1024) {
+                        if dev.xnu_userspace && self.entries.is_multiple_of(65536) {
+                            dev.observe_video(ram, 0, Some(&self.mmu));
+                        }
                         if dev.service_boot(ram, &mut self.cache, &self.gic.dist)? {
                             self.frame.exclusive_size = 0;
                             irq_poll = 0;

@@ -151,6 +151,8 @@ pub(super) struct Devices {
     pub(super) xnu_userspace: bool,
     capture: Option<capture::Capture>,
     stop: Arc<AtomicBool>,
+    shutdown_grace: Duration,
+    power_keyboard_pulse: bool,
     shutdown_started: Option<Instant>,
     power_pressed_at: Option<Instant>,
     power_released: bool,
@@ -305,10 +307,11 @@ impl Devices {
         if let Some(capture) = &mut self.capture {
             capture.sample(ram, true);
             eprintln!(
-                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_backend=headless",
+                "VMApple | framebuffer summary pngs={} gfx_accesses={} iosurface_accesses={} display_backend={} pvg_channels=0",
                 capture.count(),
                 self.platform.gfx_accesses,
-                self.platform.surface_accesses
+                self.platform.surface_accesses,
+                capture.backend()
             );
         }
         if self.shutdown_requested() {
@@ -344,6 +347,11 @@ impl Devices {
     }
 
     fn update_power_pulse(&mut self, dist: &Distributor, armed: bool, expired: bool) -> bool {
+        let keyboard = self
+            .platform
+            .bus
+            .as_ref()
+            .is_some_and(pci::Bus::keyboard_ready);
         // A masked pin can still be polled through GPIODATA. If the
         // driver arms the pin later, give it one complete additional
         // pulse. Never force the interrupt past GPIOIE.
@@ -358,14 +366,19 @@ impl Devices {
                 self.power_released = true;
                 return true;
             }
-        } else if !expired && (self.power_pressed_at.is_none() || armed && !self.power_armed_pulse)
+        } else if !expired
+            && (self.power_pressed_at.is_none()
+                || armed && !self.power_armed_pulse
+                || keyboard && !self.power_keyboard_pulse)
         {
             self.platform.power(true, dist);
             if let Some(bus) = &mut self.platform.bus {
                 bus.power_key(true);
             }
             self.power_pressed_at = Some(Instant::now());
-            self.power_armed_pulse = armed;
+            self.power_armed_pulse |= armed;
+            self.power_keyboard_pulse |= keyboard;
+            eprintln!("VMApple | shutdown pulse gpio_armed={armed} keyboard_ready={keyboard}");
             self.power_released = false;
             return true;
         }
@@ -382,13 +395,13 @@ impl Devices {
             let armed = self.platform.power_armed();
             let start = *self.shutdown_started.get_or_insert_with(|| {
                 eprintln!(
-                    "VMApple | shutdown request received, power key armed={armed} pulse={}ms grace={}s",
+                    "VMApple | shutdown request received, power key armed={armed} pulse={}ms grace={}ms",
                     POWER_PRESS.as_millis(),
-                    SHUTDOWN_GRACE.as_secs()
+                    self.shutdown_grace.as_millis()
                 );
                 Instant::now()
             });
-            let expired = start.elapsed() >= SHUTDOWN_GRACE;
+            let expired = start.elapsed() >= self.shutdown_grace;
             let transition = self.update_power_pulse(dist, armed, expired);
 
             // Only a disposable trial may shorten the grace for a masked GPIO.
@@ -509,6 +522,8 @@ impl Devices {
             xnu_userspace: false,
             capture: None,
             stop: Arc::default(),
+            shutdown_grace: SHUTDOWN_GRACE,
+            power_keyboard_pulse: false,
             shutdown_started: None,
             power_pressed_at: None,
             power_released: false,

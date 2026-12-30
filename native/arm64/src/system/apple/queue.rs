@@ -48,6 +48,28 @@ pub(super) struct Chain {
 }
 
 impl Chain {
+    // Check exactly the bytes just written before publishing a SYN-ACK.
+    // No guest addresses or packet data leave the device model.
+    pub fn matches_written(&self, dma: &Dma<'_>, mut expected: &[u8]) -> Result<bool> {
+        let mut buf = [0u8; 256];
+        for segment in &self.output {
+            if expected.is_empty() {
+                break;
+            }
+            let size = expected.len().min(segment.len);
+            let mut off = dma.offset(segment.pa, size)?;
+            for chunk in expected[..size].chunks(buf.len()) {
+                dma.ram.read_at(off, &mut buf[..chunk.len()])?;
+                if chunk != &buf[..chunk.len()] {
+                    return Ok(false);
+                }
+                off += chunk.len() as u64;
+            }
+            expected = &expected[size..];
+        }
+        Ok(expected.is_empty())
+    }
+
     pub fn read(&self, dma: &Dma<'_>) -> Result<Vec<u8>> {
         let mut data = vec![0; self.readable];
         let mut rest = &mut data[..];
@@ -203,6 +225,38 @@ mod tests {
         d[12..14].copy_from_slice(&flags.to_le_bytes());
         d[14..].copy_from_slice(&next.to_le_bytes());
         dma.store(pa + 16 * u64::from(index), &d).unwrap();
+    }
+
+    #[test]
+    fn rx_readback_checks_all_output_segments() {
+        let dev = Devices::new(1 << 20, 7, false);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        let base = dev.board.base;
+        let mut dma = Dma {
+            board: dev.board,
+            ram: &ram,
+            cache: &mut Cache::default(),
+        };
+        let chain = Chain {
+            output: vec![
+                Segment {
+                    pa: base + 8192,
+                    len: 12,
+                },
+                Segment {
+                    pa: base + 16384,
+                    len: 512,
+                },
+            ],
+            writable: 524,
+            ..Default::default()
+        };
+        let data = [42; 420];
+        chain.write(&mut dma, &data).unwrap();
+        assert!(chain.matches_written(&dma, &data).unwrap());
+        assert!(!chain.matches_written(&dma, &[42; 525]).unwrap());
+        dma.store(base + 16384 + 407, &[0]).unwrap();
+        assert!(!chain.matches_written(&dma, &data).unwrap());
     }
 
     #[test]

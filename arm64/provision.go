@@ -196,6 +196,43 @@ func (s provisionState) ready(resume bool) error {
 	return nil
 }
 
+type sessionInventory struct {
+	before, after provisionState
+	checked       bool
+	err           error
+}
+
+func (s *sessionInventory) check(dir string, w io.Writer) {
+	s.checked = true
+	after, err := inspectProvisioning(dir, w)
+	s.after = after
+	s.err = err
+
+	if err != nil {
+		fmt.Fprintln(w, "VMApple | post-session policy inventory unavailable")
+
+		return
+	}
+
+	fmt.Fprintf(w, "VMApple | policy transition normal_before=%t normal_after=%t paired_after=%t same_volume=%t\n", s.before.normalFile, s.after.normalFile, s.after.pairFiles, s.before.bank.volume == s.after.bank.volume)
+}
+
+func (s sessionInventory) verifyReady() error {
+	if !s.checked {
+		return errors.New("post-session inventory unavailable")
+	}
+
+	if s.err != nil {
+		return s.err
+	}
+
+	if s.after.bank.volume != s.before.bank.volume {
+		return errors.New("startup volume changed, inspect original and current group before continuing")
+	}
+
+	return s.after.ready(true)
+}
+
 // Keep the machine lock through both inventories and the guest session.
 // The guest owns activation. Neither an HTTP success nor a recovery-only
 // policy authorizes a persistent change to the startup selection.
@@ -245,22 +282,27 @@ func provisionSession(ctx context.Context, self, dir string, opts Options) error
 	}
 
 	opts.bootEvidence = before.payloads
+	opts.session = &sessionInventory{before: before}
 	bootErr := bootRestoredMachine(ctx, self, dir, opts, nil)
 
-	after, err := inspectProvisioning(dir, os.Stderr)
+	if !opts.session.checked && bootErr != nil {
+		return bootErr
+	}
+
+	err = opts.session.verifyReady()
 	if err != nil {
 		return errors.Join(bootErr, err)
 	}
 
-	if after.bank.volume != before.bank.volume {
-		return errors.Join(bootErr, errors.New("startup volume changed, inspect original and current group before continuing"))
-	}
+	if bootErr == nil && opts.VerifyProvisioning && ctx.Err() == nil {
+		// A nonempty file is only a reason to try booting. Keep the
+		// recovery command on disk until the user chooses --resume-macos.
+		fmt.Fprintln(os.Stderr, "VMApple | testing new normal policy with a disposable startup trial")
+		opts.session = nil
+		opts.ProvisionSession = false
+		opts.TryMacOS = true
 
-	fmt.Fprintf(os.Stderr, "VMApple | policy transition normal_before=%t normal_after=%t paired_after=%t\n", before.normalFile, after.normalFile, after.pairFiles)
-
-	err = after.ready(true)
-	if err != nil {
-		return errors.Join(bootErr, err)
+		return bootRestoredMachine(ctx, self, dir, opts, nil)
 	}
 
 	if !opts.ResumeMacOS && bootErr == nil {

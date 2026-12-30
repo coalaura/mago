@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -17,6 +18,10 @@ func TestColdBootControl(t *testing.T) {
 	if os.Getenv("MAGO_TEST_CONTROL_CHILD") == "yes" {
 		if os.Getenv("MAGO_ARM64_CONTROL") != "1" || os.Getenv("MAGO_ARM64_NAT") != "true" {
 			os.Exit(2)
+		}
+
+		if os.Getenv("MAGO_ARM64_TCP_MODE") != "software" || os.Getenv("MAGO_ARM64_SHUTDOWN_GRACE_MS") != "45000" {
+			os.Exit(8)
 		}
 
 		dir := os.Getenv("MAGO_ARM64_CAPTURE")
@@ -79,7 +84,7 @@ func TestColdBootControl(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		done <- runColdBoot(ctx, cmd, dir, Options{Network: true, CaptureDir: dir, TryMacOS: true})
+		done <- runColdBoot(ctx, cmd, dir, Options{Network: true, TCPMode: "software", ShutdownGrace: 45 * time.Second, CaptureDir: dir, TryMacOS: true})
 	}()
 
 	for {
@@ -98,6 +103,11 @@ func TestColdBootControl(t *testing.T) {
 	cancel()
 
 	err = <-done
+
+	if cmd.WaitDelay != 70*time.Second {
+		t.Fatalf("bad supervisor wait %s", cmd.WaitDelay)
+	}
+
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation: %v", err)
 	}
@@ -120,6 +130,13 @@ func TestBootLimitCompletion(t *testing.T) {
 	if !bootLimitCompleted(ctx, true, context.DeadlineExceeded) || !bootLimitCompleted(ctx, true, nil) ||
 		bootLimitCompleted(ctx, false, context.DeadlineExceeded) || bootLimitCompleted(ctx, true, io.ErrClosedPipe) {
 		t.Fatal("incorrect child exit handling")
+	}
+
+	wrapped, cancelWrapped := context.WithCancelCause(t.Context())
+	cancelWrapped(fmt.Errorf("boot: %w", errBootLimit))
+
+	if !bootLimitCompleted(wrapped, true, fmt.Errorf("wait: %w", context.DeadlineExceeded)) {
+		t.Fatal("wrapped boot limit or deadline not recognized")
 	}
 
 	parent, stop := context.WithTimeout(t.Context(), 0)

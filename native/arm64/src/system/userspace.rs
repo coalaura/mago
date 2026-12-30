@@ -168,8 +168,12 @@ impl std::fmt::Display for Detail {
             Self::None => Ok(()),
             Self::Exit(status) => write!(formatter, " status={status}"),
             Self::Image(name) => write!(formatter, " target_hint={name}"),
-            Self::Socket(family, kind) => write!(formatter, " family={} type={kind}", family_name(family)),
-            Self::Connect(family, port) => write!(formatter, " family={} port={port}", family_name(family)),
+            Self::Socket(family, kind) => {
+                write!(formatter, " family={} type={kind}", family_name(family))
+            }
+            Self::Connect(family, port) => {
+                write!(formatter, " family={} port={port}", family_name(family))
+            }
         }
     }
 }
@@ -190,6 +194,10 @@ pub(super) struct UserspaceTrace {
     aborts: u64,
     inet_sockets: u64,
     connects: u64,
+    window_starts: u64,
+    window_exits: u64,
+    window_aborts: u64,
+    priority_lines: usize,
     lifecycle_lines: usize,
     socket_lines: usize,
     connect_lines: usize,
@@ -261,7 +269,8 @@ impl UserspaceTrace {
                     self.root_order.retain(|&entry| entry != root);
                 }
 
-                self.pending.retain(|pending| pending.trap.space.id != trap.space.id);
+                self.pending
+                    .retain(|pending| pending.trap.space.id != trap.space.id);
                 &mut self.exit_lines
             }
             SYS_ABORT_WITH_PAYLOAD => {
@@ -304,6 +313,34 @@ impl UserspaceTrace {
         };
 
         self.recent_calls.push_back(trap);
+        let image = trap.space.startup_hint();
+        if image == "WindowServer" {
+            self.window_exits += u64::from(selector == SYS_EXIT);
+            self.window_aborts += u64::from(selector == SYS_ABORT_WITH_PAYLOAD);
+        }
+        // Keep a separate bounded budget for late launches when the
+        // general getpid/exit budgets have already been spent.
+        let priority = matches!(
+            selector,
+            SYS_GETPID | SYS_EXIT | SYS_ABORT_WITH_PAYLOAD | SYS_TERMINATE_WITH_PAYLOAD
+        ) && matches!(
+            image,
+            "WindowServer"
+                | "bootpolicyd"
+                | "bootpolicyhelper"
+                | "mobileactivationd"
+                | "activationd"
+                | "activationfired"
+                | "ActivationUI"
+                | "Activate Mac"
+                | "Mac Activation"
+                | "MobileActivation"
+        );
+        let lines = if priority {
+            &mut self.priority_lines
+        } else {
+            lines
+        };
         let logged = *lines < MAX_DETAIL_LINES;
         if logged {
             *lines += 1;
@@ -357,6 +394,10 @@ impl UserspaceTrace {
 
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
+        eprintln!(
+            "VMApple | WindowServer spaces={} exit_requests={} abort_requests={}",
+            self.window_starts, self.window_exits, self.window_aborts
+        );
         eprintln!("VMApple | boot process hints {:?}", self.milestones);
         if pstate & EL_MASK == 0 {
             eprintln!(
@@ -396,6 +437,15 @@ impl UserspaceTrace {
             pid: None,
             startup_image: startup_image_hint(ram, mmu, frame.x[31]),
         };
+        if space.startup_hint() == "WindowServer" {
+            self.window_starts += 1;
+            if self.window_starts <= 16 || self.window_starts.is_power_of_two() {
+                eprintln!(
+                    "VMApple | WindowServer launch_hint={} space={} instructions={instructions}",
+                    self.window_starts, space.id
+                );
+            }
+        }
         if let Some(name) = space.startup_image
             && matches!(
                 name,
@@ -415,6 +465,8 @@ impl UserspaceTrace {
                     | "Finder"
                     | "Dock"
                     | "bootpolicyd"
+                    | "ActivationUI"
+                    | "bootpolicyhelper"
                     | "RecoveryOSLauncher"
                     | "Recovery Assistant Service"
                     | "RecoveryOSInstaller"
@@ -593,7 +645,10 @@ fn target_hint(ram: &GuestMemory, mmu: &Mmu, address: u64) -> Option<&'static st
 
         if let Some(end) = path[..chunk_end].iter().position(|&byte| byte == 0) {
             let name = path[..end].rsplit(|&byte| byte == b'/').next()?;
-            return KNOWN_IMAGES.iter().copied().find(|image| image.as_bytes() == name);
+            return KNOWN_IMAGES
+                .iter()
+                .copied()
+                .find(|image| image.as_bytes() == name);
         }
 
         used = chunk_end;
@@ -836,6 +891,24 @@ mod tests {
         frame.x[1] = u64::MAX;
         assert!(destination(&ram, &mmu, &frame, SYS_CONNECTX).is_none());
     }
+
+    #[test]
+    fn window_exit_survives_general_log_limit() {
+        let ram = GuestMemory::allocate(PAGE as usize);
+        let mut frame = Frame::default();
+        let mmu = Mmu::default();
+        let mut trace = UserspaceTrace::default();
+        trace.enter(&ram, &mmu, &frame, 0);
+        trace.current_space.startup_image = Some("WindowServer");
+        trace.exit_lines = MAX_DETAIL_LINES;
+        frame.x[16] = SYS_EXIT as u64;
+        trace.record_svc(&frame, &ram, &mmu);
+        assert_eq!(
+            (trace.window_exits, trace.priority_lines, trace.exit_lines),
+            (1, 1, MAX_DETAIL_LINES)
+        );
+    }
+
     #[test]
     fn pid_and_exit_retire_recycled_roots() {
         let ram = GuestMemory::allocate(PAGE as usize);

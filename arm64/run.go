@@ -24,8 +24,11 @@ type Options struct {
 	Install, Watch, RepairBoot, InspectISC              bool
 	RepairOnly                                          bool
 	DiagnoseProvisioning, ProvisionSession, ResumeMacOS bool
-	NVRAMFrom, RestoreLog                               string
-	BootTimeout                                         time.Duration
+	NVRAMFrom, RestoreLog, RuntimeLog                   string
+	BootTimeout, ShutdownGrace                          time.Duration
+	TCPMode                                             string
+	VerifyProvisioning                                  bool
+	session                                             *sessionInventory
 	bootEvidence                                        []bootExtents
 	RestoreLocalPolicy, WallClock, Input                bool
 	Network, TryMacOS                                   bool
@@ -46,19 +49,35 @@ func (bootConsole) Write(data []byte) (int, error) {
 // Run starts the ARM64 engine in the same isolated process as a normal boot.
 func Run(ctx context.Context, opts Options) error {
 	otherBootMode := opts.TryMacOS || opts.InspectISC || opts.RepairBoot || opts.NVRAMFrom != ""
-	liveOptions := opts.WallClock || opts.Input || opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
+	liveOptions := opts.TCPMode != "" || opts.ShutdownGrace != 0 || opts.WallClock || opts.Input || opts.Watch || opts.Firmware != "" || opts.Network || opts.CaptureDir != ""
 	restoreRequested := opts.Install || opts.Restore != ""
 
 	persistent := opts.ProvisionSession || opts.ResumeMacOS
 	provisioningConflict := otherBootMode || restoreRequested || opts.RepairOnly || opts.Kernel != "" || opts.Initrd != "" || opts.Iterations != 0 || opts.RestoreLocalPolicy
 
+	if opts.RuntimeLog != "" && !opts.DiagnoseProvisioning {
+		return errors.New("runtime logs require provisioning diagnostics")
+	}
+
+	if opts.VerifyProvisioning && !opts.ProvisionSession {
+		return errors.New("verification requires a provisioning session")
+	}
+
+	if opts.TCPMode != "" && ((!opts.Network && !opts.ProvisionSession) || (opts.TCPMode != "compat" && opts.TCPMode != "standard" && opts.TCPMode != "software")) {
+		return errors.New("expected a network boot using compat, standard or software TCP mode")
+	}
+
+	if opts.ShutdownGrace != 0 && (opts.ShutdownGrace < time.Second || opts.ShutdownGrace > 5*time.Minute) {
+		return errors.New("shutdown grace outside 1s to 5m")
+	}
+
 	if opts.DiagnoseProvisioning {
-		if opts.Boot == "" && opts.RestoreLog == "" || provisioningConflict || liveOptions || persistent {
+		if opts.Boot == "" && opts.RestoreLog == "" && opts.RuntimeLog == "" || provisioningConflict || liveOptions || persistent {
 			return errors.New("provisioning diagnostics require only a restore log, an installation, or both")
 		}
 
 		if opts.Boot == "" {
-			return inspectRestoreLog(opts.RestoreLog, "", "", nil, os.Stdout)
+			return opts.provisionReports("", provisionState{}, os.Stdout)
 		}
 	}
 
@@ -118,11 +137,7 @@ func Run(ctx context.Context, opts Options) error {
 		if opts.DiagnoseProvisioning {
 			state, inventoryErr := inspectProvisioning(machine.dir, os.Stdout)
 
-			if opts.RestoreLog == "" {
-				return inventoryErr
-			}
-
-			logErr := inspectRestoreLog(opts.RestoreLog, machine.dir, volumeGroup(state.bank.volume), state.payloads, os.Stdout)
+			logErr := opts.provisionReports(machine.dir, state, os.Stdout)
 			return errors.Join(inventoryErr, logErr)
 		}
 
@@ -565,7 +580,7 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 
 // A dedicated parent-to-child pipe keeps stdin free of terminal data.
 // On Ctrl+C or deadline the VP first pulses the virtual power key. It then
-// has 20s for guest poweroff plus an additional 25s for final capture and I/O.
+// allows the configured grace plus 25s for final capture and disk I/O.
 func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) error {
 	err := ctx.Err()
 	if err != nil {
@@ -649,7 +664,26 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 
 	fmt.Fprintf(report, "VMApple | boot trial=%t network=%t timeout=%s\n", opts.TryMacOS, opts.Network, opts.BootTimeout)
 
-	cmd.Env = append(cmd.Environ(), "MAGO_ARM64_CONTROL=1", "MAGO_ARM64_WALL_CLOCK="+strconv.FormatBool(opts.WallClock), "MAGO_ARM64_INPUT="+strconv.FormatBool(opts.Input), "MAGO_ARM64_WATCH="+strconv.FormatBool(opts.Watch), "MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network), "MAGO_ARM64_CAPTURE="+capture)
+	grace := opts.ShutdownGrace
+	if grace == 0 {
+		grace = 20 * time.Second
+	}
+
+	mode := opts.TCPMode
+	if mode == "" {
+		mode = "compat"
+	}
+
+	cmd.Env = append(cmd.Environ(),
+		"MAGO_ARM64_TCP_MODE="+mode,
+		"MAGO_ARM64_SHUTDOWN_GRACE_MS="+strconv.FormatInt(grace.Milliseconds(), 10),
+		"MAGO_ARM64_CONTROL=1",
+		"MAGO_ARM64_WALL_CLOCK="+strconv.FormatBool(opts.WallClock),
+		"MAGO_ARM64_INPUT="+strconv.FormatBool(opts.Input),
+		"MAGO_ARM64_WATCH="+strconv.FormatBool(opts.Watch),
+		"MAGO_ARM64_NAT="+strconv.FormatBool(opts.Network),
+		"MAGO_ARM64_CAPTURE="+capture,
+	)
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -660,10 +694,10 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	defer writer.Close()
 
 	cmd.Stdin = reader
-	cmd.WaitDelay = 45 * time.Second
+	cmd.WaitDelay = grace + 25*time.Second
 
 	cmd.Cancel = func() error {
-		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (up to 20s grace)\n", context.Cause(ctx))
+		fmt.Fprintf(report, "VMApple | %v, requesting guest shutdown (up to %s grace)\n", context.Cause(ctx), grace)
 
 		return writer.Close()
 	}
@@ -691,9 +725,15 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	err = cmd.Wait()
 	fmt.Fprintf(report, "VMApple | supervisor child_exit=%d context=%v result=%v\n", cmd.ProcessState.ExitCode(), ctx.Err(), err)
 
+	if opts.session != nil {
+		// Wait has drained the child's output. Inventory the closed disks
+		// while the per-VM lock and runtime.log are both still held.
+		opts.session.check(dir, report)
+	}
+
 	if sent != nil {
 		sendErr := <-sent
-		if sendErr != nil && (ctx.Err() == nil || context.Cause(ctx) == errBootLimit) {
+		if sendErr != nil && (ctx.Err() == nil || errors.Is(context.Cause(ctx), errBootLimit)) {
 			return errors.Join(err, fmt.Errorf("sending startup trial: %w", sendErr))
 		}
 	}
@@ -703,7 +743,7 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	// timer can complete the session this way. Preserve parent cancellation.
 	if track {
 		confirmed := evidence.report(opts.bootEvidence, report)
-		if (opts.RestoreLocalPolicy || opts.ResumeMacOS) && !confirmed && (err == nil || bootLimitCompleted(ctx, cmd.ProcessState.Success(), err)) {
+		if (opts.RestoreLocalPolicy || opts.ResumeMacOS || opts.VerifyProvisioning && opts.TryMacOS) && !confirmed && (err == nil || bootLimitCompleted(ctx, cmd.ProcessState.Success(), err)) {
 			return errors.New("install preserved, installed macOS login or setup unconfirmed. Check boot evidence before retrying")
 		}
 	}
@@ -789,5 +829,5 @@ func prepareStartupTrial(dir string, report io.Writer) ([]byte, []bootExtents, e
 }
 
 func bootLimitCompleted(ctx context.Context, success bool, err error) bool {
-	return success && context.Cause(ctx) == errBootLimit && (err == nil || err == context.DeadlineExceeded)
+	return success && errors.Is(context.Cause(ctx), errBootLimit) && (err == nil || errors.Is(err, context.DeadlineExceeded))
 }

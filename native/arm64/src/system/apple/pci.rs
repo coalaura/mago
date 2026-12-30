@@ -445,8 +445,15 @@ impl Function {
     }
 
     fn features(&self) -> u64 {
-        if self.net.is_some() {
-            return VERSION_1 | NET_MAC | NET_STATUS | NET_GUEST_CSUM;
+        if let Some(net) = &self.net {
+            return VERSION_1
+                | NET_MAC
+                | NET_STATUS
+                | if net.offer_checksum() {
+                    NET_GUEST_CSUM
+                } else {
+                    0
+                };
         }
         VERSION_1
             | if self.disk.is_some() {

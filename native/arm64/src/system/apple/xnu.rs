@@ -677,6 +677,11 @@ pub fn cold_boot(rom: &Path, state: &Path, verbose: bool, trial_boot: bool) -> R
         let mut dev = Devices::new(RAM, ecid, verbose);
         dev.disk_boot = true;
         dev.trial = trial.is_some();
+        if let Ok(value) = std::env::var("MAGO_ARM64_SHUTDOWN_GRACE_MS") {
+            let ms = value.parse::<u64>()?;
+            ensure!((1000..=300000).contains(&ms), "invalid shutdown grace");
+            dev.shutdown_grace = std::time::Duration::from_millis(ms);
+        }
         // The supervisor verified the GPT CRCs. Ranges only label reads.
         let ranges = std::env::var("MAGO_ARM64_BOOT_RANGES").unwrap_or_default();
         dev.boot_ranges = ranges.split(',').filter_map(parse_boot_range).collect();

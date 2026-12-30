@@ -68,12 +68,28 @@ impl Video {
         })
     }
 
-    fn image(self, ram: &GuestMemory) -> Result<Vec<u8>> {
+    fn image(self, ram: &GuestMemory, pages: &[u64]) -> Result<Vec<u8>> {
         let mut row = vec![0; self.width * 4];
         let mut rgb = Vec::with_capacity(self.width * self.height * 3);
 
         for line in 0..self.height {
-            ram.read_at(self.offset + (self.stride * line) as u64, &mut row)?;
+            let start = self.stride * line;
+            if pages.is_empty() {
+                ram.read_at(self.offset + start as u64, &mut row)?;
+            } else {
+                let mut pos = (self.offset & 4095) as usize + start;
+                let mut rest = &mut row[..];
+                while !rest.is_empty() {
+                    let page = *pages
+                        .get(pos / 4096)
+                        .ok_or_else(|| anyhow::anyhow!("incomplete scanout map"))?;
+                    let within = pos % 4096;
+                    let len = rest.len().min(4096 - within);
+                    ram.read_at(page + within as u64, &mut rest[..len])?;
+                    rest = &mut rest[len..];
+                    pos += len;
+                }
+            }
             for pixel in row.chunks_exact(4) {
                 if self.depth == 32 {
                     rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
@@ -94,17 +110,17 @@ impl Video {
 
 // The window owns at most one queued RGB snapshot. It never references guest
 // RAM. Closing an interactive window requests a supervised shutdown.
-type Preview = std::sync::mpsc::SyncSender<Vec<u8>>;
+type Preview = std::sync::mpsc::SyncSender<(Video, Vec<u8>)>;
 
 fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::Result<Preview> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<(Video, Vec<u8>)>(1);
     std::thread::Builder::new()
         .name("boot-video".into())
         .spawn(move || {
             use minifb::{ScaleMode, Window, WindowOptions};
             use std::sync::mpsc::RecvTimeoutError;
             let run = || -> Result<()> {
-                let (width, height) = (video.width, video.height);
+                let (mut width, mut height) = (video.width, video.height);
                 let scale = (1024.0 / width as f64).min(768.0 / height as f64).min(1.0);
                 let mut window = Window::new(
                     if input.is_some() {
@@ -125,7 +141,9 @@ fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::
                 let mut pixels = vec![0u32; width * height];
                 while window.is_open() {
                     match receiver.recv_timeout(Duration::from_millis(32)) {
-                        Ok(rgb) => {
+                        Ok((current, rgb)) => {
+                            (width, height) = (current.width, current.height);
+                            pixels.resize(width * height, 0);
                             anyhow::ensure!(
                                 rgb.len() == pixels.len() * 3,
                                 "boot video dimensions changed"
@@ -165,6 +183,10 @@ pub(super) struct Capture {
     dir: PathBuf,
     attempt: usize,
     video: Option<Video>,
+    pages: Vec<u64>,
+    pe_marker: Option<u64>,
+    next_refresh: Instant,
+    changes: u64,
     finished_probe: bool,
     last_x0: u64,
     kernel_seen: bool,
@@ -181,6 +203,10 @@ impl Capture {
             dir,
             attempt,
             video: None,
+            pages: Vec::new(),
+            pe_marker: None,
+            next_refresh: Instant::now(),
+            changes: 0,
             finished_probe: false,
             last_x0: 0,
             kernel_seen: false,
@@ -237,6 +263,48 @@ impl Capture {
         );
     }
 
+    pub fn backend(&self) -> &'static str {
+        match (self.video, self.pe_marker) {
+            (None, _) => "unavailable",
+            (Some(_), Some(_)) => "PE_Video",
+            _ => "boot_args",
+        }
+    }
+
+    // Follow the validated platform descriptor across display mode changes.
+    // Re-walk its pages even when the kernel VA hasn't changed. Never hunt
+    // through userspace memory for something resembling a screen.
+    fn refresh(&mut self, board: Board, ram: &GuestMemory, mmu: Option<&Mmu>) {
+        let Some(marker) = self.pe_marker else { return };
+        let now = Instant::now();
+        if now < self.next_refresh {
+            return;
+        }
+        self.next_refresh = now + Duration::from_secs(1);
+        let (video, pages) = match platform_video(board, ram, mmu, marker) {
+            Some((v, p)) => (Some(v), p),
+            None => (None, Vec::new()),
+        };
+        if self.video == video && self.pages == pages {
+            return;
+        }
+        self.pages = pages;
+        self.video = video;
+        self.last.clear();
+        self.next = now;
+        self.changes += 1;
+        if self.changes <= 16 || self.changes.is_power_of_two() {
+            if let Some(v) = video {
+                eprintln!(
+                    "VMApple | framebuffer remap #{} {}x{} stride={} depth={}",
+                    self.changes, v.width, v.height, v.stride, v.depth
+                );
+            } else {
+                eprintln!("VMApple | framebuffer suspended, PE_Video no longer mapped");
+            }
+        }
+    }
+
     pub fn observe(
         &mut self,
         board: Board,
@@ -246,6 +314,9 @@ impl Capture {
         mmu: Option<&Mmu>,
     ) {
         if self.finished_probe {
+            if userspace {
+                self.refresh(board, ram, mmu);
+            }
             return;
         }
         if userspace {
@@ -255,23 +326,26 @@ impl Capture {
                 descriptor(board, ram, offset).is_some_and(|(_, root)| plausible_tree(ram, root))
             });
             let mut pe_video = None;
+            let mut marker = None;
             let offset = saved
                 .filter(|&offset| {
                     descriptor(board, ram, offset)
                         .is_some_and(|(args, _)| Video::parse(board, &args).is_some())
                 })
-                .or_else(|| scan_handoff(board, ram, mmu, &mut pe_video))
+                .or_else(|| scan_handoff(board, ram, mmu, &mut pe_video, &mut marker))
                 .or(saved);
             if let Some(offset) = offset {
                 self.handoff(board, ram, offset);
             }
             if self.video.is_none() {
-                if let Some(video) = pe_video {
+                if let Some((video, pages)) = pe_video {
+                    self.pages = pages;
                     eprintln!(
                         "VMApple | framebuffer source=PE_Video {}x{} stride={} depth={}",
                         video.width, video.height, video.stride, video.depth
                     );
                     self.video = Some(video);
+                    self.pe_marker = marker;
                 } else {
                     eprintln!(
                         "VMApple | framebuffer unavailable: no unique mapped boot video or PE_Video by XNU userspace"
@@ -352,19 +426,25 @@ impl Capture {
         let now = Instant::now();
         let save = !self.failed
             && !self.dir.as_os_str().is_empty()
-            && (final_frame || (self.count < MAX_SAMPLES && now >= self.next));
+            && (final_frame || (self.count < MAX_SAMPLES * 2 && now >= self.next));
         let show = self.watch && !final_frame && now >= self.next_preview;
         if !save && !show {
             return;
         }
         if save {
-            self.next = now + SAMPLE_INTERVAL;
+            // Reserve the second half of the budget for late UI activity.
+            self.next = now
+                + if self.count >= MAX_SAMPLES {
+                    Duration::from_secs(30)
+                } else {
+                    SAMPLE_INTERVAL
+                };
         }
         if show {
             self.next_preview =
                 now + Duration::from_millis(if self.input.is_some() { 80 } else { 200 });
         }
-        let rgb = match video.image(ram) {
+        let rgb = match video.image(ram, &self.pages) {
             Ok(rgb) => rgb,
             Err(err) => {
                 self.failed = true;
@@ -389,7 +469,9 @@ impl Capture {
                 if save {
                     self.record(video, rgb.clone(), final_frame);
                 }
-                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = sender.try_send(rgb) {
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
+                    sender.try_send((video, rgb))
+                {
                     self.watch = false;
                     self.preview = None;
                 }
@@ -492,7 +574,7 @@ fn platform_video(
     ram: &GuestMemory,
     mmu: Option<&Mmu>,
     marker: u64,
-) -> Option<Video> {
+) -> Option<(Video, Vec<u64>)> {
     let start = marker.checked_sub(48)?;
     board.ram(board.base.checked_add(start)?, 144)?;
     let mut pe = [0u8; 144];
@@ -510,35 +592,36 @@ fn platform_video(
     }
     let mut args = [0; BOOT_ARGS_BYTES];
     let base = field(0);
-    let physical = if base >> 48 == 0xffff {
-        let mmu = mmu?;
-        let first = mmu.walk(ram, base, false, Access::Read).ok()?;
-        board.ram(first, len)?;
-        // A PE virtual mapping is usable by the linear image reader only
-        // if every page is present and physically consecutive.
-        let mut delta = 4096 - (base & 4095);
-        while delta < len as u64 {
-            if mmu
-                .walk(ram, base.checked_add(delta)?, false, Access::Read)
-                .ok()?
-                != first + delta
-            {
-                return None;
-            }
-            delta += 4096;
-        }
-        first
-    } else {
-        base
-    };
-    args[40..48].copy_from_slice(&physical.to_le_bytes());
     args[56..88].copy_from_slice(&pe[8..40]);
-    Video::parse(board, &args)
+    if base >> 48 != 0xffff {
+        args[40..48].copy_from_slice(&base.to_le_bytes());
+        return Some((Video::parse(board, &args)?, Vec::new()));
+    }
+    // A virtually contiguous scanout can span disjoint guest RAM pages.
+    // Validate geometry first, then each mapping including both partial
+    // endpoints. Keep the linear fast path when all offsets are adjacent.
+    let mmu = mmu?;
+    let va = base & !3;
+    let within = va & 4095;
+    args[40..48].copy_from_slice(&board.base.to_le_bytes());
+    let mut video = Video::parse(board, &args)?;
+    let count = (within as usize + len).div_ceil(4096);
+    let mut pages = Vec::with_capacity(count);
+    for i in 0..count {
+        let address = (va & !4095).checked_add((i * 4096) as u64)?;
+        let pa = mmu.walk(ram, address, false, Access::Read).ok()?;
+        pages.push(board.ram(pa, 4096)?);
+    }
+    video.offset = pages[0] + within;
+    if pages.windows(2).all(|pair| pair[0] + 4096 == pair[1]) {
+        pages = Vec::new();
+    }
+    Some((video, pages))
 }
 
 #[cfg(test)]
 fn find_descriptor(board: Board, ram: &GuestMemory) -> Option<u64> {
-    scan_handoff(board, ram, None, &mut None)
+    scan_handoff(board, ram, None, &mut None, &mut None)
 }
 
 // boot_args is naturally aligned, not necessarily page aligned. Scan chunks
@@ -548,7 +631,8 @@ fn scan_handoff(
     board: Board,
     ram: &GuestMemory,
     mmu: Option<&Mmu>,
-    pe_video: &mut Option<Video>,
+    pe_video: &mut Option<(Video, Vec<u64>)>,
+    pe_marker: &mut Option<u64>,
 ) -> Option<u64> {
     let mut pe_count = 0;
     let mut pe_conflict = false;
@@ -569,10 +653,11 @@ fn scan_handoff(
                 if let Some(current) =
                     platform_video(board, ram, mmu, (base + index * BOOT_ARGS_ALIGN) as u64)
                 {
-                    if pe_video.is_some_and(|prior| prior != current) {
+                    if pe_video.as_ref().is_some_and(|prior| prior != &current) {
                         pe_conflict = true
                     }
                     *pe_video = Some(current);
+                    *pe_marker = Some((base + index * BOOT_ARGS_ALIGN) as u64);
                 }
             }
             if !matches!(header[..4], [1 | 2, 0, 1 | 2, 0]) {
@@ -658,9 +743,38 @@ mod tests {
         let mut ambiguous = Capture::new(PathBuf::new(), 1);
         ambiguous.observe(board, &ram, 0, true, None);
         assert!(ambiguous.video.is_none());
+        ram.write_at(4096, &pe).unwrap();
+        capture.observe(board, &ram, 0, true, None);
+        assert_eq!(capture.video.unwrap().offset, 40960);
+        assert_eq!(capture.backend(), "PE_Video");
+        ram.write_at(4096 + 24, &[0; 8]).unwrap();
+        capture.next_refresh = Instant::now();
+        capture.observe(board, &ram, 0, true, None);
+        assert!(capture.video.is_none());
+        ram.write_at(4096, &pe).unwrap();
+        capture.next_refresh = Instant::now();
+        capture.observe(board, &ram, 0, true, None);
+        assert_eq!(capture.video.unwrap().offset, 40960);
         pe[49] = 0;
         ram.write_at(8192, &pe).unwrap();
         assert!(platform_video(board, &ram, None, 8192 + 48).is_none());
+    }
+
+    #[test]
+    fn disjoint_scanout_handles_split_rows_and_missing_pages() {
+        let ram = GuestMemory::allocate(16384);
+        let video = Video {
+            offset: 12284,
+            stride: 64,
+            width: 16,
+            height: 16,
+            depth: 32,
+        };
+        ram.write_at(12284, &[1, 2, 3, 0]).unwrap();
+        ram.write_at(4096, &[4, 5, 6, 0]).unwrap();
+        let image = video.image(&ram, &[8192, 4096]).unwrap();
+        assert_eq!(&image[..6], &[3, 2, 1, 6, 5, 4]);
+        assert!(video.image(&ram, &[8192]).is_err());
     }
 
     #[test]
@@ -679,7 +793,7 @@ mod tests {
         }
         ram.write_at(4096 + 80, &[1, 2, 3, 255]).unwrap();
         let video = Video::parse(board, &args).unwrap();
-        assert_eq!(&video.image(&ram).unwrap()[48..51], &[3, 2, 1]);
+        assert_eq!(&video.image(&ram, &[]).unwrap()[48..51], &[3, 2, 1]);
         args[40..48].copy_from_slice(&(board.base + 65532).to_le_bytes());
         assert!(Video::parse(board, &args).is_none());
         args[72..80].fill(255);
@@ -753,7 +867,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         watcher.preview = Some(sender);
         watcher.sample(&ram, false);
-        assert_eq!(receiver.try_recv().unwrap().len(), 16 * 16 * 3);
+        assert_eq!(receiver.try_recv().unwrap().1.len(), 16 * 16 * 3);
         assert_eq!(watcher.count, 0);
         drop(receiver);
         watcher.next_preview = Instant::now();

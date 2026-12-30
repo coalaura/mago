@@ -22,6 +22,11 @@ type restoreLogMarker struct {
 	token, event string
 }
 
+type provisionLogSource struct {
+	kind string
+	path string
+}
+
 // Child stderr and the USB restore transport are independent streams. Match
 // fixed markers without retaining complete logs or logging identity values.
 type provisioningTrace struct {
@@ -272,6 +277,29 @@ func (reads bootReads) match(payloads []bootExtents) string {
 	return match
 }
 
+// Never carry an installer response, skipped checkpoint, or boot hint
+// across files. The restore relay and disk VirtIO NIC are separate paths.
+func (opts Options) provisionReports(dir string, state provisionState, w io.Writer) error {
+	var result error
+
+	sources := []provisionLogSource{{kind: "restore-log", path: opts.RestoreLog}, {kind: "runtime-log", path: opts.RuntimeLog}}
+
+	for _, source := range sources {
+		if source.path == "" {
+			continue
+		}
+
+		fmt.Fprintf(w, "VMApple | evidence input=%s\n", source.kind)
+
+		err := inspectRestoreLog(source.path, dir, volumeGroup(state.bank.volume), state.payloads, w)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("%s: %w", source.kind, err))
+		}
+	}
+
+	return result
+}
+
 func inspectRestoreLog(path, dir, group string, payloads []bootExtents, w io.Writer) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -397,6 +425,10 @@ func policyTimeline(reader io.Reader, group string, ecid uint64, payloads []boot
 
 	if diskBoot {
 		evidence.report(payloads, w)
+
+		if trace.requests == 0 && trace.ucrtHTTP == 0 && !trace.warnedUCRT && seen["UCRT_attempt"] == 0 {
+			fmt.Fprintln(w, "VMApple | No UCRT exchange visible in this log. Disk TCP activity cannot establish certificate issuance.")
+		}
 	}
 
 	if len(evidence.reads) != 0 {

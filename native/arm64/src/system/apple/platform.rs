@@ -182,6 +182,17 @@ impl Platform {
             _ => {}
         }
         let off = (pa & 0xffff) as usize;
+        if matches!(pa & !0xffff, GFX | IOSFC) && self.gfx_accesses + self.surface_accesses <= 32 {
+            let kind = if pa & !0xffff == GFX {
+                "gfx"
+            } else {
+                "iosurface"
+            };
+            eprintln!(
+                "VMApple | display probe device={kind} offset={off:#x} bytes={} read={read}",
+                bytes.len()
+            );
+        }
         let now = || {
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

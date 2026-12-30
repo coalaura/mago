@@ -51,6 +51,72 @@ const CHECKSUM: ChecksumState = ChecksumState {
     gso: None,
 };
 
+// Only affects the emulated guest<->NAT TCP leg. The upstream socket is
+// independent. Software mode offers no guest checksum offload at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpMode {
+    Compat,
+    Standard,
+    Software,
+}
+
+impl TcpMode {
+    fn configured() -> Result<Self> {
+        match std::env::var("MAGO_ARM64_TCP_MODE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("") | Ok("compat") => Ok(Self::Compat),
+            Ok("standard") => Ok(Self::Standard),
+            Ok("software") => Ok(Self::Software),
+            _ => anyhow::bail!("invalid VMApple TCP mode"),
+        }
+    }
+}
+
+// Decline scaling at the NAT endpoint during negotiation, never by
+// rewriting its reply after it has already committed to scaled windows.
+// Keep the original segment length, MSS, sequence space and all other
+// options. Unknown, authenticated or malformed option sets pass through.
+fn unscaled_syn(frame: &mut [u8]) -> bool {
+    if !matches!(handshake(frame, true), Some((_, _, TCP_SYN))) {
+        return false;
+    }
+    let ip = &mut frame[ETHERNET_HEADER_BYTES..];
+    let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let len = 4 * usize::from(ip[0] & 15);
+    let (ip, tcp) = ip[..total].split_at_mut(len);
+    let mut at = TCP_MIN_HEADER_BYTES;
+    let mut scale = None;
+    while at < tcp.len() {
+        let kind = tcp[at];
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            at += 1;
+            continue;
+        }
+        let Some(&size) = tcp.get(at + 1) else {
+            return false;
+        };
+        if at + usize::from(size) > tcp.len() {
+            return false;
+        }
+        match (kind, size) {
+            (2, 4) | (4, 2) | (8, 10) => {}
+            (3, 3) if scale.is_none() && tcp[at + 2] <= 14 => scale = Some(at),
+            _ => return false,
+        }
+        at += usize::from(size);
+    }
+    let Some(at) = scale else {
+        return false;
+    };
+    tcp[at..at + 3].fill(1);
+    tcp[16..18].fill(0);
+    let sum = tcp_checksum(ip, tcp);
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    true
+}
+
 #[derive(Default)]
 struct Drops {
     rx: AtomicU64,
@@ -400,6 +466,12 @@ fn worker(
 // Neither proves the guest TCP stack accepted a reply.
 #[derive(Default)]
 struct RxDelivery {
+    readback_bad: u64,
+    checksum_hints: u64,
+    empty_window: u64,
+    malformed_tx: u64,
+    unscaled: u64,
+    guest_csum: bool,
     synack_heads: [u64; 4],
     synack: u64,
     recycled: u64,
@@ -411,6 +483,28 @@ struct RxDelivery {
     isr_pending: u64,
 }
 impl RxDelivery {
+    fn record_synack(&mut self, head: u16, frame: &[u8], mac: &[u8], readback: bool) {
+        let eth = &frame[HEADER..];
+        let ip_len = 4 * usize::from(eth[ETHERNET_HEADER_BYTES] & 15);
+        let tcp = &eth[ETHERNET_HEADER_BYTES + ip_len..];
+        let window = u16::from_be_bytes([tcp[14], tcp[15]]);
+        self.empty_window += u64::from(window == 0);
+        self.checksum_hints += u64::from(frame[0] & 2 != 0);
+        self.readback_bad += u64::from(!readback);
+        self.delivered(head, eth, mac);
+        if self.synack <= 3 || self.synack.is_power_of_two() {
+            eprintln!(
+                "VMApple | SYNACK #{} ipv4_header={ip_len} tcp_header={} flags={:#x} window={window} bytes={} hint={} checksum_ok={}",
+                self.synack,
+                (tcp[12] >> 4) * 4,
+                tcp[13],
+                frame.len(),
+                frame[0],
+                handshake(eth, false).is_some()
+            );
+        }
+    }
+
     fn recycle(&mut self, head: u16) {
         let word = &mut self.synack_heads[usize::from(head / 64)];
         let bit = 1u64 << (head % 64);
@@ -428,6 +522,7 @@ impl RxDelivery {
 }
 pub(super) struct Net {
     delivery: RxDelivery,
+    mode: TcpMode,
     pub config: [u8; 8],
     tx: mpsc::Sender<Vec<u8>>,
     rx: sync_mpsc::Receiver<Vec<u8>>,
@@ -456,6 +551,7 @@ impl Drop for Net {
 
 impl Net {
     pub fn new(mac: [u8; 6]) -> Result<Self> {
+        let mode = TcpMode::configured()?;
         let mut params = ConsommeParams::new()?;
         params.client_mac.0 = mac;
         params.allow_host_local_access = false;
@@ -485,11 +581,16 @@ impl Net {
             last_tcp: None,
             validated_rx: 0,
             delivery: RxDelivery::default(),
+            mode,
             dhcp_tx: 0,
             dhcp_rx: 0,
             dns_tx: 0,
             dns_rx: 0,
         })
+    }
+
+    pub fn offer_checksum(&self) -> bool {
+        self.mode != TcpMode::Software
     }
 
     pub fn isr(&mut self, pending: bool) {
@@ -540,6 +641,18 @@ impl Net {
             );
             let traffic = &self.traffic;
             eprintln!(
+                "VMApple | TCP path mode={:?} guest_csum={} unscaled_syn={} SYNACK_hints={} readback_bad={} zero_window={} invalid_tx={} tcp443_payload_tx/rx={}/{}",
+                self.mode,
+                rx.guest_csum,
+                rx.unscaled,
+                rx.checksum_hints,
+                rx.readback_bad,
+                rx.empty_window,
+                rx.malformed_tx,
+                traffic.https_bytes[0],
+                traffic.https_bytes[1]
+            );
+            eprintln!(
                 "VMApple | TCPv4 ACK_tx/rx={}/{} payload_bytes_tx/rx={}/{} limited_synack_mss={} repeated_synack={} pacing={}",
                 traffic.ack[0],
                 traffic.ack[1],
@@ -576,6 +689,7 @@ impl Net {
         guest_csum: bool,
     ) -> Result<bool> {
         let mut irq = false;
+        self.delivery.guest_csum = guest_csum;
 
         if tx {
             irq |= queues[1].drain(dma, |dma, chain| {
@@ -584,12 +698,27 @@ impl Net {
                     self.dropped += 1;
                     return Ok(Some(0));
                 }
-                let frame = chain.read(dma)?;
+                let mut frame = chain.read(dma)?;
                 let packet = Packet::parse(&frame[HEADER..], true);
 
                 if frame[0] != 0 || frame[1] != 0 {
                     self.dropped += 1;
-                } else if let Err(err) = self.tx.try_send(frame) {
+                    return Ok(Some(0));
+                }
+
+                if let Some(Packet::Tcp(_, flags, _)) = packet {
+                    let eth = &mut frame[HEADER..];
+                    if handshake(eth, true).is_none() {
+                        self.delivery.malformed_tx += 1;
+                    } else if flags & TCP_CONTROL_MASK == TCP_SYN
+                        && self.mode == TcpMode::Compat
+                        && unscaled_syn(eth)
+                    {
+                        self.delivery.unscaled += 1;
+                    }
+                }
+
+                if let Err(err) = self.tx.try_send(frame) {
                     ensure!(!err.is_disconnected(), "VMApple NAT worker stopped");
                     self.dropped += 1;
                 } else {
@@ -626,10 +755,9 @@ impl Net {
             let packet = Packet::parse(&frame[HEADER..], false);
             if matches!(packet, Some(Packet::Tcp(..))) {
                 self.last_tcp = Some(WallInstant::now());
-                // Pass handshake segments through the guest's complete software
-                // validation path. They already have full wire checksums.
-                let syn = matches!(packet, Some(Packet::Tcp(_, flags, _)) if flags & TCP_SYN != 0);
-                if !syn && mark_tcp_valid(&mut frame, guest_csum) {
+                // Apply the same negotiated, verified RX metadata to SYN-ACKs,
+                // retransmissions and established traffic.
+                if mark_tcp_valid(&mut frame, guest_csum) {
                     self.validated_rx += 1;
                 }
                 // Pad short control segments outside the IP datagram.
@@ -640,8 +768,12 @@ impl Net {
             let written = chain.write(dma, &frame)?;
             if matches!(packet, Some(Packet::Tcp(_, flags, _)) if flags & TCP_CONTROL_MASK == TCP_SYN_ACK)
             {
-                self.delivery
-                    .delivered(chain.head, &frame[HEADER..], &self.config[..6]);
+                self.delivery.record_synack(
+                    chain.head,
+                    &frame,
+                    &self.config[..6],
+                    chain.matches_written(dma, &frame)?,
+                );
             }
             let port = self.traffic.observe(packet, false);
             self.dhcp_rx += u64::from(port == Some(DHCP_SERVER_PORT));
@@ -674,6 +806,7 @@ struct Traffic {
     https: [u64; 2],
     ack: [u64; 2],
     payload: [u64; 2],
+    https_bytes: [u64; 2],
     syn: u64,
     syn_ack: u64,
     rst: u64,
@@ -764,6 +897,7 @@ impl Traffic {
                 self.payload[direction] += payload_len as u64;
                 if port == 443 {
                     self.https[direction] += 1;
+                    self.https_bytes[direction] += payload_len as u64;
                 }
                 if tx && control == TCP_SYN {
                     self.syn += 1;
@@ -849,6 +983,31 @@ mod tests {
     }
 
     #[test]
+    fn scaling_is_declined_only_on_intact_initial_syn() {
+        let mut packet = segment(443, 0xffff_ffff, 0, TCP_SYN, &[]);
+        let frame = &mut packet[HEADER..];
+        let (ip, tcp) = frame[14..].split_at_mut(20);
+        tcp[20..].copy_from_slice(&[1, 3, 3, 7]);
+        tcp[16..18].fill(0);
+        let sum = tcp_checksum(ip, tcp);
+        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+        let before = handshake(frame, true).unwrap();
+        frame[50] ^= 1;
+        assert!(!unscaled_syn(frame));
+        frame[50] ^= 1;
+        assert!(unscaled_syn(frame));
+        assert_eq!(&frame[54..], &[1; 4]);
+        assert_eq!(handshake(frame, true), Some(before));
+        assert!(!unscaled_syn(frame));
+        for flags in [TCP_SYN_ACK, TCP_ACK, TCP_RST] {
+            assert!(!unscaled_syn(&mut segment(443, 1, 1, flags, &[])[HEADER..]));
+        }
+        assert!(!unscaled_syn(
+            &mut segment(443, 1, 0, TCP_SYN, b"data")[HEADER..]
+        ));
+    }
+
+    #[test]
     fn bounded_mss_preserves_checksum_and_ignores_corruption() {
         let mut frame = segment(443, 1, 2, 0x12, &[]);
         let eth = &mut frame[HEADER..];
@@ -917,6 +1076,12 @@ mod tests {
 
     #[test]
     fn tcp_worker_handshake_and_data() {
+        for compat in [false, true] {
+            check_worker(compat);
+        }
+    }
+
+    fn check_worker(compat: bool) {
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -932,7 +1097,17 @@ mod tests {
         let drops = stats.clone();
         let task = thread::spawn(move || worker(drops, params, input, output));
         let timeout = Duration::from_secs(3);
-        tx.try_send(segment(port, 100, 0, 2, &[])).unwrap();
+        let mut syn = segment(port, 100, 0, TCP_SYN, &[]);
+        if compat {
+            let eth = &mut syn[HEADER..];
+            let (ip, tcp) = eth[14..].split_at_mut(20);
+            tcp[20..].copy_from_slice(&[1, 3, 3, 7]);
+            tcp[16..18].fill(0);
+            let sum = tcp_checksum(ip, tcp);
+            tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+            assert!(unscaled_syn(eth));
+        }
+        tx.try_send(syn.clone()).unwrap();
         let reply = rx.recv_timeout(timeout).unwrap();
         let eth = &reply[HEADER..];
         assert_eq!(Packet::parse(eth, false), Some(Packet::Tcp(port, 0x12, 0)));
@@ -941,7 +1116,7 @@ mod tests {
         assert_eq!(stats.limited_mss.load(Ordering::Relaxed), 1);
         assert_eq!(&eth[42..46], &101u32.to_be_bytes());
         let ack = u32::from_be_bytes(eth[38..42].try_into().unwrap()).wrapping_add(1);
-        tx.try_send(segment(port, 100, 0, 2, &[])).unwrap();
+        tx.try_send(syn).unwrap();
         let repeated = rx.recv_timeout(timeout).unwrap();
         assert_eq!(repeated, reply);
         tx.try_send(segment(port, 101, ack, 0x10, &[])).unwrap();

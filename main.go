@@ -25,8 +25,11 @@ type options struct {
 	install, temporary, license, clt, stdin, force, json, autoLogin  bool
 	restorePolicy, wallClock, input                                  bool
 	diagnoseProvisioning, provisionSession, resumeMacOS              bool
+	verifyProvisioning                                               bool
+	tcpMode                                                          string
+	shutdownGrace                                                    time.Duration
 	repairOnly, repairBoot, inspectISC, tryMacOS                     bool
-	nvramFrom, restoreLog                                            string
+	nvramFrom, restoreLog, runtimeLog                                string
 	cpus, memory, disk, iterations                                   int
 	user, resolution, macos, kernel, initrd, firmware, restore, boot string
 	timeout                                                          time.Duration
@@ -280,7 +283,7 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Usage: "Cold-boot an existing ARM64 installation by name (install-<id> under .mago/arm64)",
 	}, &cli.BoolFlag{
 		Name:  "diagnose-provisioning",
-		Usage: "Read-only summary with --restore-log, --boot or both. Omits identifiers, raw log text and certificate data",
+		Usage: "Read-only summary with --boot, --restore-log and/or --runtime-log. Omits identifiers, raw log text and certificate data",
 	}, &cli.BoolFlag{
 		Name:  "provision-session",
 		Usage: "Persistent guest activation session on an existing --boot installation with missing policy. Enables display, input, network and host clock. Backs up AUX only",
@@ -294,6 +297,16 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:  "network",
 		Usage: "On disk boot (including after --install), enable VirtIO networking via user-mode NAT (outbound host network access)",
 	}, &cli.StringFlag{
+		Name:  "tcp-mode",
+		Usage: "VirtIO NAT TCP mode with --network or --provision-session. compat (default) declines window scaling, standard preserves TCP options, software preserves options and disables checksum hints",
+	}, &cli.DurationFlag{
+		Name:        "shutdown-grace",
+		HideDefault: true,
+		Usage:       "Wait for guest shutdown after a stop request (1s to 5m, default 20s)",
+	}, &cli.BoolFlag{
+		Name:  "verify-provisioning",
+		Usage: "After --provision-session creates a normal policy, run a separate read-only macOS trial with its own boot timeout",
+	}, &cli.StringFlag{
 		Name:  "capture-dir",
 		Usage: "Save disk runtime.log and changed boot video PNGs (--boot or --install), plus separate restore frames on --install",
 	}, &cli.DurationFlag{
@@ -304,6 +317,9 @@ func cliRun(argv []string, run func(context.Context, options) error) error {
 		Name:    "inspect-isc",
 		Aliases: []string{"inspect-preboot"},
 		Usage:   "With --boot, inspect Preboot and iSCPreboot read-only and exit without starting firmware",
+	}, &cli.StringFlag{
+		Name:  "runtime-log",
+		Usage: "With --diagnose-provisioning, analyze a disk runtime.log separately from any --restore-log",
 	}, &cli.StringFlag{
 		Name:  "restore-log",
 		Usage: "With --inspect-isc or --diagnose-provisioning, inspect an existing install or boot log",
@@ -369,6 +385,9 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			restore:              cmd.String("restore"),
 			boot:                 cmd.String("boot"),
 			timeout:              cmd.Duration("boot-timeout"),
+			tcpMode:              cmd.String("tcp-mode"),
+			shutdownGrace:        cmd.Duration("shutdown-grace"),
+			verifyProvisioning:   cmd.Bool("verify-provisioning"),
 			network:              cmd.Bool("network"),
 			restorePolicy:        cmd.Bool("restore-local-policy"),
 			diagnoseProvisioning: cmd.Bool("diagnose-provisioning"),
@@ -382,6 +401,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			repairBoot:           cmd.Bool("repair-boot"),
 			inspectISC:           cmd.Bool("inspect-isc"),
 			restoreLog:           cmd.String("restore-log"),
+			runtimeLog:           cmd.String("runtime-log"),
 			nvramFrom:            cmd.String("nvram-from"),
 			install:              cmd.Bool("install"),
 			license:              cmd.Bool("accept-license"),
@@ -402,7 +422,7 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		bootSet := cmd.IsSet("boot")
 		restoreOptions := opts.install || opts.license || (!bootSet && opts.mode == "watch")
 		bootConflict := restoreSet || kernelSet || initrdSet || bench || restoreOptions
-		liveBootOptions := opts.wallClock || opts.input || (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
+		liveBootOptions := cmd.IsSet("shutdown-grace") || cmd.IsSet("tcp-mode") || opts.wallClock || opts.input || (bootSet && opts.mode == "watch") || cmd.IsSet("boot-timeout") || cmd.IsSet("capture-dir") || cmd.IsSet("network")
 		bootModeConflict := opts.inspectISC || opts.repairBoot || cmd.IsSet("nvram-from")
 		persistent := opts.provisionSession || opts.resumeMacOS
 		provisioningConflict := bootModeConflict || opts.tryMacOS || opts.repairOnly || firmwareSet || bootConflict || opts.restorePolicy
@@ -418,8 +438,10 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 		}
 
 		switch {
-		case opts.diagnoseProvisioning && ((!bootSet && !cmd.IsSet("restore-log")) || liveBootOptions || provisioningConflict || persistent):
-			return options{}, errors.New("--diagnose-provisioning takes --restore-log, --boot or both, without live, repair or restore options")
+		case cmd.IsSet("runtime-log") && (!opts.diagnoseProvisioning || strings.TrimSpace(opts.runtimeLog) == ""):
+			return options{}, errors.New("--runtime-log requires a filename and --diagnose-provisioning")
+		case opts.diagnoseProvisioning && ((!bootSet && !cmd.IsSet("restore-log") && !cmd.IsSet("runtime-log")) || liveBootOptions || provisioningConflict || persistent):
+			return options{}, errors.New("--diagnose-provisioning requires --restore-log, --runtime-log or --boot, without live, repair or restore options")
 		case persistent && (!bootSet || opts.provisionSession && opts.resumeMacOS || provisioningConflict):
 			return options{}, errors.New("use either --provision-session or --resume-macos with an existing --boot installation and no other startup mode")
 		case opts.restorePolicy && !opts.install:
@@ -436,6 +458,14 @@ func parse(cmd *cli.Command, tail []string) (options, error) {
 			return options{}, errors.New("live boot options require --boot or --install without inspection")
 		case cmd.IsSet("capture-dir") && strings.TrimSpace(opts.captureDir) == "":
 			return options{}, errors.New("--capture-dir needs a directory")
+		case opts.verifyProvisioning && !opts.provisionSession:
+			return options{}, errors.New("--verify-provisioning requires --provision-session")
+		case cmd.IsSet("tcp-mode") && !opts.network && !opts.provisionSession:
+			return options{}, errors.New("--tcp-mode requires --network or --provision-session")
+		case cmd.IsSet("tcp-mode") && opts.tcpMode != "compat" && opts.tcpMode != "software" && opts.tcpMode != "standard":
+			return options{}, errors.New("--tcp-mode must be compat, standard or software")
+		case cmd.IsSet("shutdown-grace") && (opts.shutdownGrace < time.Second || opts.shutdownGrace > 5*time.Minute):
+			return options{}, errors.New("--shutdown-grace must be between 1s and 5m")
 		case opts.timeout < 0:
 			return options{}, errors.New("--boot-timeout must be nonnegative")
 		case (opts.inspectISC || cmd.IsSet("nvram-from")) && !bootSet:
@@ -644,6 +674,9 @@ func execute(ctx context.Context, opts options) error {
 			Restore:              opts.restore,
 			Boot:                 opts.boot,
 			BootTimeout:          opts.timeout,
+			TCPMode:              opts.tcpMode,
+			ShutdownGrace:        opts.shutdownGrace,
+			VerifyProvisioning:   opts.verifyProvisioning,
 			Network:              opts.network,
 			RestoreLocalPolicy:   opts.restorePolicy,
 			DiagnoseProvisioning: opts.diagnoseProvisioning,
@@ -658,6 +691,7 @@ func execute(ctx context.Context, opts options) error {
 			InspectISC:           opts.inspectISC,
 			NVRAMFrom:            opts.nvramFrom,
 			RestoreLog:           opts.restoreLog,
+			RuntimeLog:           opts.runtimeLog,
 			Install:              opts.install,
 			Watch:                opts.mode == "watch",
 			Kernel:               opts.kernel,
