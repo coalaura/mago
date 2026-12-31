@@ -18,13 +18,13 @@ var WorkerSHA string
 var reimsFile = reimsLogName(WorkerSHA)
 
 // The optional split worker still writes its own TSS49 file. An embedded
-// engine writes the filename configured by native/pvg-tss51.patch.
+// engine writes the filename configured by native/reims-pvg.patch.
 func reimsLogName(workerSHA string) string {
 	if workerSHA != "" {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss51-reims-pvg-fail.log"
+	return "tss52-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -57,6 +57,31 @@ func reimsEvent(line string) string {
 	line = strings.TrimPrefix(line, "OFF ")
 
 	switch {
+	case strings.HasPrefix(line, "tss52_plan "):
+		switch {
+		case !strings.Contains(line+" ", " result=validated "):
+			return "mapper_plan_refused"
+		case strings.Contains(line+" ", " path=compact "):
+			return "mapper_compact_validated"
+		default:
+			return "mapper_kernel_validated"
+		}
+	case strings.HasPrefix(line, "tss52_lifetime "):
+		if strings.Contains(line+" ", " result=current ") {
+			return "mapper_pages_current"
+		}
+
+		return "mapper_pages_revoked"
+	case strings.HasPrefix(line, "tss52_sample "):
+		routes := []string{"bytes", "guest_runs", "resident", "missing"}
+
+		for _, route := range routes {
+			if strings.Contains(line+" ", " route="+route+" ") {
+				return "sample_" + route
+			}
+		}
+
+		return "sample_unknown"
 	case strings.HasPrefix(line, "tss51_mapper "):
 		switch {
 		case strings.Contains(line+" ", " layout=x19_w20_x21 "):
@@ -143,7 +168,7 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
+	case "tss52_start", "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
 		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
 		"exec_cmdbuf", "metal_draw", "multi_draw_chain_break", "shader_resource_declared_unbound",
@@ -164,7 +189,13 @@ func reimsReasons(line string, counts map[string]int) {
 		}
 
 		switch value {
-		case "iosurface_validate_mapping_id_mismatch", "iosurface_validate_internal_size_mismatch",
+		case "compact_list_missing", "compact_directory_invalid", "compact_directory_mismatch",
+			"compact_metadata_read", "compact_metadata_outside_ram", "compact_descriptor_missing",
+			"compact_directory_alignment", "compact_descriptor_invalid", "compact_directory_overflow",
+			"compact_span_invalid", "compact_page_invalid", "compact_page_range", "compact_page_alias",
+			"compact_control_alias", "compact_slot_changed", "compact_page_changed",
+			"iosurface_page_table_fields_invalid", "draw_vk_nothing_stored", "capture_no_pages",
+			"iosurface_validate_mapping_id_mismatch", "iosurface_validate_internal_size_mismatch",
 			"iosurface_validate_internal_owner_mismatch", "iosurface_mapper_internal_mapping_id_read",
 			"iosurface_mapper_internal_owner_read", "iosurface_mapper_internal_size_read",
 			"absent", "table_missing", "unspecified", "invalid_format", "masked", "writable",

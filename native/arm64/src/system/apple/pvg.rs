@@ -8,7 +8,7 @@ use guestmem::GuestMemory;
 use pvg::qemu::{abi::*, host_ops::ReimsVgpuHostOps};
 use pvg::runtime::drain::{Arrival, Ring, arrival};
 use pvg::runtime::host::{HostAction, HostActionKind, HostMemory, MemError};
-use pvg::runtime::tss50;
+use pvg::runtime::capture_trace;
 use std::ffi::c_void;
 use std::sync::{
     Mutex,
@@ -267,7 +267,7 @@ unsafe extern "C" fn kva(ctx: *mut c_void, mut va: u64, out: *mut u8, len: usize
         return -1;
     };
     let Some((ttbr, tcr, sctlr)) = h.tables else {
-        tss50::kva_miss("no_publisher", len);
+        capture_trace::kva_miss("no_publisher", len);
         h.misses += 1;
         return -2;
     };
@@ -277,7 +277,7 @@ unsafe extern "C" fn kva(ctx: *mut c_void, mut va: u64, out: *mut u8, len: usize
         || va >> 48 != 0xffff
         || va.checked_add(len as u64).is_none()
     {
-        tss50::kva_miss("range", len);
+        capture_trace::kva_miss("range", len);
         h.misses += 1;
         return -1;
     }
@@ -293,17 +293,17 @@ unsafe extern "C" fn kva(ctx: *mut c_void, mut va: u64, out: *mut u8, len: usize
     while !dst.is_empty() {
         let n = dst.len().min((PAGE - va % PAGE) as usize);
         let Ok(pa) = mmu.walk(&m.ram, va, false, Access::Read) else {
-            tss50::kva_miss("walk", len);
+            capture_trace::kva_miss("walk", len);
             h.misses += 1;
             return -1;
         };
         let Some(off) = m.board.ram(pa, n) else {
-            tss50::kva_miss("outside_ram", len);
+            capture_trace::kva_miss("outside_ram", len);
             h.misses += 1;
             return -1;
         };
         if m.ram.read_at(off, &mut dst[..n]).is_err() {
-            tss50::kva_miss("read", len);
+            capture_trace::kva_miss("read", len);
             h.misses += 1;
             return -1;
         }
@@ -509,7 +509,7 @@ impl Drop for Display {
 impl Display {
     pub fn new(board: Board, ram: &GuestMemory) -> Result<Self> {
         if std::env::var_os("MAGO_ARM64_CAPTURE").is_some_and(|p| !p.is_empty()) {
-            tss50::enable();
+            capture_trace::enable();
         }
         let hz = std::env::var("MAGO_ARM64_PVG_HZ").unwrap_or_default();
         let period = refresh_period(if hz.is_empty() { 0 } else { hz.parse()? })?;
@@ -609,7 +609,7 @@ impl Display {
             h.published += 1;
             (h.published, h.register_reads, h.kva_reads, h.misses)
         };
-        let _publication = tss50::publish(seq, regs, buf);
+        let _publication = capture_trace::publish(seq, regs, buf);
         let status = self.access(false, 0x1018, buf, false, cache);
         let mut h = self
             .mem
@@ -624,7 +624,7 @@ impl Display {
             h.misses - misses,
         );
         drop(h);
-        tss50::complete(status.is_ok(), delta.0, delta.1, delta.2);
+        capture_trace::complete(status.is_ok(), delta.0, delta.1, delta.2);
         status
     }
     pub fn access(

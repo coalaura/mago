@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss51-reims-pvg-fail.log" {
+	if name != "tss52-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -175,5 +175,37 @@ OFF tss51_engine result=failed
 
 	if strings.Contains(got, "PRIVATE") || strings.Contains(got, "mapping=") {
 		t.Fatal(got)
+	}
+}
+
+func TestReimsCompactAndSampling(t *testing.T) {
+	input := `OFF tss52_plan mapping=1 path=compact result=validated
+OFF tss52_plan mapping=2 path=kernel result=validated
+OFF tss52_plan mapping=3 path=compact result=PRIVATE
+OFF tss52_lifetime mapping=1 result=current
+OFF tss52_lifetime mapping=1 result=compact_page_changed
+OFF tss52_sample stage=fragment index=3 ref=14 mapping=2 route=bytes
+OFF tss52_sample route=guest_runs
+OFF tss52_sample route=missing
+OFF tss52_sample route=resident
+OFF tss52_sample route=PRIVATE
+`
+	got := reimsReport(strings.NewReader(input))
+	labels := []string{"mapper_compact_validated", "mapper_kernel_validated", "mapper_plan_refused",
+		"mapper_pages_current", "mapper_pages_revoked", "sample_bytes", "sample_guest_runs",
+		"sample_missing", "sample_resident", "sample_unknown"}
+
+	for _, label := range labels {
+		if !strings.Contains(got, "event="+label+" count=1\n") {
+			t.Fatal(label, got)
+		}
+	}
+
+	privateFields := []string{"PRIVATE", "mapping=", "ref=", "index="}
+
+	for _, private := range privateFields {
+		if strings.Contains(got, private) {
+			t.Fatal(got)
+		}
 	}
 }

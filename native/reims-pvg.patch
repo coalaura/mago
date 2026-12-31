@@ -1,0 +1,2212 @@
+--- a/crates/reims-vgpu-observe/src/sink.rs
++++ b/crates/reims-vgpu-observe/src/sink.rs
+@@ -109,21 +109,24 @@
+ static DRAW_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+ fn test_path(kind: &str) -> String {
+-    format!("/tmp/reims-vgpu-{kind}-test-{}.log", std::process::id())
++    std::env::temp_dir()
++        .join(format!("reims-vgpu-{kind}-test-{}.log", std::process::id()))
++        .to_string_lossy()
++        .into_owned()
+ }
+
+ pub fn fail_log_path() -> &'static str {
+     #[cfg(any(test, feature = "testing"))]
+     return FAIL_PATH.get_or_init(|| test_path("fail"));
+     #[cfg(not(any(test, feature = "testing")))]
+-    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss52-reims-pvg-fail.log".to_string())
+ }
+
+ pub fn draw_log_path() -> &'static str {
+     #[cfg(any(test, feature = "testing"))]
+     return DRAW_PATH.get_or_init(|| test_path("draw"));
+     #[cfg(not(any(test, feature = "testing")))]
+-    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss52-reims-pvg-draw.log".to_string())
+ }
+
+ /// Test-harness support: point the always-on sinks at per-process files so a
+@@ -584,8 +587,51 @@
+     diagnose();
+ }
+
++// Only aggregate failure categories may cross the VMApple log boundary.
++static MAGO_EVENTS: [std::sync::atomic::AtomicU64; 4] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++pub fn mago_refusals() -> [u64; 4] {
++    std::array::from_fn(|i| MAGO_EVENTS[i].load(std::sync::atomic::Ordering::Relaxed))
++}
++// Only count allowlisted families. Never export renderer messages or guest data.
++static MAGO_CATEGORIES: [std::sync::atomic::AtomicU64; 8] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++pub fn mago_categories() -> [u64; 8] {
++    std::array::from_fn(|i| MAGO_CATEGORIES[i].load(std::sync::atomic::Ordering::Relaxed))
++}
+ /// Always-on fail-visible line (writeback / Metal / missing resource / offline OFF).
+ pub fn fail(msg: impl AsRef<str>) {
++    let text = msg.as_ref();
++    if !text.starts_with("OFF ") {
++        let index = if text.contains("map_pages") || text.contains("gpa_write") {
++            0
++        } else if text.contains("stamp") {
++            1
++        } else if text.contains("device_info") {
++            2
++        } else {
++            3
++        };
++        let category = if text.contains("present_black") || text.contains("clear_only") {
++            0
++        } else if text.contains("present") || text.contains("scanout") {
++            1
++        } else if text.contains("mapper") || text.contains("iosurface") {
++            2
++        } else if text.contains("vulkan") || text.contains("Vk") || text.contains("gpu_import") {
++            3
++        } else if text.contains("display") || text.contains("vbl") {
++            4
++        } else if text.contains("fifo") || text.contains("channel") || text.contains("opcode") {
++            5
++        } else if text.contains("exec") || text.contains("draw") || text.contains("shader") {
++            6
++        } else {
++            7
++        };
++        MAGO_CATEGORIES[category].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        MAGO_EVENTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    }
+     emit(Sink::Fail, msg.as_ref());
+     if enabled() {
+         emit(Sink::Draw, msg.as_ref());
+--- a/crates/reims-vgpu/src/device/mod.rs
++++ b/crates/reims-vgpu/src/device/mod.rs
+@@ -344,6 +344,34 @@
+     }
+ }
+
++/// Read-only state for the VMApple supervisor. No addresses, pixels or identifiers.
++pub struct MagoDisplay {
++    pub online: bool,
++    pub channels: usize,
++    pub mappings: usize,
++    pub epochs: u64,
++    pub boundary: bool,
++    pub retained: bool,
++    pub unpainted: u32,
++    pub held: u64,
++}
++
++pub fn mago_display(id: u64) -> Option<MagoDisplay> {
++    let slot = device_slot(id)?;
++    let inner = slot.inner.try_lock()?;
++    let s = &inner.device.state;
++    Some(MagoDisplay {
++        online: s.display.online_acked,
++        channels: s.child_rings.iter().filter(|ring| ring.valid).count(),
++        mappings: s.mappings.len(),
++        epochs: s.present.present_epoch,
++        boundary: slot.present_boundary_seen.load(Ordering::Acquire),
++        retained: s.present.frame_valid,
++        unpainted: s.present.unpainted_presents,
++        held: s.present_translation_holds,
++    })
++}
++
+ pub fn device_destroy(id: u64) -> bool {
+     DEVICES.lock().remove(&id).is_some()
+ }
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -125,6 +125,8 @@
+ /// the names that surface reaches re-exported below — the shape
+ /// `display_surface` and `window_publish` already use.
+ mod device;
++pub use device::{mago_display, MagoDisplay};
++pub const MAGO_BOOT_SIZE: (u32, u32) = (model::EFI_BOOT_WIDTH, model::EFI_BOOT_HEIGHT);
+ pub(crate) use device::{
+     backend_name, device_console_feed, device_create, device_cursor_glyph_copy,
+     device_cursor_glyph_info, device_destroy, device_drain, device_efi_console_copy,
+--- a/crates/reims-vgpu/src/model/state.rs
++++ b/crates/reims-vgpu/src/model/state.rs
+@@ -1752,6 +1752,8 @@
+ /// Directed mapper capture from guest xregs at iosfc producer write.
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct MapperCapture {
++    /// Bind the register snapshot to the same ring entry on drain.
++    pub mapping_id: u32,
+     /// Producer index that published this request (entry = producer - 1).
+     pub producer: u32,
+     pub mapper_device_kva: u64,
+@@ -2016,6 +2018,9 @@
+     /// Guest KVA of MappingInternal (from capture or recover).
+     pub mapping_internal: u64,
+     pub page_table_kva: u64,
++    /// IOSFC descriptor directory at MAP for an ARM compact physical list.
++    /// Some(0) means the mapper published only the validated descriptor.
++    pub compact_root: Option<u64>,
+     /// Cached `sIOSurfaceDeviceDescriptor` (0x200) from MappingInternal+0x38.
+     /// Used for biplanar plane selection by texture geometry; empty when unknown.
+     pub device_desc: Vec<u8>,
+@@ -5341,6 +5346,7 @@
+         let had = !e.page_entries.is_empty() || e.contig_ptr != 0;
+         e.page_entries.clear();
+         e.page_table_kva = 0;
++        e.compact_root = None;
+         e.condemned_entries = None;
+         Self::bump_map_generation(e);
+         let (retired, retired_import) = Self::take_mapping_view(e);
+@@ -5377,6 +5383,7 @@
+         }
+         e.condemned_entries = Some(std::mem::take(&mut e.page_entries));
+         e.page_table_kva = 0;
++        e.compact_root = None;
+         let (retired, retired_import) = Self::take_mapping_view(e);
+         let retired_token = Self::take_guest_write_token(e);
+         if let Some(v) = retired {
+@@ -5424,6 +5431,7 @@
+             e.page_entries.clear();
+         }
+         e.page_table_kva = 0;
++        e.compact_root = None;
+         e.device_desc.clear();
+         e.content_generation = 0;
+         e.surface_content_epoch = 0;
+@@ -5465,6 +5473,7 @@
+             e.mapped = false;
+             e.page_entries.clear();
+             e.page_table_kva = 0;
++            e.compact_root = None;
+             e.condemned_entries = None;
+             e.mapping_internal = 0;
+             e.device_desc.clear();
+@@ -5516,6 +5525,7 @@
+         e.mapping_internal = mapping_internal;
+         e.page_entries.clear();
+         e.page_table_kva = 0;
++        e.compact_root = None;
+         e.condemned_entries = None;
+         e.device_desc.clear();
+         e.content_generation = 0;
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/capture_trace.rs
+@@ -0,0 +1,239 @@
++//! Local diagnostics for the ARM64 recovery probe. These functions never
++//! supply registers, alter mapper validation or select a render path.
++use crate::protocol::iosurface_pages::{guest_kernel_va, MAPPER_REQUEST_MAP, MAPPER_REQUEST_UNMAP};
++use std::cell::Cell;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++/// Enable only in the capture worker, before its first MMIO transaction.
++pub fn enable() {
++    ENABLED.store(true, Ordering::Relaxed);
++    crate::observe::off(
++        "tss52_start schema=3 mapper_layouts=2 compact=true type9=pass_local sample_limit=128_then_powers_of_two",
++    );
++}
++
++pub(crate) fn enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++thread_local! {
++    static PUBLISH: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++fn masks(regs: &[u64; 32]) -> [u32; 3] {
++    let mut matched = [0; 3];
++    // x31 denotes SP/ZR, not a general-purpose candidate.
++    for (i, &v) in regs[..31].iter().enumerate() {
++        let bit = 1u32 << i;
++        match v as u32 {
++            MAPPER_REQUEST_MAP => matched[0] |= bit,
++            MAPPER_REQUEST_UNMAP => matched[1] |= bit,
++            _ => {}
++        }
++        if guest_kernel_va(v) {
++            matched[2] |= bit;
++        }
++    }
++    matched
++}
++
++/// Scope the ID to this thread's synchronous IOSurface producer write.
++pub struct Publication(Option<u64>);
++
++impl Drop for Publication {
++    fn drop(&mut self) {
++        PUBLISH.set(self.0);
++    }
++}
++
++/// Record register classes only. Bit i corresponds to architectural register i.
++pub fn publish(seq: u64, regs: &[u64; 32], bytes: &[u8]) -> Publication {
++    let trace = enabled() && (seq <= 256 || seq.is_power_of_two());
++    let guard = Publication(PUBLISH.replace(trace.then_some(seq)));
++    if trace {
++        let [map, unmap, kva] = masks(regs);
++        let mut word = [0u8; 4];
++        let n = bytes.len().min(word.len());
++        word[..n].copy_from_slice(&bytes[..n]);
++        crate::observe::off(format!(
++            "tss50_publish seq={seq} mmio=0x1018 bytes={} producer={} w_map_mask={map:#010x} w_unmap_mask={unmap:#010x} x_kva_mask={kva:#010x} x19={} x21={} x22={} lr_page_offset={:#x}",
++            bytes.len(), u32::from_le_bytes(word), class(regs[19]), class(regs[21]), class(regs[22]), regs[30] & 0xfff));
++    }
++    guard
++}
++
++pub(super) fn detail(event: &'static str, fields: impl FnOnce() -> String) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!("{event} seq={seq} {}", fields()));
++    }
++}
++
++/// Only the first unsuccessful walk per publication. No guest addresses.
++pub fn kva_miss(reason: &'static str, len: usize) {
++    thread_local! { static LAST: Cell<Option<u64>> = const { Cell::new(None) }; }
++    if let Some(seq) = PUBLISH.get() {
++        if LAST.replace(Some(seq)) != Some(seq) {
++            crate::observe::off(format!("tss51_kva seq={seq} failure={reason} bytes={len}"));
++        }
++    }
++}
++
++fn class(value: u64) -> &'static str {
++    if value == 0 {
++        "zero"
++    } else if guest_kernel_va(value) {
++        "kva"
++    } else if value <= u32::MAX as u64 {
++        "u32"
++    } else {
++        "other"
++    }
++}
++
++/// Counter deltas from just this write, after the temporary handoff is cleared.
++pub fn complete(ok: bool, reads: u64, kva: u64, misses: u64) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!(
++            "tss50_complete seq={seq} access_ok={ok} register_reads={reads} kva_reads={kva} misses={misses}"));
++    }
++}
++
++pub(super) fn ring(state: &crate::model::DeviceState, before: u32) {
++    if let Some(seq) = PUBLISH.get() {
++        let r = &state.iosfc;
++        crate::observe::off(format!(
++            "tss50_ring seq={seq} producer={} consumer_before={before} consumer_after={} capacity={} configured={} pending={} capture_pending={}",
++            r.producer, r.consumer, r.capacity, r.ring_base != 0, state.pending.iosfc, state.mapper_capture.is_some()));
++    }
++}
++
++pub(super) fn drained(
++    state: &crate::model::DeviceState,
++    index: u32,
++    kind: u32,
++    mid: u32,
++    matched: bool,
++) {
++    if let Some(seq) = PUBLISH.get() {
++        let m = state.mappings.get(&mid);
++        crate::observe::off(format!(
++            "tss50_drained seq={seq} index={index} request_type={kind} mapping={mid} capture_matched={matched} mapped={} internal={} pages={} geometry={} width={} height={}",
++            m.is_some_and(|x| x.mapped), m.is_some_and(|x| x.mapping_internal != 0),
++            m.map_or(0, |x| x.page_entries.len()), m.is_some_and(|x| x.has_geom),
++            m.map_or(0, |x| x.width), m.map_or(0, |x| x.height)));
++    }
++}
++
++pub(super) fn capture(producer: u32, result: &'static str) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!(
++            "tss50_capture seq={seq} producer={producer} result={result}"
++        ));
++    }
++}
++
++pub(super) fn request(
++    producer: u32,
++    req: &crate::protocol::iosurface_pages::MapperRequestEntry,
++    mapper: u64,
++    request: u64,
++    internal: u64,
++) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!(
++            "tss50_request seq={seq} producer={producer} mapping={} request_type={} reserved_zero={} x19={} x21={} w21={:#x} x22={} type_match={} same_pointer={}",
++            req.mapping_id, req.request_type, req.reserved == 0, class(mapper), class(request),
++            request as u32, class(internal), request as u32 == req.request_type, mapper != 0 && mapper == internal));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn register_classes_use_the_same_low_word_as_capture() {
++        let mut regs = [0; 32];
++        regs[1] = 1;
++        regs[21] = (5u64 << 32) | 2;
++        regs[19] = 0xffff_ffff_ffff_1000;
++        regs[31] = 1;
++        assert_eq!(masks(&regs), [2, 1 << 21, 1 << 19]);
++    }
++
++    #[test]
++    fn raw_request_is_correlated_even_when_the_ring_disagrees() {
++        use crate::model::{DeviceId, DeviceState, PAGE_SHIFT_ARM64E};
++        use crate::protocol::endian::st32;
++        use crate::runtime::host::{FakeHost, HostMemory};
++        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++        let mut host = FakeHost::new();
++        let ring = 0x7100_0000;
++        state.iosfc.ring_base = ring;
++        let mut entry = [0; 16];
++        st32(&mut entry, MAPPER_REQUEST_MAP);
++        st32(&mut entry[4..], 777);
++        host.map_range(ring, 16, 0);
++        host.write_gpa(ring, &entry).unwrap();
++        let mut regs = [0; 32];
++        regs[20] = 1;
++        regs[21] = 0xfffffe00_10000000;
++        regs[22] = 0xfffffe00_10001000;
++        for i in [19, 21, 22] {
++            host.set_xreg(i, regs[i as usize]);
++        }
++        let cap = crate::observe::FailCapture::start();
++        enable();
++        let guard = publish(7, &regs, &1u32.to_le_bytes());
++        crate::runtime::mmio::iosfc_write(
++            &mut state,
++            &mut host,
++            crate::model::IOSFC_REG_PRODUCER,
++            1,
++            4,
++        );
++        complete(true, 3, 0, 0);
++        drop(guard);
++        disable_for_test();
++        assert!(state.mapper_capture.is_none());
++        let lines = cap.lines().join("\n");
++        assert!(
++            lines.contains(
++                "tss50_publish seq=7 mmio=0x1018 bytes=4 producer=1 w_map_mask=0x00100000"
++            ),
++            "{lines}"
++        );
++        assert!(
++            lines.contains("tss50_request seq=7 producer=1 mapping=777 request_type=1"),
++            "{lines}"
++        );
++        assert!(
++            lines.contains("x21=kva w21=0x10000000 x22=kva type_match=false"),
++            "{lines}"
++        );
++        assert!(
++            lines.contains(
++                "tss50_capture seq=7 producer=1 result=mapper_capture_request_type_mismatch"
++            ),
++            "{lines}"
++        );
++        assert!(
++            lines.contains(
++                "tss50_complete seq=7 access_ok=true register_reads=3 kva_reads=0 misses=0"
++            ),
++            "{lines}"
++        );
++        assert!(lines.contains("tss50_drained seq=7 index=0 request_type=1 mapping=777 capture_matched=false mapped=true internal=false pages=0"), "{lines}");
++        assert!(
++            lines.contains("tss50_ring seq=7 producer=1 consumer_before=0 consumer_after=1"),
++            "{lines}"
++        );
++        assert_eq!(PUBLISH.get(), None);
++    }
++}
++
++#[cfg(test)]
++pub(super) fn disable_for_test() {
++    ENABLED.store(false, Ordering::Relaxed);
++}
+--- a/crates/reims-vgpu/src/runtime/drain/mod.rs
++++ b/crates/reims-vgpu/src/runtime/drain/mod.rs
+@@ -6868,12 +6868,20 @@
+             let mapping_id = ld32(&e[MAPPER_REQUEST_MAPPING_ID..]);
+             // Capture was taken at producer write for published entry (idx+1).
+             let cap = match state.mapper_capture {
+-                Some(c) if c.producer == idx + 1 => state.mapper_capture.take(),
++                Some(c) if c.producer == idx + 1 => state.mapper_capture.take().filter(|capture| {
++                    capture.mapping_id == mapping_id && capture.request_type == rtype
++                }),
+                 _ => None,
+             };
+             match rtype {
+                 MAPPER_REQUEST_MAP => {
+                     let _ = state.map_surface(mapping_id);
++                    if cap.is_none() {
++                        // A failed or replaced MAP must not revive the last owner's KVA.
++                        if let Some(slot) = state.mappings.get_mut(&mapping_id) {
++                            slot.mapping_internal = 0;
++                        }
++                    }
+                     if let Some(c) = cap {
+                         if c.request_type == MAPPER_REQUEST_MAP {
+                             let _ = crate::runtime::mapper::apply_capture(state, &c, mapping_id);
+@@ -6919,6 +6927,16 @@
+                         payload: Vec::new(),
+                     });
+                 }
++            }
++            // The producer callback captures the last published entry only.
++            if idx + 1 == end {
++                crate::runtime::capture_trace::drained(
++                    state,
++                    idx,
++                    rtype,
++                    mapping_id,
++                    cap.is_some_and(|c| c.request_type == rtype),
++                );
+             }
+             consumer = idx.wrapping_add(1);
+         }
+--- a/crates/reims-vgpu/src/runtime/draw/mod.rs
++++ b/crates/reims-vgpu/src/runtime/draw/mod.rs
+@@ -90,6 +90,7 @@
+ // ladder's two report helpers are its own working parts and only these two
+ // items have callers outside it.
+ mod render_target;
++pub(super) mod type9;
+ use render_target::{lookup_render_target, ResolvedRenderTarget};
+
+ /// Bind **index** cap for the buffer argument table.
+@@ -517,6 +518,8 @@
+     /// Multisample attachment discarded into this request's single-sample
+     /// target at pass end. Zero for an ordinary colour attachment.
+     pub multisample_source_ref: u32,
++    /// Recovery type 9 scratch attachment. Never names guest pages.
++    pub pass_local: bool,
+ }
+
+ /// One `setVisibilityResultMode:offset:`, as the encoder state it is.
+@@ -2350,6 +2353,7 @@
+         clear_color: [0.0; 4],
+         target_seed_rgba: None,
+         multisample_source_ref: 0,
++        pass_local: false,
+     };
+     Some(DrawEncodeRequest {
+         task_id,
+@@ -2407,7 +2411,57 @@
+         // Resolve both sides independently. The source proves the multisample
+         // attachment's shape; the destination becomes the guest-visible target
+         // that the backend stores and reads back.
+-        let Some(source_target) = lookup_render_target(state, host, task_id, att) else {
++        let pass = type9::Pass {
++            pipe: pipeline_ref,
++            slot,
++            colors: color_slots,
++            resolve: false,
++        };
++        // An attachment with no guest backing is meaningful only in this
++        // pass. Keep it out of the general texture / resolve lookup path.
++        if slot == 1
++            && color_slots.len() == 2
++            && state.page_shift == crate::model::PAGE_SHIFT_ARM64E
++            && crate::backend::selected().rail() == crate::backend::Rail::Vulkan
++        {
++            if let Some(entry) = objects::probe_list_entry(state, host, task_id, att.texture_ref)
++                .filter(|e| e.object_type == 9)
++            {
++                state.texture_to_mapping.remove(&(task_id, att.texture_ref));
++                type9::observe(state, host, task_id, pass, att.texture_ref, entry);
++                let result = if entry.descriptor_length != 44 {
++                    Err("length")
++                } else if clears.iter().any(|a| a.texture_ref == att.texture_ref) {
++                    Err("explicit_clear")
++                } else if let Some(bytes) = objects::read_descriptor(state, host, task_id, &entry) {
++                    type9::pass_local(&bytes, att, colors.first(), pipeline_sample_count)
++                } else {
++                    Err("unreadable")
++                };
++                type9::trace("descriptor", task_id, pipeline_ref, att.texture_ref, || {
++                    format!(
++                        "result={} primary={}x{} samples={:?}",
++                        result.as_ref().map_or_else(|e| *e, |_| "accepted"),
++                        base_w,
++                        base_h,
++                        pipeline_sample_count
++                    )
++                });
++                match result {
++                    Ok(color) => {
++                        colors.push(color);
++                        continue;
++                    }
++                    Err(_) => {
++                        crate::runtime::drain::note_store_route("mrt_slot_unresolved");
++                        return None;
++                    }
++                }
++            }
++        }
++        let Some(source_target) =
++            render_target::lookup_in_pass(state, host, task_id, att, Some(pass))
++        else {
+             crate::runtime::drain::note_store_route("mrt_slot_unresolved");
+             return None;
+         };
+@@ -2418,9 +2472,16 @@
+                 level: 0,
+                 ..att
+             };
+-            let Some(resolve_target) =
+-                lookup_render_target(state, host, task_id, resolve_attachment)
+-            else {
++            let Some(resolve_target) = render_target::lookup_in_pass(
++                state,
++                host,
++                task_id,
++                resolve_attachment,
++                Some(type9::Pass {
++                    resolve: true,
++                    ..pass
++                }),
++            ) else {
+                 crate::runtime::drain::note_store_route("mrt_resolve_target_unresolved");
+                 return None;
+             };
+@@ -2739,6 +2800,7 @@
+             clear_color,
+             target_seed_rgba: seed,
+             multisample_source_ref,
++            pass_local: false,
+         });
+     }
+     if colors.is_empty() {
+--- a/crates/reims-vgpu/src/runtime/draw/render_target.rs
++++ b/crates/reims-vgpu/src/runtime/draw/render_target.rs
+@@ -741,11 +741,21 @@
+     task_id: u32,
+     att: crate::runtime::render_pass::ColorAttachment,
+ ) -> Option<ResolvedRenderTarget> {
++    lookup_in_pass(state, host, task_id, att, None)
++}
++
++pub(super) fn lookup_in_pass<M: HostMemory + HostOps>(
++    state: &mut DeviceState,
++    host: &M,
++    task_id: u32,
++    att: crate::runtime::render_pass::ColorAttachment,
++    pass: Option<type9::Pass<'_>>,
++) -> Option<ResolvedRenderTarget> {
+     let texture_ref = att.texture_ref;
+     if texture_ref == 0 {
+         return None;
+     }
+-    match resolve_render_target(state, host, task_id, att) {
++    match resolve_render_target(state, host, task_id, att, pass) {
+         Ok(rt) => Some(rt),
+         Err(refusal) => {
+             // Per attachment, per check: the guest re-issues the same pass every
+@@ -774,6 +784,7 @@
+     host: &M,
+     task_id: u32,
+     att: crate::runtime::render_pass::ColorAttachment,
++    pass: Option<type9::Pass<'_>>,
+ ) -> Result<ResolvedRenderTarget, RenderTargetRefusal> {
+     use RenderTargetCause as C;
+     let texture_ref = att.texture_ref;
+@@ -982,6 +993,9 @@
+     if entry.object_type != OBJECT_TYPE_TEXTURE
+         && entry.object_type != OBJECT_TYPE_TEXTURE_GENERATE_MIPMAPS
+     {
++        if let Some(pass) = pass {
++            type9::observe(state, host, task_id, pass, resolved_ref, entry);
++        }
+         return Err(C::WrongType {
+             object_type: entry.object_type,
+         }
+--- a/crates/reims-vgpu/src/runtime/draw/tests.rs
++++ b/crates/reims-vgpu/src/runtime/draw/tests.rs
+@@ -6308,6 +6308,7 @@
+         clear_color: [0.0; 4],
+         target_seed_rgba: None,
+         multisample_source_ref: 0,
++        pass_local: false,
+     };
+
+     let armed = sync_store_allowed_pages(&state, &host, 1, Some(&c0), true)
+@@ -6516,6 +6517,7 @@
+         clear_color: [0.0; 4],
+         target_seed_rgba: None,
+         multisample_source_ref: 0,
++        pass_local: false,
+     };
+     // Full height, left half only: the partial store the Load seed forces, and
+     // it crosses the page boundary at row 64.
+@@ -8155,3 +8157,111 @@
+         );
+     }
+ }
++
++#[cfg(feature = "backend-vulkan")]
++#[test]
++fn recovery_type9_uses_a_real_secondary_with_per_draw_masks() {
++    use crate::backend::vulkan::{engine::TargetIdentity, pipeline_resolve};
++    use crate::protocol::endian::st32;
++    use crate::runtime::decode::resource::{
++        ColorWriteMask, PipelineColorAttachment, RenderPipelineDescriptor,
++    };
++    use crate::runtime::gva_mem::define_task_pages_arm64e;
++    if crate::backend::selected().rail() != crate::backend::Rail::Vulkan {
++        return;
++    }
++    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++    let mut host = FakeHost::new();
++    define_task_pages_arm64e(&mut host, &mut state, 4, 16);
++    assert!(state.set_object_list(1, 0, 256));
++    assert!(state.map_surface(1));
++    assert!(state.set_mapping_geom(1, 1920, 1080, 0x73));
++    state.texture_to_mapping.insert((1, 8), 1);
++    state.texture_to_mapping.insert((1, 9), 1);
++    let mut entry = [0; 12];
++    st32(&mut entry, 9 | (44 << 8));
++    entry[4..].copy_from_slice(&0x1000u64.to_le_bytes());
++    write_task_gva_arm64e(&mut host, &state.tasks[1], 9 * 12, &entry);
++    let words = [
++        1u32, 44, 9, 0x00730542, 1920, 1080, 1, 0x10001, 0x300001, 0, 0,
++    ];
++    let mut bytes = words
++        .into_iter()
++        .flat_map(u32::to_le_bytes)
++        .collect::<Vec<_>>();
++    write_task_gva_arm64e(&mut host, &state.tasks[1], 0x1000, &bytes);
++    let mut pipe = RenderPipelineDescriptor {
++        raster_sample_count: 1,
++        has_color_attachment_offset: true,
++        color_attachments: vec![PipelineColorAttachment {
++            slot: 1,
++            pixel_format: 0x73,
++            has_pixel_format: true,
++            write_mask: ColorWriteMask::NONE,
++            ..Default::default()
++        }],
++        ..Default::default()
++    };
++    pipeline_resolve::retained(&state).unwrap().register(
++        1,
++        12,
++        pipeline_resolve::retained_pipeline_with_desc_for_test(pipe.clone()),
++    );
++    let a = ColorAttachment {
++        texture_ref: 9,
++        ..Default::default()
++    };
++    let slots = [(0, clear_black_attachment(8)), (1, a)];
++    let mut req =
++        mrt_draw_request(&mut state, &mut host, 1, 12, &slots, &[], test_triangle()).unwrap();
++    assert_eq!(req.colors.len(), 2);
++    assert!(!state.texture_to_mapping.contains_key(&(1, 9)));
++    let c = &req.colors[1];
++    assert!(c.pass_local);
++    assert_eq!((c.mapping_id, c.target_gva, c.store_action), (0, 0, 0));
++    let primary = TargetIdentity::Anonymous { slot: 0 };
++    let mut build = |colors: &[ColorRtRequest], pipe: &RenderPipelineDescriptor| {
++        build_secondary_targets(&mut state, &mut host, 1, colors, pipe, &primary, 1920, 1080)
++    };
++    let first = build(&req.colors, &pipe).unwrap();
++    assert_eq!(first.len(), 1);
++    assert!(!first[0].load);
++    assert_eq!(first[0].color_write_mask.bits(), 0);
++    assert_ne!(first[0].identity, primary);
++    req.colors[1].load_action = 1;
++    pipe.color_attachments[0].write_mask = ColorWriteMask::ALL;
++    let next = build(&req.colors, &pipe).unwrap();
++    assert_eq!(next[0].identity, first[0].identity);
++    assert!(next[0].load);
++    assert_eq!(next[0].color_write_mask.bits(), 15);
++    pipe.color_attachments[0].pixel_format = 0x50;
++    assert!(build(&req.colors, &pipe).is_err());
++    pipe.color_attachments.clear();
++    assert!(build(&req.colors, &pipe).is_err());
++    let check =
++        |bytes: &[u8], att, samples| type9::pass_local(bytes, att, req.colors.first(), samples);
++    assert!(check(&bytes, a, Some(4)).is_err());
++    assert!(check(&bytes[..43], a, Some(1)).is_err());
++    for bad in [
++        ColorAttachment {
++            load_action: 1,
++            ..a
++        },
++        ColorAttachment {
++            store_action: 1,
++            ..a
++        },
++        ColorAttachment {
++            resolve_texture_ref: 8,
++            ..a
++        },
++        ColorAttachment { level: 1, ..a },
++    ] {
++        assert!(check(&bytes, bad, Some(1)).is_err());
++    }
++    for i in 0..44 {
++        bytes[i] ^= 1;
++        assert!(check(&bytes, a, Some(1)).is_err());
++        bytes[i] ^= 1;
++    }
++}
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/draw/type9.rs
+@@ -0,0 +1,355 @@
++//! Narrow pass-local support for the Recovery type 9 wire form and bounded diagnostics.
++use super::{gva_mem, objects, ColorAttachment, DeviceState, HostMemory};
++use crate::runtime::decode::resource::{
++    decode_render_pipeline_descriptor, ListObjectEntry, OBJECT_TYPE_SERIALIZER_OBJECT,
++};
++use std::fmt::Write;
++use std::sync::Mutex;
++
++#[derive(Clone, Copy)]
++pub(super) struct Pass<'a> {
++    pub pipe: u32,
++    pub slot: u32,
++    pub colors: &'a [(u32, ColorAttachment)],
++    pub resolve: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Key {
++    task: u32,
++    pipe: u32,
++    slot: u32,
++    resolve: bool,
++    base: u32,
++    entry: ListObjectEntry,
++}
++
++// Object references are recycled. A new descriptor address or length is a new
++// sample. Periodic repeats also catch replacement in place at the same address.
++#[derive(Default)]
++struct Samples {
++    keys: Vec<Key>,
++    total: u64,
++}
++
++impl Samples {
++    fn next(&mut self, key: Key) -> Option<u64> {
++        self.total = self.total.saturating_add(1);
++        let fresh = self.keys.len() < 128 && !self.keys.contains(&key);
++        if fresh {
++            self.keys.push(key);
++        }
++        (fresh || self.total.is_power_of_two()).then_some(self.total)
++    }
++}
++
++fn describe_pipeline<M: HostMemory>(
++    state: &DeviceState,
++    host: &M,
++    task: u32,
++    pass: Pass<'_>,
++) -> String {
++    let Some(e) = objects::probe_list_entry(state, host, task, pass.pipe) else {
++        return "pipeline=missing".into();
++    };
++    if e.object_type != OBJECT_TYPE_SERIALIZER_OBJECT || e.descriptor_length > 65536 {
++        return format!(
++            "pipeline=skipped pipe_type={} pipe_len={}",
++            e.object_type, e.descriptor_length
++        );
++    }
++    let Some(bytes) = objects::read_descriptor(state, host, task, &e) else {
++        return "pipeline=unreadable".into();
++    };
++    let Ok(p) = decode_render_pipeline_descriptor(&bytes) else {
++        return "pipeline=undecodable".into();
++    };
++    let status = match p.color_attachments.iter().find(|c| c.slot == pass.slot) {
++        None if !p.has_color_attachment_offset => "table_missing",
++        None => "absent",
++        Some(c) if !c.has_pixel_format => "unspecified",
++        Some(c) if c.pixel_format == 0 => "invalid_format",
++        Some(c) if c.write_mask.bits() == 0 => "masked",
++        Some(_) => "writable",
++    };
++    let mut result = format!(
++        "pipeline=decoded samples={} color_table={} color_count={} slot_state={status}",
++        p.raster_sample_count.max(1),
++        p.has_color_attachment_offset,
++        p.color_attachments.len()
++    );
++    for c in p.color_attachments.iter().take(8) {
++        let _ = write!(
++            result,
++            " pso{}=fmt:{:#x},specified:{},mask:{:#x},blend:{}",
++            c.slot,
++            c.pixel_format,
++            c.has_pixel_format,
++            c.write_mask.bits(),
++            c.blending_enabled
++        );
++    }
++    result
++}
++
++pub(super) fn observe<M: HostMemory>(
++    state: &DeviceState,
++    host: &M,
++    task: u32,
++    pass: Pass<'_>,
++    base: u32,
++    entry: ListObjectEntry,
++) {
++    if !crate::runtime::capture_trace::enabled() || entry.object_type != 9 {
++        return;
++    }
++    static SAMPLES: Mutex<Samples> = Mutex::new(Samples {
++        keys: Vec::new(),
++        total: 0,
++    });
++    let key = Key {
++        task,
++        pipe: pass.pipe,
++        slot: pass.slot,
++        resolve: pass.resolve,
++        base,
++        entry,
++    };
++    let Some(n) = SAMPLES.lock().ok().and_then(|mut s| s.next(key)) else {
++        return;
++    };
++    let mut out = format!("tss50_type9 occurrence={n} task={task} pipe={} slot={} role={} base={base} object_type=9 desc_len={}",
++        pass.pipe, pass.slot, if pass.resolve { "resolve" } else { "source" }, entry.descriptor_length);
++    for &(slot, a) in pass.colors.iter().take(8) {
++        let _ = write!(
++            out,
++            " color{slot}=ref:{},resolve:{},level:{},slice:{},plane:{},load:{},store:{}",
++            a.texture_ref,
++            a.resolve_texture_ref,
++            a.level,
++            a.slice,
++            a.depth_plane,
++            a.load_action,
++            a.store_action
++        );
++    }
++    let mut buf = [0u8; 64];
++    let len = (entry.descriptor_length as usize).min(buf.len());
++    if len != 0
++        && entry.descriptor_gva.checked_add(len as u64).is_some()
++        && gva_mem::try_read_task_gva_by_id(
++            host,
++            &state.tasks,
++            task,
++            entry.descriptor_gva,
++            &mut buf[..len],
++            state.page_shift,
++        )
++        .is_ok()
++    {
++        let _ = write!(out, " prefix_bytes={len} prefix_hex=");
++        for byte in &buf[..len] {
++            let _ = write!(out, "{byte:02x}");
++        }
++    } else {
++        out.push_str(" prefix_bytes=0 prefix_unreadable=true");
++    }
++    out.push(' ');
++    out.push_str(&describe_pipeline(state, host, task, pass));
++    crate::observe::off(out);
++}
++
++/// Accept only the observed single-level, single-sample RGBA16Float form.
++/// Unknown words are part of the signature, not inferred flags. A LOAD,
++/// Store, resolve or view would require a guest-visible resource.
++pub(super) fn pass_local(
++    bytes: &[u8],
++    a: ColorAttachment,
++    primary: Option<&super::ColorRtRequest>,
++    samples: Option<u32>,
++) -> Result<super::ColorRtRequest, &'static str> {
++    use crate::protocol::pixel_format::MTL_FORMAT_RGBA16_FLOAT;
++    let p = primary.ok_or("no_primary")?;
++    if p.slot != 0
++        || p.mapping_id == 0
++        || p.target_gva != 0
++        || p.texture_ref == a.texture_ref
++        || p.multisample_source_ref != 0
++        || p.sample_count != 1
++        || samples != Some(1)
++    {
++        return Err("primary_or_samples");
++    }
++    if a.texture_ref == 0
++        || a.resolve_texture_ref != 0
++        || a.level != 0
++        || a.slice != 0
++        || a.depth_plane != 0
++        || a.load_action != 0
++        || a.store_action != 0
++    {
++        return Err("actions_or_view");
++    }
++    if bytes.len() != 44 {
++        return Err("length");
++    }
++    let mut words = [0u32; 11];
++    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
++        *word = u32::from_le_bytes(chunk.try_into().unwrap());
++    }
++    let [1, 44, id, 0x00730542, width, height, 1, 0x00010001, 0x00300001, 0, 0] = words else {
++        return Err("signature");
++    };
++    if id != a.texture_ref {
++        return Err("reference");
++    }
++    if width == 0
++        || height == 0
++        || width != p.width
++        || height != p.height
++        || width > 8192
++        || height > 8192
++        || width * height > 8_388_608
++    {
++        return Err("dimensions");
++    }
++    Ok(super::ColorRtRequest {
++        slot: 1,
++        texture_ref: id,
++        width,
++        height,
++        format: MTL_FORMAT_RGBA16_FLOAT,
++        sample_count: 1,
++        pass_local: true,
++        ..Default::default()
++    })
++}
++
++/// Independent limits keep an early refusal from hiding the first engine result.
++pub(crate) fn trace(
++    stage: &'static str,
++    task: u32,
++    pipe: u32,
++    reference: u32,
++    fields: impl FnOnce() -> String,
++) {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    if !crate::runtime::capture_trace::enabled() {
++        return;
++    }
++    static COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++    let index = match stage {
++        "descriptor" => 0,
++        "target" => 1,
++        "engine" => 2,
++        _ => 3,
++    };
++    let n = COUNTERS[index].fetch_add(1, Ordering::Relaxed) + 1;
++    if n <= 128 || n.is_power_of_two() {
++        crate::observe::off(format!(
++            "tss51_{stage} occurrence={n} task={task} pipe={pipe} slot=1 ref={reference} {}",
++            fields()
++        ));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn sample_recycled_and_repeated_refs_with_a_hard_bound() {
++        let mut s = Samples::default();
++        let mut key = Key {
++            task: 1,
++            pipe: 12,
++            slot: 1,
++            resolve: false,
++            base: 9,
++            entry: ListObjectEntry {
++                object_type: 9,
++                descriptor_length: 16,
++                descriptor_gva: 0x190,
++            },
++        };
++        assert_eq!(s.next(key), Some(1));
++        assert_eq!(s.next(key), Some(2));
++        assert_eq!(s.next(key), None);
++        assert_eq!(s.next(key), Some(4));
++        key.entry.descriptor_gva += 16;
++        assert_eq!(s.next(key), Some(5));
++        for n in 0..10000 {
++            key.base = n;
++            s.next(key);
++        }
++        assert_eq!(s.keys.len(), 128);
++    }
++
++    #[test]
++    fn traces_type9_slot_and_bounded_prefix_without_accepting_it() {
++        use crate::model::{DeviceId, PAGE_SHIFT_ARM64E};
++        use crate::protocol::endian::st32;
++        use crate::runtime::decode::resource::{
++            list_object_entry_offset, OBJECT_LIST_ENTRY_LEN, PIPELINE_TAG_COLOR_ATTACH_OFFSET,
++            PIPELINE_TAG_VERTEX_FUNC, SERIALIZER_OBJECT_RENDER_PIPELINE,
++        };
++        use crate::runtime::gva_mem::{define_task_pages_arm64e, write_task_gva_arm64e};
++        use crate::runtime::host::FakeHost;
++        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++        let mut host = FakeHost::new();
++        define_task_pages_arm64e(&mut host, &mut state, 4, 16);
++        assert!(state.set_object_list(1, 0, 256));
++
++        let mut pipe = [0u8; 37];
++        st32(&mut pipe, SERIALIZER_OBJECT_RENDER_PIPELINE);
++        st32(&mut pipe[4..], 37);
++        st32(&mut pipe[8..], 13);
++        pipe[16..19].copy_from_slice(&[2, PIPELINE_TAG_COLOR_ATTACH_OFFSET, 4]);
++        st32(&mut pipe[19..], 13);
++        pipe[23..25].copy_from_slice(&[PIPELINE_TAG_VERTEX_FUNC, 4]);
++        st32(&mut pipe[25..], 2);
++        for (reference, tag, address, data) in [
++            (19, 9u8, 0x1000u64, &[0x35; 96][..]),
++            (12, OBJECT_TYPE_SERIALIZER_OBJECT, 0x2000, &pipe[..]),
++        ] {
++            let mut list = [0u8; OBJECT_LIST_ENTRY_LEN];
++            st32(&mut list, u32::from(tag) | ((data.len() as u32) << 8));
++            list[4..].copy_from_slice(&address.to_le_bytes());
++            let off = list_object_entry_offset(reference, 256).unwrap();
++            write_task_gva_arm64e(&mut host, &state.tasks[1], off, &list);
++            write_task_gva_arm64e(&mut host, &state.tasks[1], address, data);
++        }
++        let att = ColorAttachment {
++            texture_ref: 19,
++            ..Default::default()
++        };
++        let pass = Pass {
++            pipe: 12,
++            slot: 1,
++            colors: &[(1, att)],
++            resolve: false,
++        };
++        let cap = crate::observe::FailCapture::start();
++        crate::runtime::capture_trace::enable();
++        let rt = super::super::render_target::lookup_in_pass(&mut state, &host, 1, att, Some(pass));
++        crate::runtime::capture_trace::disable_for_test();
++        assert!(rt.is_none());
++        assert!(cap.one("rt_resolve").contains("object_type=9"));
++        let lines = cap.lines();
++        let detail = lines
++            .iter()
++            .find(|line| line.starts_with("OFF tss50_type9 "))
++            .unwrap();
++        assert!(
++            detail.contains("pipe=12 slot=1 role=source base=19 object_type=9 desc_len=96"),
++            "{detail}"
++        );
++        assert!(
++            detail.contains(&format!(
++                "prefix_bytes=64 prefix_hex={} pipeline=decoded",
++                "35".repeat(64)
++            )),
++            "{detail}"
++        );
++        assert!(detail.contains("slot_state=absent"), "{detail}");
++    }
++}
+--- a/crates/reims-vgpu/src/runtime/draw/vulkan.rs
++++ b/crates/reims-vgpu/src/runtime/draw/vulkan.rs
+@@ -852,6 +852,87 @@
+     ),
+ }
+
++/// Capture the actual bound source, including misses before engine submission.
++/// Independent sampling by route keeps a recurring miss from hiding a recovery.
++fn trace_sample(
++    state: &DeviceState,
++    req: &DrawEncodeRequest,
++    fragment: bool,
++    index: u32,
++    reference: u32,
++    result: Option<&(u32, u32, u32, SampledSourceRequest)>,
++) {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    if !crate::runtime::capture_trace::enabled() {
++        return;
++    }
++    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++    let (bucket, route) = match result.map(|r| &r.3) {
++        None => (0, "missing"),
++        Some(SampledSourceRequest::Bytes(..)) => (1, "bytes"),
++        Some(SampledSourceRequest::Target(..)) => (2, "resident"),
++        Some(SampledSourceRequest::GuestRuns(..)) => (3, "guest_runs"),
++    };
++    let n = COUNTS[bucket].fetch_add(1, Ordering::Relaxed) + 1;
++    if n > 128 && !n.is_power_of_two() {
++        return;
++    }
++    let task = req.task_id;
++    let mid = result
++        .map(|r| r.2)
++        .filter(|id| *id != 0)
++        .or_else(|| state.texture_to_mapping.get(&(task, reference)).copied())
++        .unwrap_or_default();
++    let mapping = state.mappings.get(&mid);
++    let (w, h) = result
++        .map(|r| (r.0, r.1))
++        .or_else(|| mapping.map(|m| (m.width, m.height)))
++        .unwrap_or_default();
++    let detail = match result.map(|r| &r.3) {
++        Some(SampledSourceRequest::Bytes(bytes, id, _, origin)) => {
++            // A sparse byte census, not a reconstruction of guest texels.
++            let step = bytes.len().div_ceil(128).max(1);
++            let mut seen = 0;
++            let mut nz = 0;
++            for byte in bytes.iter().step_by(step) {
++                seen += 1;
++                nz += usize::from(*byte != 0);
++            }
++            format!(
++                "origin={origin:?} bytes={} identity={} inspected={seen} nonzero={nz}",
++                bytes.len(),
++                id.is_some()
++            )
++        }
++        Some(SampledSourceRequest::GuestRuns(source, _, fmt, depth, ..)) => format!(
++            "runs={} bytes={} offset={} row_texels={} depth={depth} vk_format={}",
++            source.runs.len(),
++            source.total_len,
++            source.source_offset,
++            source.row_length_texels,
++            fmt.as_raw()
++        ),
++        Some(SampledSourceRequest::Target(_, fmt)) => format!("vk_format={}", fmt.as_raw()),
++        None => "resolved=false".to_owned(),
++    };
++    let stage = if fragment { "fragment" } else { "vertex" };
++    let backing = mapping.map_or("none", |m| {
++        if m.compact_root.is_some() {
++            "compact"
++        } else if m.page_table_kva != 0 {
++            "kernel"
++        } else if m.backing_walk.is_some() {
++            "task"
++        } else {
++            "none"
++        }
++    });
++    crate::observe::off(format!(
++        "tss52_sample occurrence={n} task={task} pipe={} stage={stage} index={index} ref={reference} mapping={mid} target={} route={route} width={w} height={h} fmt={:#x} mapped={} backing={backing} pages={} generation={} {detail}",
++        req.pipeline_ref,req.colors.first().map_or(0,|c|c.mapping_id),mapping.map_or(0,|m|m.format),
++        mapping.is_some_and(|m|m.mapped),mapping.map_or(0,|m|m.page_entries.len()),mapping.map_or(0,|m|m.map_generation)));
++}
++
+ /// Producer identity + generation for CPU-sourced sampled bytes, so that equal
+ /// identity implies equal bytes under the same coherence model the producing
+ /// cache already relies on.
+@@ -1242,7 +1323,13 @@
+
+     if let Some(mid) = surface {
+         // Ensure backing pages exist for this surface id.
+-        let _ = objects::ensure_surface_for_texture_bind(state, host, mid);
++        let compact = state
++            .mappings
++            .get(&mid)
++            .is_some_and(|m| m.compact_root.is_some());
++        if !objects::ensure_surface_for_texture_bind(state, host, mid) && compact {
++            return None;
++        }
+         // A ref-texture serialized record is the exact Metal texture view over the
+         // IOSurface bytes. Materialize it only when it differs from (or cannot
+         // be inferred from) the base mapping. Exact base views keep the fast
+@@ -6639,7 +6726,34 @@
+         // Without one this attachment is keyed on `(gva, width, height)` alone
+         // and two guest allocations reusing that address at that geometry share
+         // one GPU image — the wrong-content class `74748d2` closed for color0.
+-        let identity = if c.target_gva != 0 {
++        let identity = if c.pass_local {
++            // Validate every draw, including retargeted pipelines. Slot 1 may
++            // be masked on one draw and written on the next.
++            let slot = pipeline.color_attachments.iter().find(|p| p.slot == c.slot);
++            if c.slot != 1
++                || c.mapping_id != 0
++                || c.target_gva != 0
++                || c.store_action != 0
++                || c.sample_count != 1
++                || pipeline.raster_sample_count.max(1) != 1
++                || !slot
++                    .is_some_and(|p| p.has_pixel_format && p.pixel_format == u32::from(c.format))
++            {
++                let reason = crate::runtime::census::present_proxy::MrtDrop::UnknownFormat;
++                crate::runtime::census::present_proxy::note_secondary_mrt_drop(
++                    reason, c.width, c.height,
++                );
++                return Err(SecondaryMrtRefusal {
++                    slot: c.slot,
++                    reason,
++                });
++            }
++            // Disjoint from the primary (0) and depth (bit 63). Reuse one
++            // scratch image per task, clearing at the start of every pass.
++            TargetIdentity::Anonymous {
++                slot: (1u64 << 62) | (u64::from(task_id) << 8) | u64::from(c.slot),
++            }
++        } else if c.target_gva != 0 {
+             TargetIdentity::Gva {
+                 gva: c.target_gva,
+                 width: c.width,
+@@ -6746,13 +6860,15 @@
+             reims_vgpu_protocol::pass_action::LoadAction::Clear => false,
+             reims_vgpu_protocol::pass_action::LoadAction::Load => true,
+             reims_vgpu_protocol::pass_action::LoadAction::DontCare => {
+-                crate::backend::vulkan::engine::resident_content_ready(&identity)
++                !c.pass_local && crate::backend::vulkan::engine::resident_content_ready(&identity)
+             }
+         };
+-        if matches!(
+-            declared,
+-            reims_vgpu_protocol::pass_action::LoadAction::DontCare
+-        ) && !load
++        if !c.pass_local
++            && matches!(
++                declared,
++                reims_vgpu_protocol::pass_action::LoadAction::DontCare
++            )
++            && !load
+         {
+             // Reported only where it still costs the guest: a DontCare whose
+             // resident cannot answer for the attachment is the one that still
+@@ -7705,14 +7821,16 @@
+                         let _s = crate::runtime::sampled_phase::Span::open(
+                             crate::runtime::sampled_phase::Part::ResolveSource,
+                         );
+-                        let Some(loaded) = resolve_sampled_source(
++                        let sampled = resolve_sampled_source(
+                             state,
+                             host,
+                             req.task_id,
+                             texture_ref,
+                             texture_resource.clone(),
+                             view_swizzle.is_none(),
+-                        ) else {
++                        );
++                        trace_sample(state, req, frag_stage, index, texture_ref, sampled.as_ref());
++                        let Some(loaded) = sampled else {
+                             let detail = sample_miss_detail(state, host, req.task_id, texture_ref);
+                             return Err(DrawError::DrawPreparation(
+                                 DrawPreparationDecline::TextureResolveMissing {
+@@ -9510,6 +9628,7 @@
+         // residents) instead of dropping the shader's secondary outputs. Gated
+         // on a resident primary; an `Ok(empty)` is the guest's own single-RT
+         // draw and is byte-identical to the classic path.
++        let local = req.colors.get(1).filter(|c| c.pass_local);
+         if let Some(primary_id) = resources.target_identity.clone() {
+             let secs = build_secondary_targets(
+                 state,
+@@ -9521,6 +9640,21 @@
+                 w,
+                 h,
+             );
++            if let Some(c) = local {
++                super::type9::trace(
++                    "target",
++                    req.task_id,
++                    req.pipeline_ref,
++                    c.texture_ref,
++                    || {
++                        let slot = pd.color_attachments.iter().find(|p| p.slot == c.slot);
++                        format!("result={} continuing={} load={} fmt={:#x} pso_fmt={:#x} mask={:#x} samples={}",
++                        secs.as_ref().map_or_else(|e| crate::observe::Decline::slug(&e.reason), |_| "built"),
++                        req.continues_render_pass,c.load_action,c.format,slot.map_or(0,|p|p.pixel_format),
++                        slot.map_or(0,|p|p.write_mask.bits()),pd.raster_sample_count.max(1))
++                    },
++                );
++            }
+             // Second half of the census: `built` vs `refused` separates "the
+             // guest issued an MRT draw and we render every attachment" from
+             // "it issued one and an attachment could not be built", which the
+@@ -9547,13 +9681,52 @@
+                     },
+                 )
+             })?;
++        } else if let Some(c) = local {
++            super::type9::trace(
++                "target",
++                req.task_id,
++                req.pipeline_ref,
++                c.texture_ref,
++                || "result=no_primary_identity".into(),
++            );
++            return Err(DrawError::DrawPreparation(crate::backend::vulkan::engine::DrawPreparationDecline::SecondaryTargetUnbuildable {
++                pipeline_ref:req.pipeline_ref,refusal:crate::runtime::census::present_proxy::SecondaryMrtRefusal {
++                    slot:c.slot, reason:crate::runtime::census::present_proxy::MrtDrop::NoIdentity,
++                },
++            }));
+         }
+         // The engine's own typed `DrawError` (a `vk_*` VkCall slug, a
+         // `DrawReason` refusal, an interim `_untyped`) propagates unchanged so
+         // the boundary below names the engine's specific check as the primary
+         // `reason=` rather than flattening it into a `vk_engine: {e}` blob.
+         crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::Engine);
+-        let out = crate::backend::vulkan::engine::execute_draw_request(state, &resources)?;
++        let outcome = crate::backend::vulkan::engine::execute_draw_request(state, &resources);
++        if let Some(c) = local {
++            super::type9::trace(
++                "engine",
++                req.task_id,
++                req.pipeline_ref,
++                c.texture_ref,
++                || {
++                    format!(
++                        "result={} decline={} continuing={} more={} secondary_count={}",
++                        if outcome.is_ok() {
++                            "executed"
++                        } else {
++                            "failed"
++                        },
++                        outcome
++                            .as_ref()
++                            .err()
++                            .map_or("none", crate::observe::Decline::slug),
++                        req.continues_render_pass,
++                        req.render_pass_continues,
++                        resources.secondary_targets.len()
++                    )
++                },
++            );
++        }
++        let out = outcome?;
+         // Carried back on the request so `runtime::exec` can sum the chain's
+         // draws into the guest's buffer. The engine reports per draw because a
+         // Metal pass whose counter spans several draws is several Vulkan
+--- a/crates/reims-vgpu/src/runtime/exec/mod.rs
++++ b/crates/reims-vgpu/src/runtime/exec/mod.rs
+@@ -5288,6 +5288,13 @@
+                     force_full_store,
+                 );
+                 fin.enter(crate::runtime::drain::FinishPhase::Result);
++                if let Some(c) = req.colors.get(1).filter(|c| c.pass_local) {
++                    draw::type9::trace("encode", task_id, req.pipeline_ref, c.texture_ref, || {
++                        let result = crate::observe::Refusal::refusal(&encode.0).unwrap_or("ok");
++                        format!("result={result} draw={di} draws={} writeback={do_writeback} cpu_output={} primary={} resident_input={}",
++                            draw_list.len(), encode.1.is_some(), req.colors[0].mapping_id, req.chain_from_resident)
++                    });
++                }
+                 // Read before the status is matched: a draw whose Store failed
+                 // still ran its query, and the count is the guest's answer
+                 // either way.
+@@ -5619,6 +5626,7 @@
+             clear_color: c.clear_color,
+             target_seed_rgba: None,
+             multisample_source_ref: c.multisample_source_ref,
++            pass_local: c.pass_local,
+         })
+         .collect();
+     draw::DrawEncodeRequest {
+--- a/crates/reims-vgpu/src/runtime/exec/tests.rs
++++ b/crates/reims-vgpu/src/runtime/exec/tests.rs
+@@ -2741,6 +2741,7 @@
+             clear_color: [0.1, 0.2, 0.3, 1.0],
+             target_seed_rgba: Some(vec![0xbb; 16]),
+             multisample_source_ref: 0,
++            pass_local: false,
+         }],
+         ..Default::default()
+     };
+@@ -8160,3 +8161,21 @@
+         Some(3)
+     );
+ }
++
++#[test]
++fn recovery_type9_continuation_keeps_scratch_and_loads_it() {
++    let req = draw::DrawEncodeRequest {
++        colors: vec![
++            Default::default(),
++            draw::ColorRtRequest {
++                slot: 1,
++                pass_local: true,
++                ..Default::default()
++            },
++        ],
++        ..Default::default()
++    };
++    let next = render_pass_attachment_template(&req);
++    assert!(next.colors[1].pass_local);
++    assert_eq!(next.colors[1].load_action, MTL_LOAD_ACTION_LOAD);
++}
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/mapper/compact.rs
+@@ -0,0 +1,192 @@
++//! Compact ARM IOSurface descriptors. Word zero names a physical array of
++//! page words, independent of the publishing thread's kernel address space.
++//! A 16 KiB data page is encoded as (GPA >> 12) | 1, just like Reims' PFNs.
++use super::{
++    capture_trace, first_control_page_collision, refusal_reason, DeviceState, HostMemory, HostOps,
++};
++use crate::model::PAGE_SHIFT_ARM64E;
++use crate::protocol::iosurface_pages::{
++    decode_device_surface, entry_gpa_shift, mapping_span_bound, span_page_count_shift,
++    CandidateOutcome, PageTablePlan, Status, DEVICE_DESC_LEN, PAGE_ENTRY_VALID,
++};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++const PAGE: u64 = 1 << PAGE_SHIFT_ARM64E;
++const PER_PAGE: u64 = PAGE / DEVICE_DESC_LEN as u64;
++
++fn physical(word: u32) -> Result<u64, Status> {
++    if word & PAGE_ENTRY_VALID == 0 || word == PAGE_ENTRY_VALID {
++        return Err(Status::ErrNoPageTable("compact_list_missing"));
++    }
++    Ok(u64::from(word & !PAGE_ENTRY_VALID) << 12)
++}
++
++fn read<H: HostMemory + HostOps>(host: &H, address: u64, dst: &mut [u8]) -> Result<(), Status> {
++    let len = dst.len() as u64;
++    if address.checked_add(len).is_none()
++        || host
++            .first_non_ram_page(address, len, PAGE as usize)
++            .is_some()
++    {
++        return Err(Status::ErrPageTableRead("compact_metadata_outside_ram"));
++    }
++    host.read_gpa(address, dst)
++        .map_err(|_| Status::ErrPageTableRead("compact_metadata_read"))
++}
++
++// If the device has a directory, the published slot must describe the
++// very same allocation. Do not bind a recycled slot to a prior MAP.
++fn verify_slot<H: HostMemory + HostOps>(
++    host: &H,
++    root: u64,
++    mid: u32,
++    desc: &[u8],
++) -> Result<Option<u64>, Status> {
++    if root == 0 {
++        return Ok(None);
++    }
++    let id = u64::from(mid);
++    let at = root
++        .checked_add((id / PER_PAGE) * 4)
++        .ok_or(Status::ErrPageTableRead("compact_directory_overflow"))?;
++    let mut pte = [0; 4];
++    read(host, at, &mut pte)?;
++    let base = physical(u32::from_le_bytes(pte))
++        .map_err(|_| Status::ErrPageTableRead("compact_directory_invalid"))?;
++    if base % PAGE != 0 {
++        return Err(Status::ErrPageTableRead("compact_directory_alignment"));
++    }
++    let mut live = [0; DEVICE_DESC_LEN];
++    read(
++        host,
++        base + (id % PER_PAGE) * DEVICE_DESC_LEN as u64,
++        &mut live,
++    )?;
++    if live[..4] != desc[..4] || decode_device_surface(&live) != decode_device_surface(desc) {
++        return Err(Status::ErrInternalFields("compact_directory_mismatch"));
++    }
++    Ok(Some(base))
++}
++
++// One bounded transfer per chunk, including during writeback revalidation.
++fn walk<H: HostMemory + HostOps>(
++    host: &H,
++    list: u64,
++    count: usize,
++    mut visit: impl FnMut(usize, u32) -> Result<(), Status>,
++) -> Result<(), Status> {
++    let mut bytes = [0u8; 4096];
++    for start in (0..count).step_by(bytes.len() / 4) {
++        let n = (count - start).min(bytes.len() / 4);
++        read(host, list + start as u64 * 4, &mut bytes[..n * 4])?;
++        for (i, b) in bytes[..n * 4].chunks_exact(4).enumerate() {
++            visit(start + i, u32::from_le_bytes(b.try_into().unwrap()))?;
++        }
++    }
++    Ok(())
++}
++
++pub(super) fn plan<H: HostMemory + HostOps>(
++    state: &DeviceState,
++    host: &H,
++    mid: u32,
++    descriptor: Option<&[u8]>,
++    min_size: u64,
++) -> Result<PageTablePlan, Status> {
++    let desc = descriptor
++        .filter(|d| d.len() == DEVICE_DESC_LEN)
++        .ok_or(Status::ErrShortDescriptor("compact_descriptor_missing"))?;
++    let surface = decode_device_surface(desc)
++        .ok_or(Status::ErrShortDescriptor("compact_descriptor_invalid"))?;
++    let format = crate::runtime::objects::device_desc_format_to_mtl(surface.pixel_format);
++    let alloc = u64::from(surface.alloc_size);
++    let end = mapping_span_bound(Some(desc), format, surface.width, surface.height);
++    if state.page_shift != PAGE_SHIFT_ARM64E
++        || surface.width == 0
++        || surface.height == 0
++        || alloc == 0
++        || end.is_none_or(|v| v == 0 || v > alloc)
++        || min_size > alloc.max(PAGE)
++    {
++        return Err(Status::ErrPageCount("compact_span_invalid"));
++    }
++    let list = physical(u32::from_le_bytes(desc[..4].try_into().unwrap()))?;
++    let root = state.iosfc.desc_table;
++    let descriptor_page = verify_slot(host, root, mid, desc)?;
++    // The compact ABI supplies a u32 byte allocation. Never use a kernel
++    // object's count field as the length of this independent physical array.
++    let count = span_page_count_shift(alloc, state.page_shift) as usize;
++    let mut entries = Vec::with_capacity(count);
++    let mut gpas = Vec::with_capacity(count);
++    let mut unique = std::collections::HashSet::with_capacity(count);
++    let list_end = list + count as u64 * 4;
++    walk(host, list, count, |_, entry| {
++        let gpa = entry_gpa_shift(entry, state.page_shift)
++            .ok_or(Status::ErrPageEntry("compact_page_invalid"))?;
++        if entry & 2 != 0 || gpa == 0 || !host.is_ram_gpa(gpa) || !host.is_ram_gpa(gpa + PAGE - 1) {
++            return Err(Status::ErrPageEntry("compact_page_range"));
++        }
++        if (gpa < list_end && gpa + PAGE > list)
++            || Some(gpa) == descriptor_page
++            || (root != 0 && gpa == root / PAGE * PAGE)
++            || !unique.insert(gpa)
++        {
++            return Err(Status::ErrPageEntry("compact_page_alias"));
++        }
++        entries.push(entry);
++        gpas.push(gpa);
++        Ok(())
++    })?;
++    if first_control_page_collision(state, &gpas).is_some() {
++        return Err(Status::ErrPageEntry("compact_control_alias"));
++    }
++    Ok(PageTablePlan {
++        entries,
++        page_table_kva: 0,
++        min_size,
++        required_pages: span_page_count_shift(min_size, state.page_shift),
++        candidates: CandidateOutcome::default(),
++    })
++}
++
++pub(super) fn revalidate<H: HostMemory + HostOps>(
++    state: &DeviceState,
++    host: &H,
++    mid: u32,
++    root: u64,
++) -> Result<(), Status> {
++    let slot = &state.mappings[&mid];
++    if root != state.iosfc.desc_table
++        || slot.page_entries.is_empty()
++        || !super::pages_cover_geom(state, mid)
++    {
++        return Err(Status::ErrInternalFields("compact_slot_changed"));
++    }
++    let desc = slot
++        .device_desc_complete()
++        .ok_or(Status::ErrShortDescriptor("compact_descriptor_missing"))?;
++    verify_slot(host, root, mid, desc)?;
++    let list = physical(u32::from_le_bytes(desc[..4].try_into().unwrap()))?;
++    walk(host, list, slot.page_entries.len(), |i, word| {
++        if slot.page_entries[i] != word {
++            return Err(Status::ErrPageEntry("compact_page_changed"));
++        }
++        Ok(())
++    })
++}
++
++pub(super) fn note_lifetime(mid: u32, pages: usize, result: Result<(), Status>) {
++    if !capture_trace::enabled() {
++        return;
++    }
++    static OK: AtomicU64 = AtomicU64::new(0);
++    static FAIL: AtomicU64 = AtomicU64::new(0);
++    let counter = if result.is_ok() { &OK } else { &FAIL };
++    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
++    if n <= 32 || n.is_power_of_two() {
++        let status = result.as_ref().map_or_else(refusal_reason, |_| "current");
++        crate::observe::off(format!(
++            "tss52_lifetime occurrence={n} mapping={mid} pages={pages} result={status}"
++        ));
++    }
++}
+--- a/crates/reims-vgpu/src/runtime/mapper/mod.rs
++++ b/crates/reims-vgpu/src/runtime/mapper/mod.rs
+@@ -1,12 +1,13 @@
+ //! IOSurface mapper capture + page-table / geometry resolve.
+ //!
+-//! Capture runs on the iosfc producer MMIO path (guest x19/x21/x22 still hold
+-//! the directed handoff from `do_host_mapping_gated`). Resolve builds
++//! Capture runs on the iosfc producer MMIO path while guest x19..x22
++//! still hold the directed handoff. Resolve builds
+ //! `MappingEntry.page_entries` and geometry from MappingInternal + device
+ //! descriptor via guest KVA reads ([`HostOps::read_kva`]).
+
+ // The backend the process executes on, reached only through the trait.
+ use crate::backend::Backend as _;
++mod compact;
+ use crate::model::{DeviceState, MapperCapture};
+ use crate::protocol::iosurface_pages::{
+     self, build_table_plan, decode_device_surface, decode_mapper_request_entry, guest_kernel_va,
+@@ -16,6 +17,7 @@
+     MAPPER_CAPTURE_REG_REQUEST_TYPE, MAPPER_REQUEST_ENTRY_LEN, MAPPER_REQUEST_MAP,
+     MAPPER_REQUEST_UNMAP,
+ };
++use crate::runtime::capture_trace;
+ use crate::runtime::host::{HostMemory, HostOps, MemError};
+
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -197,17 +199,26 @@
+     producer: u32,
+ ) -> Option<MapperCapture> {
+     if producer == 0 || state.iosfc.ring_base == 0 {
++        capture_trace::capture(producer, "ring_not_ready");
+         return None;
+     }
+-    let entry_off = mapper_request_published_entry_offset(producer)?;
++    let entry_off = mapper_request_published_entry_offset(producer).or_else(|| {
++        capture_trace::capture(producer, "invalid_offset");
++        None
++    })?;
+     let mut e = [0u8; MAPPER_REQUEST_ENTRY_LEN];
+     host.read_gpa(state.iosfc.ring_base + entry_off, &mut e)
++        .inspect_err(|_| capture_trace::capture(producer, "ring_read"))
+         .ok()?;
+-    let request = decode_mapper_request_entry(&e).ok()?;
++    let request = decode_mapper_request_entry(&e)
++        .inspect_err(|_| capture_trace::capture(producer, "ring_decode"))
++        .ok()?;
+     if request.request_type != MAPPER_REQUEST_MAP && request.request_type != MAPPER_REQUEST_UNMAP {
++        capture_trace::capture(producer, "unknown_request");
+         return None;
+     }
+     if !crate::model::is_mapping_id(request.mapping_id) {
++        capture_trace::capture(producer, "invalid_mapping");
+         return None;
+     }
+
+@@ -221,13 +232,15 @@
+         Ok(value) => value,
+         Err(error) => {
+             let decline = MapperDecline::CaptureMapperXregRead(error);
++            capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+             return capture_xreg_failed(mid, producer, decline);
+         }
+     };
+-    let rtype = match host.read_xreg(MAPPER_CAPTURE_REG_REQUEST_TYPE) {
+-        Ok(value) => value as u32,
++    let raw_type = match host.read_xreg(MAPPER_CAPTURE_REG_REQUEST_TYPE) {
++        Ok(value) => value,
+         Err(error) => {
+             let decline = MapperDecline::CaptureRequestTypeXregRead(error);
++            capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+             return capture_xreg_failed(mid, producer, decline);
+         }
+     };
+@@ -235,11 +248,48 @@
+         Ok(value) => value,
+         Err(error) => {
+             let decline = MapperDecline::CaptureInternalXregRead(error);
++            capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+             return capture_xreg_failed(mid, producer, decline);
+         }
+     };
++    capture_trace::request(producer, &request, mapper, raw_type, internal);
++    // Prefer the upstream ABI. The Recovery producer instead keeps the
++    // request in w20 and the internal in x21. Never scan for a plausible
++    // pointer or retry a failed identity check with a different layout.
++    let mut rtype = raw_type as u32;
++    let mut internal = internal;
++    let mut layout = "x19_w21_x22";
++    if rtype != request.request_type && state.page_shift == crate::model::PAGE_SHIFT_ARM64E {
++        let w20 = host.read_xreg(20).ok();
++        let pointers = iosurface_pages::arm_kernel_va(mapper)
++            && iosurface_pages::arm_kernel_va(raw_type)
++            && mapper != raw_type;
++        let matched = w20.is_some_and(|x| !guest_kernel_va(x) && x as u32 == request.request_type);
++        if matched && pointers {
++            layout = "x19_w20_x21";
++            rtype = request.request_type;
++            internal = raw_type;
++        } else {
++            layout = "unmatched";
++        }
++        capture_trace::detail("tss51_candidate", || {
++            format!(
++                "mapping={mid} w20_read={} w20_matches={matched} distinct_arm_pointers={pointers}",
++                w20.is_some()
++            )
++        });
++    }
++    capture_trace::detail("tss51_mapper", || {
++        format!(
++            "mapping={mid} request_type={} layout={layout} internal_aligned={} owner_present={}",
++            request.request_type,
++            internal & 7 == 0,
++            mapper != 0
++        )
++    });
+     if rtype != request.request_type {
+         let decline = MapperDecline::CaptureRequestTypeMismatch;
++        capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -253,6 +303,7 @@
+     }
+     if internal == 0 {
+         let decline = MapperDecline::CaptureInternalZero;
++        capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -264,6 +315,7 @@
+     }
+     if !guest_kernel_va(internal) {
+         let decline = MapperDecline::CaptureInternalKvaInvalid;
++        capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -276,6 +328,7 @@
+     }
+     if mapper != 0 && !guest_kernel_va(mapper) {
+         let decline = MapperDecline::CaptureMapperKvaInvalid;
++        capture_trace::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -292,6 +345,10 @@
+         Ok(f) => f,
+         Err(status) => {
+             let reason = refusal_reason(&status);
++            capture_trace::detail("tss51_identity", || {
++                format!("mapping={mid} result={reason} readable=false")
++            });
++            capture_trace::capture(producer, reason);
+             note_capture_fail(
+                 mid,
+                 reason,
+@@ -306,8 +363,14 @@
+         }
+     };
+     let status = validate_mapper_internal(&mem, mid, &fields);
++    capture_trace::detail("tss51_identity", || {
++        format!("mapping={mid} id={} id_match={} size={:#x} expected_size={:#x} owner_match={} result={}",
++        fields.mapping_id,fields.mapping_id==mid,fields.internal_size,iosurface_pages::MAPPING_INTERNAL_EXPECTED_SIZE,
++        fields.owner_kva==mapper,if status==iosurface_pages::Status::Ok {"accepted"} else {refusal_reason(&status)})
++    });
+     if status != iosurface_pages::Status::Ok {
+         let reason = refusal_reason(&status);
++        capture_trace::capture(producer, reason);
+         note_capture_fail(
+             mid,
+             reason,
+@@ -320,7 +383,9 @@
+         return None;
+     }
+
++    capture_trace::capture(producer, "accepted");
+     Some(MapperCapture {
++        mapping_id: mid,
+         producer,
+         mapper_device_kva: mapper,
+         request_type: rtype,
+@@ -335,6 +400,9 @@
+     // that re-backs the slot with a different MappingInternal, orphaning the
+     // old identity) leaves no mapping-keyed render obligation behind, because a
+     // render Store lands its frame in guest pages before it returns.
++    if cap.mapping_id != mapping_id {
++        return false;
++    }
+     if cap.request_type == MAPPER_REQUEST_UNMAP {
+         return state.unmap_surface(mapping_id);
+     }
+@@ -351,6 +419,25 @@
+ ///
+ /// Safe to call repeatedly; refreshes pages when `mapping_internal` is set.
+ pub fn resolve_mapping_backing<H: HostMemory + HostOps>(
++    state: &mut DeviceState,
++    host: &H,
++    mapping_id: u32,
++) -> bool {
++    let ok = resolve_mapping_backing_inner(state, host, mapping_id);
++    capture_trace::detail("tss51_backing", || {
++        let m = state.mappings.get(&mapping_id);
++        format!(
++            "mapping={mapping_id} resolved={ok} internal={} pages={} table={} mapped={}",
++            m.is_some_and(|x| x.mapping_internal != 0),
++            m.map_or(0, |x| x.page_entries.len()),
++            m.is_some_and(|x| x.page_table_kva != 0 || x.compact_root.is_some()),
++            m.is_some_and(|x| x.mapped)
++        )
++    });
++    ok
++}
++
++fn resolve_mapping_backing_inner<H: HostMemory + HostOps>(
+     state: &mut DeviceState,
+     host: &H,
+     mapping_id: u32,
+@@ -360,6 +447,17 @@
+     };
+     if !m.mapped || m.mapping_internal == 0 {
+         return false;
++    }
++    if let Some(root) = m.compact_root {
++        // After the synchronous producer write we have no current vCPU.
++        // Check the physical list against the MAP snapshot, never a saved TTBR.
++        let result = compact::revalidate(state, host, mapping_id, root);
++        compact::note_lifetime(mapping_id, m.page_entries.len(), result);
++        if result.is_err() {
++            state.invalidate_mapping_pages(mapping_id);
++            return false;
++        }
++        return true;
+     }
+     let internal = m.mapping_internal;
+     let mapper = state.mapper_device_kva;
+@@ -519,7 +617,27 @@
+         }
+     }
+
+-    let plan = match build_table_plan(&mem, mapping_id, &fields, min_size, state.page_shift) {
++    // The compact descriptor carries its own physical list. It is a distinct
++    // wire form, never a retry after a broken KVA chase.
++    let physical = state.page_shift == crate::model::PAGE_SHIFT_ARM64E
++        && mapper != 0
++        && !guest_kernel_va(fields.page_field_48)
++        && !guest_kernel_va(fields.page_field_50);
++    let result = if physical {
++        compact::plan(state, host, mapping_id, device_desc.as_deref(), min_size)
++    } else {
++        build_table_plan(&mem, mapping_id, &fields, min_size, state.page_shift)
++    };
++    capture_trace::detail("tss52_plan", || {
++        format!(
++        "mapping={mapping_id} path={} directory={} f48_kva={} f50_kva={} count_hint={} alloc={} width={width} height={height} format={format:#x} min_size={min_size} list_valid={} pages={} result={}",
++        if physical {"compact"} else {"kernel"}, state.iosfc.desc_table!=0,
++        guest_kernel_va(fields.page_field_48),guest_kernel_va(fields.page_field_50),fields.raw_page_count,
++        device_desc.as_deref().and_then(decode_device_surface).map_or(0, |s| s.alloc_size),
++        device_desc.as_ref().is_some_and(|d| d[0]&1 != 0),result.as_ref().map_or(0, |p| p.entries.len()),
++        result.as_ref().map_or_else(refusal_reason, |_| "validated"))
++    });
++    let plan = match result {
+         Ok(p) => p,
+         Err(status) => {
+             // Still latch geom / device desc if we decoded them, even without pages yet.
+@@ -574,7 +692,9 @@
+     // This rail is arm64-only — it is entered from `capture_at_producer`, which
+     // needs `HostOps::read_xreg`, and the x86 PCI shim returns -1 for that
+     // unconditionally — so only an arm64 boot can move these.
+-    crate::runtime::drain::note_store_route(if plan.candidates.other_field_populated {
++    crate::runtime::drain::note_store_route(if physical {
++        "iosurface_pt_compact"
++    } else if plan.candidates.other_field_populated {
+         "iosurface_pt_cand_both"
+     } else {
+         "iosurface_pt_cand_only_48"
+@@ -679,6 +799,7 @@
+         }
+         m.page_entries = plan.entries;
+         m.page_table_kva = plan.page_table_kva;
++        m.compact_root = physical.then_some(state.iosfc.desc_table);
+         m.mapping_internal = internal;
+         m.mapped = true;
+         if let Some(ref d) = device_desc {
+@@ -989,7 +1110,10 @@
+     };
+     let needs = mapped
+         && has_internal
+-        && (empty_pages || !has_geom || !pages_cover_geom(state, mapping_id));
++        && (empty_pages
++            || !has_geom
++            || !pages_cover_geom(state, mapping_id)
++            || state.mappings[&mapping_id].compact_root.is_some());
+     if needs {
+         resolve_mapping_backing(state, host, mapping_id)
+     } else {
+--- a/crates/reims-vgpu/src/runtime/mapper/tests.rs
++++ b/crates/reims-vgpu/src/runtime/mapper/tests.rs
+@@ -1300,3 +1300,217 @@
+     assert!(state.retired_views.is_empty());
+     assert_eq!(host.unmap_pages_calls, 1);
+ }
++
++#[test]
++fn recovery_layout_validates_map_pages_and_unmap_before_attaching() {
++    let (_, mut host, _) = span_fixture(0x1d7af);
++    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++    let ring = 0x7400_0000;
++    state.iosfc.ring_base = ring;
++    host.map_range(ring, 16, 0);
++    host.set_xreg(19, KVA + 0x1000);
++    host.set_xreg(21, KVA);
++    host.set_xreg(22, 0);
++    for kind in [MAPPER_REQUEST_MAP, MAPPER_REQUEST_UNMAP] {
++        let mut e = [0; 16];
++        st32(&mut e, kind);
++        st32(&mut e[4..], 3);
++        host.write_gpa(ring, &e).unwrap();
++        host.set_xreg(20, 0);
++        assert!(capture_at_producer(&state, &host, 1).is_none());
++        host.set_xreg(20, u64::from(kind));
++        let cap = capture_at_producer(&state, &host, 1).unwrap();
++        assert_eq!(cap.request_type, kind);
++        assert_eq!(cap.mapping_internal, KVA);
++        assert!(apply_capture(&mut state, &cap, 3));
++        if kind == MAPPER_REQUEST_MAP {
++            assert!(resolve_mapping_backing(&mut state, &host, 3));
++            assert_eq!(state.mappings[&3].page_entries.len(), 1);
++        }
++    }
++}
++
++#[test]
++fn recovery_layout_refuses_inconsistent_identity() {
++    let (_, mut host, _) = span_fixture(0x1d7bf);
++    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++    let ring = 0x7500_0000;
++    state.iosfc.ring_base = ring;
++    host.map_range(ring, 16, 0);
++    host.put_u32(ring, MAPPER_REQUEST_MAP);
++    host.put_u32(ring + 4, 3);
++    host.set_xreg(20, u64::from(MAPPER_REQUEST_MAP));
++    host.set_xreg(21, KVA);
++    host.set_xreg(22, 0);
++    for owner in [0, KVA, KVA + 0x2000] {
++        host.set_xreg(19, owner);
++        assert!(capture_at_producer(&state, &host, 1).is_none());
++    }
++    host.set_xreg(19, KVA + 0x1000);
++    assert!(capture_at_producer(&state, &host, 1).is_some());
++    host.put_u32(KVA + MAPPING_INTERNAL_ID, 4);
++    assert!(capture_at_producer(&state, &host, 1).is_none());
++    host.put_u32(KVA + MAPPING_INTERNAL_ID, 3);
++    host.put_u32(KVA + MAPPING_INTERNAL_SIZE, 0x140);
++    assert!(capture_at_producer(&state, &host, 1).is_none());
++    assert!(state.mappings.is_empty());
++}
++
++// A compact MAP with the same geometry and page shift as Recovery. The
++// descriptor and page list are separate from the KVA-only MappingInternal.
++const ROOT: u64 = 0x7100_0000;
++const DESC: u64 = 0x7200_0000;
++const LIST: u64 = 0x7300_0000;
++const PIXELS: u64 = 0x7400_0000;
++
++fn page_word(gpa: u64) -> u32 {
++    ((gpa >> 12) as u32) | 1
++}
++fn compact_fixture(w: u32, h: u32, fmt: u32, bpp: u32) -> (DeviceState, FakeHost) {
++    use crate::protocol::endian::st64;
++    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++    let mut host = FakeHost::new();
++    let ring = 0x7000_0000;
++    state.iosfc.ring_base = ring;
++    state.iosfc.desc_table = ROOT;
++    host.map_range(ring, 32, 0);
++    host.put_u32(ring, MAPPER_REQUEST_MAP);
++    host.put_u32(ring + 4, 2);
++    host.put_u32(ring + 16, MAPPER_REQUEST_UNMAP);
++    host.put_u32(ring + 20, 2);
++    host.set_xreg(19, KVA + 0x1000);
++    host.set_xreg(20, 1);
++    host.set_xreg(21, KVA);
++    host.set_xreg(22, 0);
++    host.map_range(KVA, 0x80, 0);
++    host.write_gpa(KVA + 0x18, &(KVA + 0x1000).to_le_bytes())
++        .unwrap();
++    host.put_u32(KVA + 0x30, 2);
++    host.write_gpa(KVA + 0x38, &(KVA + 0x4000).to_le_bytes())
++        .unwrap();
++    host.put_u32(KVA + 0x40, 0x200);
++    let mut d = [0u8; DEVICE_DESC_LEN];
++    st32(&mut d, page_word(LIST));
++    st32(&mut d[4..], fmt);
++    st32(&mut d[0x10..], w * h * bpp);
++    st64(&mut d[0x14..], (u64::from(w) << 8) | (u64::from(h) << 40));
++    st32(&mut d[0x1c..], w * bpp);
++    st32(&mut d[0x20..], bpp);
++    for addr in [DESC + 2 * 512, KVA + 0x4000] {
++        host.map_range(addr, DEVICE_DESC_LEN, 0);
++        host.write_gpa(addr, &d).unwrap();
++    }
++    put_u32(&mut host, ROOT, page_word(DESC));
++    let pages = (w * h * bpp).div_ceil(16384);
++    host.map_range(LIST, pages as usize * 4, 0);
++    for i in 0..u64::from(pages) {
++        host.put_u32(LIST + 4 * i, page_word(PIXELS + i * 0x4000));
++    }
++    (state, host)
++}
++
++fn publish_map(state: &mut DeviceState, host: &mut FakeHost) {
++    crate::runtime::mmio::iosfc_write(state, host, crate::model::IOSFC_REG_PRODUCER, 1, 8);
++}
++
++#[test]
++fn compact_map_samples_all_64_pages_after_publisher_leaves() {
++    let (mut state, mut host) = compact_fixture(512, 512, 0x50, 4);
++    host.map_range(PIXELS, 1 << 20, 0);
++    for i in 0..64u64 {
++        host.write_gpa(PIXELS + i * 0x4000, &[i as u8, 17, 99, 255])
++            .unwrap();
++    }
++    publish_map(&mut state, &mut host);
++    assert_eq!(state.mappings[&2].page_entries.len(), 64);
++    assert_eq!(state.mappings[&2].compact_root, Some(ROOT));
++    host.mark_non_ram(KVA, 0x8000);
++    assert!(revalidate_mapping_pages(&mut state, &host, 2));
++    let mut bytes = vec![0; 1 << 20];
++    assert!(crate::runtime::scanout::read_mapping_bgra8(
++        &mut state, &mut host, 2, &mut bytes, 2048, 512, 512
++    ));
++    for i in 0..64 {
++        assert_eq!(&bytes[i * 0x4000..][..4], &[i as u8, 17, 99, 255]);
++    }
++    host.put_u32(LIST + 63 * 4, page_word(PIXELS + 0x400000));
++    assert!(!crate::runtime::objects::ensure_surface_for_texture_bind(
++        &mut state, &host, 2
++    ));
++    assert!(state.mappings[&2].page_entries.is_empty());
++    assert_eq!(state.mappings[&2].compact_root, None);
++}
++
++#[test]
++fn compact_full_screen_map_and_unmap_retire_the_plan() {
++    let (mut state, mut host) = compact_fixture(1920, 1080, 0x73, 8);
++    publish_map(&mut state, &mut host);
++    assert_eq!(state.mappings[&2].page_entries.len(), 1013);
++    assert!(revalidate_mapping_pages(&mut state, &host, 2));
++    host.set_xreg(20, 2);
++    crate::runtime::mmio::iosfc_write(
++        &mut state,
++        &mut host,
++        crate::model::IOSFC_REG_PRODUCER,
++        2,
++        8,
++    );
++    assert!(!state.mappings[&2].mapped);
++    assert!(state.mappings[&2].compact_root.is_none());
++    assert!(!revalidate_mapping_pages(&mut state, &host, 2));
++}
++
++#[test]
++fn compact_map_rejects_bad_lists_before_adopting_any_page() {
++    for bad in [
++        0,
++        page_word(PIXELS),
++        page_word(LIST),
++        page_word(DESC),
++        page_word(0x7000_0000),
++        page_word(PIXELS + 0x8000) | 2,
++    ] {
++        let (mut state, mut host) = compact_fixture(512, 512, 0x50, 4);
++        host.put_u32(LIST + 4, bad);
++        publish_map(&mut state, &mut host);
++        assert!(state.mappings[&2].page_entries.is_empty(), "{bad:x}");
++    }
++    let (mut state, mut host) = compact_fixture(512, 512, 0x50, 4);
++    host.mark_non_ram(PIXELS + 0x8000, 0x4000);
++    publish_map(&mut state, &mut host);
++    assert!(state.mappings[&2].page_entries.is_empty());
++}
++
++#[test]
++fn compact_retire_on_replaced_directory_or_failed_recapture() {
++    for replace in [true, false] {
++        let (mut state, mut host) = compact_fixture(512, 512, 0x50, 4);
++        publish_map(&mut state, &mut host);
++        assert!(revalidate_mapping_pages(&mut state, &host, 2));
++        if replace {
++            host.put_u32(DESC + 1024, page_word(LIST + 0x4000));
++        } else {
++            host.put_u32(state.iosfc.ring_base + 16, MAPPER_REQUEST_MAP);
++            host.set_xreg(20, 0);
++            crate::runtime::mmio::iosfc_write(
++                &mut state,
++                &mut host,
++                crate::model::IOSFC_REG_PRODUCER,
++                2,
++                8,
++            );
++            assert_eq!(state.mappings[&2].mapping_internal, 0);
++        }
++        assert!(!revalidate_mapping_pages(&mut state, &host, 2));
++        assert!(state.mappings[&2].page_entries.is_empty());
++    }
++}
++
++#[test]
++fn compact_never_masks_a_broken_kernel_table_path() {
++    let (mut state, mut host) = compact_fixture(512, 512, 0x50, 4);
++    host.write_gpa(KVA + 0x48, &(KVA + 0x9000).to_le_bytes())
++        .unwrap();
++    publish_map(&mut state, &mut host);
++    assert!(state.mappings[&2].page_entries.is_empty());
++}
+--- a/crates/reims-vgpu/src/runtime/mmio.rs
++++ b/crates/reims-vgpu/src/runtime/mmio.rs
+@@ -280,13 +280,12 @@
+         IOSFC_REG_DESC_TABLE => state.iosfc.desc_table = data,
+         IOSFC_REG_PRODUCER => {
+             let producer = data as u32;
++            let before = state.iosfc.consumer;
+             state.iosfc.producer = producer;
+             if state.iosfc.consumer != producer {
+                 // Capture MappingInternal* while x19/x21/x22 still hold the
+                 // publishing vCPU's directed handoff.
+-                if let Some(cap) = mapper::capture_at_producer(state, host, producer) {
+-                    state.mapper_capture = Some(cap);
+-                }
++                state.mapper_capture = mapper::capture_at_producer(state, host, producer);
+                 state.pending.iosfc = true;
+                 // Sync drain on the publishing vCPU (historical product path;
+                 // rust rewrite had regressed to BH-only resolve).
+@@ -294,6 +293,7 @@
+                 // Deliver enqueued IRQs / scanout actions on the main loop.
+                 host.schedule_bh();
+             }
++            crate::runtime::capture_trace::ring(state, before);
+         }
+         IOSFC_REG_CONSUMER => state.iosfc.consumer = data as u32,
+         _ => {}
+--- a/crates/reims-vgpu/src/runtime/mod.rs
++++ b/crates/reims-vgpu/src/runtime/mod.rs
+@@ -36,6 +36,8 @@
+ #[allow(clippy::result_large_err, clippy::large_enum_variant)]
+ pub mod compute_session;
+ pub mod decode;
++/// ARM64 capture diagnostics.
++pub mod capture_trace;
+ pub mod drain;
+ /// The always-on log sink every decline and census writes to
+ /// (`/tmp/reims-vgpu-fail.log`); `line()` is the `REIMS_VGPU_DRAW_LOG=1`-gated tier.
+--- a/crates/reims-vgpu/src/runtime/objects/mod.rs
++++ b/crates/reims-vgpu/src/runtime/objects/mod.rs
+@@ -3603,6 +3603,13 @@
+     host: &M,
+     surface_id: u32,
+ ) -> bool {
++    if state
++        .mappings
++        .get(&surface_id)
++        .is_some_and(|m| m.compact_root.is_some())
++    {
++        return crate::runtime::mapper::revalidate_mapping_pages(state, host, surface_id);
++    }
+     let ready = state
+         .mappings
+         .get(&surface_id)
+@@ -3921,6 +3928,7 @@
+         m.page_entries = entries;
+         m.mapped = true;
+         m.page_table_kva = 0;
++        m.compact_root = None;
+         m.device_desc = device_desc;
+         // Latched with the list rather than near it: this records the walk that
+         // produced the entries above, so a later reader can repeat that walk —
