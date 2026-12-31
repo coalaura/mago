@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss52-reims-pvg-fail.log" {
+	if name != "tss53-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -202,6 +202,37 @@ OFF tss52_sample route=PRIVATE
 	}
 
 	privateFields := []string{"PRIVATE", "mapping=", "ref=", "index="}
+
+	for _, private := range privateFields {
+		if strings.Contains(got, private) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestReimsFrameProbesStayLocal(t *testing.T) {
+	input := `OFF tss53_start schema=4
+OFF tss53_pixels kind=texture pipe=17 mid=2 result=ok rgba_hash=PRIVATE rgb_nz=271 rgb_box=PRIVATE
+OFF tss53_pixels kind=draw result=ok rgb_nz=0 alpha_nz=5
+OFF tss53_pixels kind=present result=read_failed error=PRIVATE
+OFF tss53_compositor task_ids=PRIVATE
+OFF tss53_property shape=aligned first_le=PRIVATE
+OFF tss53_property shape=short
+OFF tss53_draw fragment_bindings=PRIVATE
+OFF tss53_rejected ch=4 opcode=0xa
+OFF tss53_dump file=PRIVATE result=saved
+OFF tss53_pixels kind=PRIVATE result=ok
+`
+	got := reimsReport(strings.NewReader(input))
+	labels := []string{"tss53_start", "texture_probe_content", "draw_probe_black", "present_probe_unavailable", "tss53_compositor", "display_property_aligned", "display_property_short", "tss53_draw", "tss53_rejected", "pixel_dump_saved", "pixel_probe_unknown"}
+
+	for _, label := range labels {
+		if !strings.Contains(got, "event="+label+" count=1\n") {
+			t.Fatal(label, got)
+		}
+	}
+
+	privateFields := []string{"PRIVATE", "mid=", "pipe=", "opcode=", "rgba_hash=", "file="}
 
 	for _, private := range privateFields {
 		if strings.Contains(got, private) {

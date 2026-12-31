@@ -16,7 +16,7 @@
      return FAIL_PATH.get_or_init(|| test_path("fail"));
      #[cfg(not(any(test, feature = "testing")))]
 -    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
-+    FAIL_PATH.get_or_init(|| "tss52-reims-pvg-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss53-reims-pvg-fail.log".to_string())
  }
 
  pub fn draw_log_path() -> &'static str {
@@ -24,7 +24,7 @@
      return DRAW_PATH.get_or_init(|| test_path("draw"));
      #[cfg(not(any(test, feature = "testing")))]
 -    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
-+    DRAW_PATH.get_or_init(|| "tss52-reims-pvg-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss53-reims-pvg-draw.log".to_string())
  }
 
  /// Test-harness support: point the always-on sinks at per-process files so a
@@ -204,7 +204,7 @@
 +pub fn enable() {
 +    ENABLED.store(true, Ordering::Relaxed);
 +    crate::observe::off(
-+        "tss52_start schema=3 mapper_layouts=2 compact=true type9=pass_local sample_limit=128_then_powers_of_two",
++        "tss53_start schema=4 pixel_limit=128_draws histogram_bins=16 bbox=inclusive mapper_layouts=2 compact=true type9=pass_local sample_limit=128_then_powers_of_two",
 +    );
 +}
 +
@@ -433,7 +433,59 @@
 +}
 --- a/crates/reims-vgpu/src/runtime/drain/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/drain/mod.rs
-@@ -6868,12 +6868,20 @@
+@@ -2156,6 +2156,14 @@
+ ) {
+     use reims_vgpu_core::identity::StampSlot;
+
++    crate::runtime::frame_trace::packet(
++        state,
++        fifo.domain().0,
++        packet.opcode,
++        &packet.payload,
++        packet.stamp_waits.len(),
++        packet.completion_stamp,
++    );
+     let arrived = arrival_work(state, host, fifo, &packet);
+     let session = state.session_generation();
+     let built = crate::runtime::ingress::device_packet(
+@@ -2766,6 +2774,12 @@
+     // on a path that is silent after its first sighting.
+     detail: impl FnOnce() -> String,
+ ) {
++    crate::runtime::frame_trace::refusal(
++        fifo.domain().0,
++        packet.opcode,
++        packet.completion_stamp,
++        reason,
++    );
+     note_store_route("packet_unadmitted");
+     note_store_route(reason);
+     // Latched under the *refusal's* own slug rather than under
+@@ -4880,6 +4894,7 @@
+             // `max_rgb` was a second full 8 MiB walk of the frame, under the
+             // device lock, for a value this call already returns.
+             let (rgb_nz, max_rgb, px0) = crate::observe::bgra_rgb_stats(&state.present.frame_bgra);
++            crate::runtime::frame_trace::present(state, mapping, w, h);
+             let verdict = present_content_verdict(&state.present.frame_bgra, max_rgb);
+             if verdict == PresentContentVerdict::Unsampled {
+                 // Not a decline: an engine resident carried the frame to the
+@@ -6073,6 +6088,15 @@
+                 }
+             };
+             let mapping = decoded.target;
++            crate::runtime::frame_trace::transaction(
++                state,
++                channel_id,
++                opcode,
++                decoded.pipe,
++                mapping,
++                decoded.task,
++                &packet.payload[decoded.form.trailer_len()..],
++            );
+             note_display_txn_payload(state, channel_id, packet, &decoded);
+             // Per-present decode census (~30k/session under animation); the
+             // present rate lives in the present_proxy summary, so gate the
+@@ -6868,12 +6892,20 @@
              let mapping_id = ld32(&e[MAPPER_REQUEST_MAPPING_ID..]);
              // Capture was taken at producer write for published entry (idx+1).
              let cap = match state.mapper_capture {
@@ -455,7 +507,7 @@
                      if let Some(c) = cap {
                          if c.request_type == MAPPER_REQUEST_MAP {
                              let _ = crate::runtime::mapper::apply_capture(state, &c, mapping_id);
-@@ -6919,6 +6927,16 @@
+@@ -6919,6 +6951,16 @@
                          payload: Vec::new(),
                      });
                  }
@@ -1119,13 +1171,14 @@
 +}
 --- a/crates/reims-vgpu/src/runtime/draw/vulkan.rs
 +++ b/crates/reims-vgpu/src/runtime/draw/vulkan.rs
-@@ -852,6 +852,87 @@
+@@ -852,6 +852,105 @@
      ),
  }
 
 +/// Capture the actual bound source, including misses before engine submission.
 +/// Independent sampling by route keeps a recurring miss from hiding a recovery.
 +fn trace_sample(
++    trace_draw: Option<u64>,
 +    state: &DeviceState,
 +    req: &DrawEncodeRequest,
 +    fragment: bool,
@@ -1145,7 +1198,7 @@
 +        Some(SampledSourceRequest::GuestRuns(..)) => (3, "guest_runs"),
 +    };
 +    let n = COUNTS[bucket].fetch_add(1, Ordering::Relaxed) + 1;
-+    if n > 128 && !n.is_power_of_two() {
++    if trace_draw.is_none() && n > 128 && !n.is_power_of_two() {
 +        return;
 +    }
 +    let task = req.task_id;
@@ -1159,22 +1212,40 @@
 +        .map(|r| (r.0, r.1))
 +        .or_else(|| mapping.map(|m| (m.width, m.height)))
 +        .unwrap_or_default();
-+    let detail = match result.map(|r| &r.3) {
-+        Some(SampledSourceRequest::Bytes(bytes, id, _, origin)) => {
-+            // A sparse byte census, not a reconstruction of guest texels.
-+            let step = bytes.len().div_ceil(128).max(1);
-+            let mut seen = 0;
-+            let mut nz = 0;
-+            for byte in bytes.iter().step_by(step) {
-+                seen += 1;
-+                nz += usize::from(*byte != 0);
++    let stage = if fragment { "fragment" } else { "vertex" };
++    if let Some(draw) = trace_draw {
++        use crate::runtime::frame_trace;
++        let pipe = req.pipeline_ref;
++        let tag = format!("draw={draw} task={task} stage={stage} index={index} ref={reference} mid={mid} route={route}");
++        match result.map(|r| &r.3) {
++            Some(SampledSourceRequest::Bytes(bytes, _, fmt, _))
++                if matches!(fmt.layout(), TexelLayout::Rgba8 | TexelLayout::Bgra8) =>
++            {
++                frame_trace::pixels(
++                    "texture",
++                    pipe,
++                    &tag,
++                    w,
++                    h,
++                    bytes,
++                    fmt.layout() == TexelLayout::Bgra8,
++                );
 +            }
-+            format!(
-+                "origin={origin:?} bytes={} identity={} inspected={seen} nonzero={nz}",
-+                bytes.len(),
-+                id.is_some()
-+            )
++            Some(SampledSourceRequest::Target(id, _)) => {
++                frame_trace::vk::resident("texture", pipe, &tag, id)
++            }
++            _ => crate::observe::off(format!(
++                "tss53_pixels kind=texture pipe={pipe} {tag} result=not_inspected"
++            )),
 +        }
++    }
++    let detail = match result.map(|r| &r.3) {
++        Some(SampledSourceRequest::Bytes(bytes, id, fmt, origin)) => format!(
++            "origin={origin:?} bytes={} identity={} layout={:?}",
++            bytes.len(),
++            id.is_some(),
++            fmt.layout()
++        ),
 +        Some(SampledSourceRequest::GuestRuns(source, _, fmt, depth, ..)) => format!(
 +            "runs={} bytes={} offset={} row_texels={} depth={depth} vk_format={}",
 +            source.runs.len(),
@@ -1186,7 +1257,6 @@
 +        Some(SampledSourceRequest::Target(_, fmt)) => format!("vk_format={}", fmt.as_raw()),
 +        None => "resolved=false".to_owned(),
 +    };
-+    let stage = if fragment { "fragment" } else { "vertex" };
 +    let backing = mapping.map_or("none", |m| {
 +        if m.compact_root.is_some() {
 +            "compact"
@@ -1207,7 +1277,7 @@
  /// Producer identity + generation for CPU-sourced sampled bytes, so that equal
  /// identity implies equal bytes under the same coherence model the producing
  /// cache already relies on.
-@@ -1242,7 +1323,13 @@
+@@ -1242,7 +1341,13 @@
 
      if let Some(mid) = surface {
          // Ensure backing pages exist for this surface id.
@@ -1222,7 +1292,7 @@
          // A ref-texture serialized record is the exact Metal texture view over the
          // IOSurface bytes. Materialize it only when it differs from (or cannot
          // be inferred from) the base mapping. Exact base views keep the fast
-@@ -6639,7 +6726,34 @@
+@@ -6639,7 +6744,34 @@
          // Without one this attachment is keyed on `(gva, width, height)` alone
          // and two guest allocations reusing that address at that geometry share
          // one GPU image — the wrong-content class `74748d2` closed for color0.
@@ -1258,7 +1328,7 @@
              TargetIdentity::Gva {
                  gva: c.target_gva,
                  width: c.width,
-@@ -6746,13 +6860,15 @@
+@@ -6746,13 +6878,15 @@
              reims_vgpu_protocol::pass_action::LoadAction::Clear => false,
              reims_vgpu_protocol::pass_action::LoadAction::Load => true,
              reims_vgpu_protocol::pass_action::LoadAction::DontCare => {
@@ -1279,7 +1349,15 @@
          {
              // Reported only where it still costs the guest: a DontCare whose
              // resident cannot answer for the attachment is the one that still
-@@ -7705,14 +7821,16 @@
+@@ -6926,6 +7060,7 @@
+     req: &mut DrawEncodeRequest,
+     writeback_guest: bool,
+ ) -> Result<M2vDrawSpan, DrawError> {
++    let trace_draw = crate::runtime::frame_trace::vk::begin(state, req);
+     // Only the final record of a portability render-pass chain reads back CPU
+     // pixels; used by the resident-chain rail below (harmless on other paths).
+     let _ = &writeback_guest;
+@@ -7705,14 +7840,24 @@
                          let _s = crate::runtime::sampled_phase::Span::open(
                              crate::runtime::sampled_phase::Part::ResolveSource,
                          );
@@ -1293,12 +1371,20 @@
                              view_swizzle.is_none(),
 -                        ) else {
 +                        );
-+                        trace_sample(state, req, frag_stage, index, texture_ref, sampled.as_ref());
++                        trace_sample(
++                            trace_draw,
++                            state,
++                            req,
++                            frag_stage,
++                            index,
++                            texture_ref,
++                            sampled.as_ref(),
++                        );
 +                        let Some(loaded) = sampled else {
                              let detail = sample_miss_detail(state, host, req.task_id, texture_ref);
                              return Err(DrawError::DrawPreparation(
                                  DrawPreparationDecline::TextureResolveMissing {
-@@ -9510,6 +9628,7 @@
+@@ -9510,6 +9655,7 @@
          // residents) instead of dropping the shader's secondary outputs. Gated
          // on a resident primary; an `Ok(empty)` is the guest's own single-RT
          // draw and is byte-identical to the classic path.
@@ -1306,7 +1392,7 @@
          if let Some(primary_id) = resources.target_identity.clone() {
              let secs = build_secondary_targets(
                  state,
-@@ -9521,6 +9640,21 @@
+@@ -9521,6 +9667,21 @@
                  w,
                  h,
              );
@@ -1328,7 +1414,7 @@
              // Second half of the census: `built` vs `refused` separates "the
              // guest issued an MRT draw and we render every attachment" from
              // "it issued one and an attachment could not be built", which the
-@@ -9547,13 +9681,52 @@
+@@ -9547,13 +9708,74 @@
                      },
                  )
              })?;
@@ -1377,6 +1463,28 @@
 +                    )
 +                },
 +            );
++        }
++        if let Some(draw) = trace_draw {
++            use crate::runtime::frame_trace;
++            let pipe = req.pipeline_ref;
++            let mid = req.colors.first().map_or(0, |c| c.mapping_id);
++            let tag = format!("draw={draw} task={} mid={mid} bound_images={} samplers={} blend={} write_mask={:?} writeback={writeback_guest}",
++                req.task_id, resources.sampled_images.len(), resources.samplers.len(), resources.blend.is_some(), resources.color_write_mask);
++            match outcome.as_ref() {
++                Err(err) => crate::observe::off(format!(
++                    "tss53_pixels kind=draw pipe={pipe} {tag} result=draw_failed error={}",
++                    crate::observe::Decline::slug(err)
++                )),
++                Ok(out) if !out.pixels.is_empty() => {
++                    frame_trace::pixels("draw", pipe, &tag, w, h, &out.pixels, out.pixels_bgra)
++                }
++                Ok(_) => match resources.target_identity.as_ref() {
++                    Some(id) => frame_trace::vk::resident("draw", pipe, &tag, id),
++                    None => crate::observe::off(format!(
++                        "tss53_pixels kind=draw pipe={pipe} {tag} result=no_identity"
++                    )),
++                },
++            }
 +        }
 +        let out = outcome?;
          // Carried back on the request so `runtime::exec` can sum the chain's
@@ -1437,6 +1545,546 @@
 +    let next = render_pass_attachment_template(&req);
 +    assert!(next.colors[1].pass_local);
 +    assert_eq!(next.colors[1].load_action, MTL_LOAD_ACTION_LOAD);
++}
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/frame_trace.rs
+@@ -0,0 +1,537 @@
++//! Capture-only probes. Nothing observed here selects a rendering path.
++use super::capture_trace::enabled;
++use crate::model::DeviceState;
++use crate::observe::off;
++use std::hash::{DefaultHasher, Hasher};
++use std::sync::{
++    atomic::{AtomicU64, Ordering::Relaxed},
++    Mutex,
++};
++
++static DRAWS: AtomicU64 = AtomicU64::new(0);
++static PRESENTS: AtomicU64 = AtomicU64::new(0);
++static PROPERTIES: AtomicU64 = AtomicU64::new(0);
++static EXEC: AtomicU64 = AtomicU64::new(0);
++static CURSOR: AtomicU64 = AtomicU64::new(0);
++static REJECTED: AtomicU64 = AtomicU64::new(0);
++
++fn selected(n: u64) -> bool {
++    n <= 4 || n.is_power_of_two() || n % 512 == 0
++}
++
++fn fingerprint(bytes: &[u8]) -> u64 {
++    let mut h = DefaultHasher::new();
++    h.write(bytes);
++    h.finish()
++}
++
++#[derive(Default, Debug, PartialEq)]
++struct Region {
++    pixels: u32,
++    bounds: Option<[u32; 4]>,
++}
++
++impl Region {
++    fn include(&mut self, x: u32, y: u32) {
++        self.pixels += 1;
++        let b = self.bounds.get_or_insert([x, y, x, y]);
++        b[0] = b[0].min(x);
++        b[1] = b[1].min(y);
++        b[2] = b[2].max(x);
++        b[3] = b[3].max(y);
++    }
++    fn rect(&self) -> String {
++        match self.bounds {
++            Some([l, t, r, b]) => format!("{l},{t},{r},{b}"),
++            None => "none".into(),
++        }
++    }
++}
++
++#[derive(Default)]
++struct Stats {
++    hist: [[u32; 16]; 4],
++    rgb: Region,
++    alpha: Region,
++    opaque: u32,
++    visible: u32,
++    hash: u64,
++}
++
++const LIMIT: usize = 32 * 1024 * 1024;
++fn span(w: u32, h: u32) -> Option<usize> {
++    (w as usize)
++        .checked_mul(h as usize)?
++        .checked_mul(4)
++        .filter(|n| *n > 0 && *n <= LIMIT)
++}
++
++fn inspect(bytes: &[u8], w: u32, h: u32, bgra: bool) -> Option<Stats> {
++    if span(w, h)? != bytes.len() {
++        return None;
++    }
++    let mut stats = Stats::default();
++    let mut hash = DefaultHasher::new();
++    let mut row = if bgra {
++        vec![0; w as usize * 4]
++    } else {
++        Vec::new()
++    };
++    for (y, raw) in bytes.chunks_exact(w as usize * 4).enumerate() {
++        // Hash normalized RGBA so scanout and resident readbacks can be compared.
++        let rgba = if bgra {
++            for (p, q) in raw.chunks_exact(4).zip(row.chunks_exact_mut(4)) {
++                q.copy_from_slice(&[p[2], p[1], p[0], p[3]]);
++            }
++            row.as_slice()
++        } else {
++            raw
++        };
++        hash.write(rgba);
++        for (x, p) in rgba.chunks_exact(4).enumerate() {
++            for (bins, &c) in stats.hist.iter_mut().zip(p) {
++                bins[(c >> 4) as usize] += 1;
++            }
++            if p[0] | p[1] | p[2] != 0 {
++                stats.rgb.include(x as u32, y as u32);
++                stats.visible += u32::from(p[3] != 0);
++            }
++            if p[3] != 0 {
++                stats.alpha.include(x as u32, y as u32);
++            }
++            stats.opaque += u32::from(p[3] == 255);
++        }
++    }
++    stats.hash = hash.finish();
++    Some(stats)
++}
++
++// Top-down BITMAPV4 with explicit alpha. Only tightly packed color texels
++// reach this writer. No guest names, row padding or adjacent mapping bytes.
++fn bmp(bytes: &[u8], w: u32, h: u32, bgra: bool) -> Option<Vec<u8>> {
++    if span(w, h)? != bytes.len() {
++        return None;
++    }
++    let mut out = vec![0u8; 122];
++    out[..2].copy_from_slice(b"BM");
++    for (offset, value) in [
++        (2, 122 + bytes.len() as u32),
++        (10, 122),
++        (14, 108),
++        (18, w),
++        (22, (-(h as i32)) as u32),
++        (26, 0x00200001),
++        (30, 3),
++        (34, bytes.len() as u32),
++        (54, 0xff0000),
++        (58, 0xff00),
++        (62, 0xff),
++        (66, 0xff000000),
++        (70, 0x73524742),
++    ] {
++        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
++    }
++    out.extend_from_slice(bytes);
++    if !bgra {
++        for p in out[122..].chunks_exact_mut(4) {
++            p.swap(0, 2);
++        }
++    }
++    Some(out)
++}
++
++fn dump(kind: &'static str, pipe: u32, hash: u64, w: u32, h: u32, bytes: &[u8], bgra: bool) {
++    use std::{fs, io::Write, path::PathBuf, sync::OnceLock};
++    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
++    let Some(dir) = DIR.get_or_init(|| {
++        std::env::var_os("MAGO_TSS53_DUMP_DIR")
++            .filter(|p| !p.is_empty())
++            .map(PathBuf::from)
++    }) else {
++        return;
++    };
++    static SEEN: Mutex<Vec<(&str, u32, u64, u32, u32)>> = Mutex::new(Vec::new());
++    let key = (kind, pipe, hash, w, h);
++    {
++        let Ok(mut seen) = SEEN.lock() else { return };
++        if seen.len() >= 12
++            || seen.contains(&key)
++            || seen
++                .iter()
++                .map(|k| u64::from(k.3) * u64::from(k.4) * 4 + 122)
++                .sum::<u64>()
++                + bytes.len() as u64
++                + 122
++                > 64 * 1024 * 1024
++        {
++            return;
++        }
++        seen.push(key);
++    }
++    let Some(data) = bmp(bytes, w, h, bgra) else {
++        return;
++    };
++    let filename = format!(
++        "tss53-{}-{kind}-p{pipe}-{w}x{h}-{hash:016x}.bmp",
++        std::process::id()
++    );
++    let result = fs::create_dir_all(dir)
++        .and_then(|_| fs::File::create_new(dir.join(&filename)))
++        .and_then(|mut file| file.write_all(&data));
++    off(format!(
++        "tss53_dump kind={kind} pipe={pipe} file={filename} result={}",
++        if result.is_ok() { "saved" } else { "failed" }
++    ));
++}
++
++pub(super) fn pixels(
++    kind: &'static str,
++    pipe: u32,
++    tag: &str,
++    w: u32,
++    h: u32,
++    bytes: &[u8],
++    bgra: bool,
++) {
++    let Some(s) = inspect(bytes, w, h, bgra) else {
++        off(format!("tss53_pixels kind={kind} pipe={pipe} {tag} width={w} height={h} bytes={} result=unsupported_span",bytes.len()));
++        return;
++    };
++    let bins = |i: usize| {
++        s.hist[i]
++            .iter()
++            .map(u32::to_string)
++            .collect::<Vec<_>>()
++            .join(",")
++    };
++    off(format!("tss53_pixels kind={kind} pipe={pipe} {tag} width={w} height={h} result=ok rgba_hash={:016x} rgb_nz={} rgb_box={} alpha_nz={} alpha_box={} opaque={} rgb_with_alpha={} hist16_r={} hist16_g={} hist16_b={} hist16_a={}",
++    s.hash,s.rgb.pixels,s.rgb.rect(),s.alpha.pixels,s.alpha.rect(),s.opaque,s.visible,bins(0),bins(1),bins(2),bins(3)));
++    if kind != "present" {
++        dump(kind, pipe, s.hash, w, h, bytes, bgra);
++    }
++}
++
++// A property payload is at least eight bytes. No observed ABI establishes
++// the order of the fields. Report complete little-endian words and possible
++// length fields, never index a payload using a guest-supplied count.
++fn property_shape(payload: &[u8]) -> String {
++    let n = payload.len() / 4;
++    let words: Vec<_> = payload
++        .chunks_exact(4)
++        .take(16)
++        .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
++        .collect();
++    let shape = if payload.len() < 8 {
++        "short"
++    } else if payload.len() % 4 != 0 {
++        "unaligned"
++    } else {
++        "aligned"
++    };
++    let counts: Vec<_> = words
++        .iter()
++        .enumerate()
++        .take(4)
++        .filter_map(|(i, &word)| (shape == "aligned" && word as usize == n - i - 1).then_some(i))
++        .collect();
++    format!("shape={shape} bytes={} words={n} first_le={words:08x?} truncated={} possible_tail_counts={counts:?} payload_hash={:016x}", payload.len(), n > words.len(), fingerprint(payload))
++}
++
++pub(super) fn packet(
++    state: &DeviceState,
++    ch: u32,
++    opcode: u16,
++    payload: &[u8],
++    waits: usize,
++    stamp: u32,
++) {
++    use crate::model::*;
++    if !enabled() || ch == 0 {
++        return;
++    }
++    if opcode == CHILD_OP_DISPLAY_SET_PROPERTIES {
++        let n = PROPERTIES.fetch_add(1, Relaxed) + 1;
++        if n <= 32 || n.is_power_of_two() {
++            off(format!("tss53_property occurrence={n} opcode=0xa name=CmdDisplaySetProperties ch={ch} waits={waits} stamp={stamp:#x} presents={} draws={} prior_mid={} epoch={} {}",
++                PRESENTS.load(Relaxed), DRAWS.load(Relaxed), state.present.present_mapping, state.present.present_epoch, property_shape(payload)));
++        }
++    } else {
++        static COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
++        if opcode == CHILD_OP_EXEC_INDIRECT2 {
++            EXEC.fetch_add(1, Relaxed);
++        }
++        if matches!(opcode, CHILD_OP_CURSOR_GLYPH | CHILD_OP_CURSOR_SHOW) {
++            CURSOR.fetch_add(1, Relaxed);
++        }
++        if let Some(counter) = COUNTS.get(opcode as usize) {
++            let n = counter.fetch_add(1, Relaxed) + 1;
++            if selected(n) {
++                off(format!("tss53_packet ch={ch} opcode={opcode:#x} occurrence={n} bytes={} waits={waits} stamp={stamp:#x} presents={}", payload.len(), PRESENTS.load(Relaxed)));
++            }
++        }
++    }
++}
++
++pub(super) fn refusal(ch: u32, opcode: u16, stamp: u32, reason: &str) {
++    if !enabled() {
++        return;
++    }
++    let n = REJECTED.fetch_add(1, Relaxed) + 1;
++    if n <= 32
++        || n.is_power_of_two()
++        || (ch != 0
++            && opcode == crate::model::CHILD_OP_DISPLAY_SET_PROPERTIES
++            && PROPERTIES.load(Relaxed) <= 32)
++    {
++        off(format!("tss53_rejected occurrence={n} ch={ch} opcode={opcode:#x} stamp={stamp:#x} refusal={reason} applied=false completion=out_of_band"));
++    }
++}
++
++pub(super) fn transaction(
++    state: &DeviceState,
++    ch: u32,
++    opcode: u16,
++    pipe: u32,
++    mid: u32,
++    task: Option<u32>,
++    tail: &[u8],
++) {
++    if !enabled() {
++        return;
++    }
++    let n = PRESENTS.fetch_add(1, Relaxed) + 1;
++    static LAST: Mutex<Option<(u16, usize, usize, usize, u64)>> = Mutex::new(None);
++    let shape = (
++        opcode,
++        state.mappings.len(),
++        state.tasks.live_ids().count(),
++        tail.len(),
++        PROPERTIES.load(Relaxed),
++    );
++    let changed = LAST
++        .lock()
++        .is_ok_and(|mut prev| prev.replace(shape) != Some(shape));
++    if !changed && !selected(n) && n > 16 {
++        return;
++    }
++    let surfaces: Vec<_> = state
++        .mappings
++        .iter()
++        .take(12)
++        .map(|(id, m)| {
++            format!(
++                "{id}:{}x{}:{:#x}:mapped{}:gen{}:content{}:epoch{}",
++                m.width,
++                m.height,
++                m.format,
++                m.mapped as u8,
++                m.map_generation,
++                m.content_generation,
++                m.surface_content_epoch
++            )
++        })
++        .collect();
++    let tasks: Vec<_> = state.tasks.live_ids().take(12).collect();
++    let c = &state.cursor;
++    off(format!("tss53_compositor seq={n} ch={ch} opcode={opcode:#x} display={pipe} mid={mid} task={task:?} prior_mid={} epoch={} exec_packets={} attempted_draws={} rejected={} properties={} cursor_packets={} cursor_show={} glyph_ready={} glyph={}x{} tasks={} task_ids={tasks:?} mappings={} surfaces={} objects={} bindings={} tail_bytes={} tail_hash={:016x}",
++        state.present.present_mapping, state.present.present_epoch, EXEC.load(Relaxed), DRAWS.load(Relaxed), REJECTED.load(Relaxed), shape.4, CURSOR.load(Relaxed), c.show, c.glyph_ready, c.width, c.height, shape.2, shape.1, surfaces.join(","), state.objects.len(), state.texture_to_mapping.len(), tail.len(), fingerprint(tail)));
++}
++
++pub(super) fn present(state: &DeviceState, mid: u32, w: u32, h: u32) {
++    if !enabled() {
++        return;
++    }
++    let seq = PRESENTS.load(Relaxed);
++    if seq > 0 && (seq <= 16 || selected(seq)) {
++        pixels(
++            "present",
++            0,
++            &format!(
++                "seq={seq} mid={mid} epoch={} last_draw={}",
++                state.present.present_epoch,
++                DRAWS.load(Relaxed)
++            ),
++            w,
++            h,
++            &state.present.frame_bgra,
++            true,
++        );
++    }
++}
++
++#[cfg(feature = "backend-vulkan")]
++pub(super) mod vk {
++    use super::*;
++    use crate::{backend::vulkan::engine, runtime::draw::DrawEncodeRequest};
++    use std::collections::BTreeMap;
++
++    #[derive(Default)]
++    struct Schedule {
++        counts: BTreeMap<(u32, u32, u32), u64>,
++        taken: u32,
++    }
++
++    impl Schedule {
++        fn next(&mut self, key: (u32, u32, u32)) -> Option<u64> {
++            if self.taken >= 128 || (self.counts.len() >= 64 && !self.counts.contains_key(&key)) {
++                return None;
++            }
++            let n = self.counts.entry(key).or_default();
++            *n += 1;
++            if !selected(*n) {
++                return None;
++            }
++            self.taken += 1;
++            Some(*n)
++        }
++    }
++
++    pub(crate) fn begin(state: &DeviceState, req: &DrawEncodeRequest) -> Option<u64> {
++        if !enabled() {
++            return None;
++        }
++        static SCHEDULE: Mutex<Schedule> = Mutex::new(Schedule {
++            counts: BTreeMap::new(),
++            taken: 0,
++        });
++        let id = DRAWS.fetch_add(1, Relaxed) + 1;
++        let mid = req.colors.first().map_or(0, |c| c.mapping_id);
++        let n = SCHEDULE
++            .lock()
++            .ok()?
++            .next((req.task_id, req.pipeline_ref, mid))?;
++        let targets: Vec<_> = req
++            .colors
++            .iter()
++            .take(8)
++            .map(|c| {
++                (
++                    c.slot,
++                    c.texture_ref,
++                    c.mapping_id,
++                    c.width,
++                    c.height,
++                    c.format,
++                    c.load_action,
++                    c.store_action,
++                )
++            })
++            .collect();
++        let textures: Vec<_> = req
++            .fragment_textures
++            .iter()
++            .filter(|t| t.texture_ref != 0)
++            .take(16)
++            .map(|t| {
++                (
++                    t.index,
++                    t.texture_ref,
++                    state
++                        .texture_to_mapping
++                        .get(&(req.task_id, t.texture_ref))
++                        .copied(),
++                )
++            })
++            .collect();
++        off(format!("tss53_draw draw={id} occurrence={n} after_present={} task={} pipe={} mid={mid} continuing={} more={} vertices={} instances={} indexed={} targets={targets:?} fragment_bindings={textures:?} viewport={:?} scissor={:?}",
++            PRESENTS.load(Relaxed), req.task_id, req.pipeline_ref, req.continues_render_pass, req.render_pass_continues, req.vertex_count, req.instance_count, req.indexed.is_some(), req.viewports.first(), req.scissors.first()));
++        Some(id)
++    }
++
++    pub(crate) fn resident(
++        kind: &'static str,
++        pipe: u32,
++        tag: &str,
++        identity: &engine::TargetIdentity,
++    ) {
++        let (w, h) = (identity.width(), identity.height());
++        if span(w, h).is_none() {
++            off(format!("tss53_pixels kind={kind} pipe={pipe} {tag} result=unsupported_extent width={w} height={h}"));
++            return;
++        }
++        // The normal read boundary submits pending work, tracks the layout
++        // transition and narrows wide targets. Never use potentially stale guest
++        // pages or install the diagnostic copy as a seed for the following draw.
++        match engine::read_target(identity) {
++            Ok(rb) => match rb.into_bgra8() {
++                Some(bytes) => pixels(kind, pipe, tag, w, h, &bytes, true),
++                None => off(format!(
++                    "tss53_pixels kind={kind} pipe={pipe} {tag} result=unsupported_texel"
++                )),
++            },
++            Err(err) => off(format!(
++                "tss53_pixels kind={kind} pipe={pipe} {tag} result=read_failed error={}",
++                crate::observe::Decline::slug(&err)
++            )),
++        }
++    }
++
++    #[test]
++    fn schedule_is_independent_of_pipeline_numbers_and_bounded() {
++        let mut s = Schedule::default();
++        for n in 1..=12 {
++            assert_eq!(s.next((1, 17, 2)).is_some(), selected(n));
++        }
++        assert_eq!(s.next((1, 17, 4)), Some(1));
++        assert_eq!(s.next((1, 25, 2)), Some(1));
++        for n in 1..=200 {
++            for i in 0..100 {
++                s.next((1, i, n % 2));
++            }
++        }
++        assert_eq!(s.taken, 128);
++        assert!(s.counts.len() <= 64);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn sparse_glyph_outside_the_old_probe_is_visible() {
++        let mut rgba = vec![0u8; 512 * 512 * 4];
++        let i = (19 * 512 + 23) * 4;
++        rgba[i..i + 4].copy_from_slice(&[0, 255, 1, 128]);
++        rgba[3] = 255;
++        assert!(rgba.iter().step_by(8192).all(|&b| b == 0));
++        let s = inspect(&rgba, 512, 512, false).unwrap();
++        assert_eq!(s.rgb.bounds, Some([23, 19, 23, 19]));
++        assert_eq!(s.alpha.bounds, Some([0, 0, 23, 19]));
++        assert_eq!(
++            (s.rgb.pixels, s.alpha.pixels, s.visible, s.opaque),
++            (1, 2, 1, 1)
++        );
++        assert_eq!(s.hist[1][15], 1);
++        assert_eq!(s.hist[3][8], 1);
++        for bins in s.hist {
++            assert_eq!(bins.iter().sum::<u32>(), 512 * 512);
++        }
++    }
++    #[test]
++    fn hash_and_bitmap_honor_channel_order_and_alpha() {
++        let a = [10, 20, 30, 40, 0, 0, 0, 255];
++        let b = [30, 20, 10, 40, 0, 0, 0, 255];
++        let ab = inspect(&a, 1, 2, false).unwrap();
++        assert_eq!(ab.hash, inspect(&b, 1, 2, true).unwrap().hash);
++        assert_ne!(ab.hash, inspect(&a, 1, 2, true).unwrap().hash);
++        let file = bmp(&a, 1, 2, false).unwrap();
++        assert_eq!(file, bmp(&b, 1, 2, true).unwrap());
++        assert_eq!(&file[122..], &b);
++        assert_eq!(&file[22..26], &(-2i32).to_le_bytes());
++        assert!(inspect(&a, 0, 0, true).is_none());
++        assert!(bmp(&a, u32::MAX, u32::MAX, true).is_none());
++        assert!(inspect(&a, 1, 1, false).is_none());
++    }
++    #[test]
++    fn properties_are_measured_without_trusting_counts() {
++        for n in 0..8 {
++            assert!(property_shape(&[0xff; 8][..n]).contains("shape=short"));
++        }
++        assert!(property_shape(&[0; 9]).contains("shape=unaligned"));
++        let p = property_shape(&[0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0x33, 0, 0, 0]);
++        assert!(p.contains("possible_tail_counts=[1]"));
++        assert!(p.contains("00000033"));
++        assert!(property_shape(&[255; 512]).contains("truncated=true"));
++    }
 +}
 --- /dev/null
 +++ b/crates/reims-vgpu/src/runtime/mapper/compact.rs
@@ -2177,12 +2825,13 @@
          _ => {}
 --- a/crates/reims-vgpu/src/runtime/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/mod.rs
-@@ -36,6 +36,8 @@
+@@ -36,6 +36,9 @@
  #[allow(clippy::result_large_err, clippy::large_enum_variant)]
  pub mod compute_session;
  pub mod decode;
 +/// ARM64 capture diagnostics.
 +pub mod capture_trace;
++pub(crate) mod frame_trace;
  pub mod drain;
  /// The always-on log sink every decline and census writes to
  /// (`/tmp/reims-vgpu-fail.log`); `line()` is the `REIMS_VGPU_DRAW_LOG=1`-gated tier.

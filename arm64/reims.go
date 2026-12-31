@@ -24,7 +24,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss52-reims-pvg-fail.log"
+	return "tss53-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -57,6 +57,42 @@ func reimsEvent(line string) string {
 	line = strings.TrimPrefix(line, "OFF ")
 
 	switch {
+	case strings.HasPrefix(line, "tss53_pixels "):
+		kinds := []string{"texture", "draw", "present"}
+
+		for _, kind := range kinds {
+			if !strings.Contains(line+" ", " kind="+kind+" ") {
+				continue
+			}
+
+			if !strings.Contains(line+" ", " result=ok ") {
+				return kind + "_probe_unavailable"
+			}
+
+			if strings.Contains(line+" ", " rgb_nz=0 ") {
+				return kind + "_probe_black"
+			}
+
+			return kind + "_probe_content"
+		}
+
+		return "pixel_probe_unknown"
+	case strings.HasPrefix(line, "tss53_property "):
+		shapes := []string{"short", "unaligned", "aligned"}
+
+		for _, shape := range shapes {
+			if strings.Contains(line+" ", " shape="+shape+" ") {
+				return "display_property_" + shape
+			}
+		}
+
+		return "display_property_unknown"
+	case strings.HasPrefix(line, "tss53_dump "):
+		if strings.Contains(line+" ", " result=saved ") {
+			return "pixel_dump_saved"
+		}
+
+		return "pixel_dump_failed"
 	case strings.HasPrefix(line, "tss52_plan "):
 		switch {
 		case !strings.Contains(line+" ", " result=validated "):
@@ -168,7 +204,8 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "tss52_start", "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
+	case "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
+		"tss52_start", "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
 		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
 		"exec_cmdbuf", "metal_draw", "multi_draw_chain_break", "shader_resource_declared_unbound",
