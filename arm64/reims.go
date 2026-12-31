@@ -8,14 +8,57 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
+
+// These are renderer observations. A graphics task is not a guest PID,
+// and equal pixel counts alone cannot identify the contents of a frame.
+type displayActivity struct {
+	presented            bool
+	tasks, maps, samples int
+	low, high            uint64
+}
 
 // WorkerSHA is set by the linker only for a split ARM64 diagnostic build.
 // Standard builds keep using the native engine linked into the supervisor.
 var WorkerSHA string
 
 var reimsFile = reimsLogName(WorkerSHA)
+
+func (d *displayActivity) observe(event, line string) {
+	switch event {
+	case "task_define", "task_redefine":
+		if d.presented {
+			d.tasks++
+		}
+	case "surface_map":
+		if d.presented {
+			d.maps++
+		}
+	case "present_content", "present_black":
+		d.presented = true
+
+		_, rest, ok := strings.Cut(line, " rgb_nz=")
+		if !ok {
+			return
+		}
+
+		raw, _, _ := strings.Cut(rest, " ")
+
+		count, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return
+		}
+
+		if d.samples == 0 || count < d.low {
+			d.low = count
+		}
+
+		d.high = max(d.high, count)
+		d.samples++
+	}
+}
 
 // The optional split worker still writes its own TSS49 file. An embedded
 // engine writes the filename configured by native/reims-pvg.patch.
@@ -24,7 +67,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss54-reims-pvg-fail.log"
+	return "tss55-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -313,6 +356,8 @@ func summarizeReims(dir string) string {
 }
 
 func reimsReport(reader io.Reader) string {
+	var activity displayActivity
+
 	counts := make(map[string]int)
 	lines := 0
 	scanner := bufio.NewScanner(reader)
@@ -324,6 +369,8 @@ func reimsReport(reader io.Reader) string {
 		line := scanner.Text()
 
 		event := reimsEvent(line)
+		activity.observe(event, line)
+
 		if event != "" {
 			counts["event="+event]++
 		}
@@ -334,6 +381,11 @@ func reimsReport(reader io.Reader) string {
 	var output strings.Builder
 
 	fmt.Fprintf(&output, "VMApple | Reims records=%d read_error=%t\n", lines, scanner.Err() != nil)
+
+	if activity.presented {
+		fmt.Fprintf(&output, "VMApple | TSS55 display tasks_after_first=%d maps_after_first=%d pixel_counts=%d min_nonblack=%d max_nonblack=%d\n", activity.tasks, activity.maps, activity.samples, activity.low, activity.high)
+	}
+
 	keys := make([]string, 0, len(counts))
 
 	for key := range counts {

@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss54-reims-pvg-fail.log" {
+	if name != "tss55-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -298,4 +298,75 @@ func TestStartupCheckpoints(t *testing.T) {
 	check("launch_error")
 	b.windowSpaces = 1
 	check("entry_observed")
+}
+
+func TestRecoveryIPCAndNetworkReport(t *testing.T) {
+	var b bootEvidence
+
+	rows := []string{
+		"TSS55 net_services calls=6 sockets=3 ioctls=1 errors=0",
+		"TSS55 IPC reads=11 writes=5 unix_connects=2 errors=0 pending=2 pending_reads=1 unix_reads=1 oldest=45000",
+		"TSS55 sessions daemon=1 ui=0 activation=0 policy=0 network=1 display=1 unknown=20 rotated=9",
+		"TSS55 lifecycle calls=51 returns=49 mach=3 wait_results=1 nonzero=1 missed=0 at=9000",
+		"TSS55 NIC ready=1 rx_enabled=1 tx_enabled=1 mac_reads=2 link_reads=1 rx_kicks=1 tx_kicks=0 tx_chains=0",
+		"TSS55 rings readable=3 rx_pending=256 tx_pending=1 faults=0 resets=1 early_kicks=0",
+	}
+
+	for _, row := range rows {
+		b.observe([]byte("VMApple | " + row + " PRIVATE"))
+	}
+
+	b.observe([]byte("VMApple | tss55_ipc phase=begin seq=1 fd=PRIVATE"))
+	b.observe([]byte("VMApple | TSS55 IPC reads=2 writes=PRIVATE"))
+
+	var out strings.Builder
+
+	b.diagnostics.report(&out)
+
+	for _, row := range rows {
+		if !strings.Contains(out.String(), row+"\n") || strings.Contains(out.String(), "PRIVATE") {
+			t.Fatal(row, out.String())
+		}
+	}
+
+	check := func(stage string) {
+		t.Helper()
+		out.Reset()
+		b.checkpoints(&out)
+
+		if !strings.Contains(out.String(), "stage="+stage+" ") {
+			t.Fatal(stage, out.String())
+		}
+	}
+
+	check("daemon_seen_unpaired_unix_read")
+	check("tx_posted_no_kick")
+	b.observe([]byte("VMApple | " + strings.Replace(rows[5], "tx_pending=1", "tx_pending=0", 1)))
+	check("rx_posted_no_tx")
+	b.observe([]byte("VMApple | " + strings.Replace(rows[5], "readable=3", "readable=1", 1)))
+	check("indices_unavailable")
+	b.observe([]byte("VMApple | " + strings.Replace(rows[2], "ui=0", "ui=1", 1)))
+	check("ui_entry")
+	b.observe([]byte("VMApple | boot attempt=2"))
+	out.Reset()
+	b.checkpoints(&out)
+
+	if out.Len() != 0 {
+		t.Fatal(out.String())
+	}
+}
+
+func TestPostPresentActivity(t *testing.T) {
+	input := `OFF tss54_task event=define task=PRIVATE
+OFF present_content mid=PRIVATE rgb_nz=271
+OFF tss54_surface event=map
+OFF tss54_task event=define
+OFF present_content rgb_nz=PRIVATE
+OFF present_content rgb_nz=14532
+`
+
+	got := reimsReport(strings.NewReader(input))
+	if !strings.Contains(got, "tasks_after_first=1 maps_after_first=1 pixel_counts=2 min_nonblack=271 max_nonblack=14532") || strings.Contains(got, "PRIVATE") {
+		t.Fatal(got)
+	}
 }

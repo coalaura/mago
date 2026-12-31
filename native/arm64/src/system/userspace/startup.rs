@@ -40,6 +40,15 @@ pub(super) fn recovery(name: &str) -> bool {
             | "ActivationUI"
             | "Activate Mac"
             | "Mac Activation"
+            | "Language Chooser"
+            | "LanguageChooser"
+            | "RecoveryOSUIAgent"
+            | "RecoveryOSLoginSession"
+            | "Recovery Utilities"
+            | "Mac OS X Utilities"
+            | "OSInstallerAssistant"
+            | "InstallAssistant_plain"
+            | "Installer Progress"
     )
 }
 pub(super) fn watched(name: &str) -> bool {
@@ -147,6 +156,18 @@ pub(super) struct Startup {
 }
 
 impl Startup {
+    pub(super) fn sequence(&self) -> u64 {
+        self.seq
+    }
+
+    pub(super) fn retire(&mut self, space: AddressSpace) {
+        self.launches.retain(|_, a| a.space != space.id);
+        self.window_requests.remove(&space.id);
+        if let Some(pid) = space.pid {
+            self.hints.remove(&pid);
+        }
+    }
+
     pub(super) fn launch(
         &mut self,
         space: AddressSpace,
@@ -156,9 +177,8 @@ impl Startup {
         ram: &GuestMemory,
         mmu: &Mmu,
     ) {
-        if !service(name) && name != "xpcproxy" {
-            return;
-        }
+        // Number every direct exec/spawn so opaque job IDs and returns
+        // stay paired even for images outside the known-name table.
         self.seq += 1;
         let spawn = selector == SYS_POSIX_SPAWN;
         let replace = if spawn {
@@ -340,7 +360,7 @@ impl Startup {
             if err != 0 {
                 self.ws_errors += u64::from(a.target == "WindowServer");
                 self.recovery_errors += u64::from(recovery(a.target));
-                self.service_errors += 1;
+                self.service_errors += u64::from(service(a.target) || a.target == "xpcproxy");
             }
             if a.seq <= 512 || a.seq.is_power_of_two() {
                 eprintln!(
@@ -455,7 +475,7 @@ impl Startup {
     }
 
     pub(super) fn finish(&self) {
-        for a in self.launches.values().filter(|a| watched(a.target)) {
+        for a in self.launches.values() {
             eprintln!(
                 "VMApple | tss54_unpaired seq={} target={} space={} pid_hint={} stack_checks={}",
                 a.seq,

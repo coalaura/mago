@@ -1,6 +1,7 @@
 //! Bounded userspace diagnostics for verbose disk boots.
 
 mod images;
+mod session;
 mod startup;
 
 use super::{Access, DIT, EL_MASK, Frame, Mmu, PAGE, SSBS};
@@ -124,6 +125,115 @@ const KNOWN_IMAGES: &[&str] = &[
     "macOS Installer",
     "OSInstallerLoginSession",
     "OSInstallerProgress",
+    "RecoveryOSAssistantService",
+    "RecoveryOSInstallerService",
+    "Recovery Assistant.app",
+    "OSInstallerAssistant",
+    "InstallAssistant_plain",
+    "Installer Progress",
+    "Recovery Utilities",
+    "Utilities",
+    "Language Chooser",
+    "LanguageChooser",
+    "Mac OS X Utilities",
+    "RecoveryOSLoginSession",
+    "RecoveryOSUIAgent",
+    "MacBuddy",
+    "loginwindowUI",
+    "SecurityAgent",
+    "WindowManager",
+    "displaypolicyd",
+    "coreauthd",
+    "launchctl",
+    "rapportd",
+    "launchservicesd_xpc",
+    "security_agent",
+    "LaunchServices",
+    "launchservicesd_helper",
+    "logd_helper",
+    "osanalyticshelper",
+    "powerexperienced",
+    "diskmanagementd_helper",
+    "syspolicyd",
+    "personalizationd",
+    "mobileassetd",
+    "systemstats",
+    "networksetup",
+    "ipconfig",
+    "netbiosd",
+    "neagent",
+    "socketfilterfw",
+    "networkquality",
+    "diskutil",
+    "mount",
+    "mount_apfs",
+    "apfs.util",
+    "fsck_apfs",
+    "fsck_hfs",
+    "automountd",
+    "diskarbitrationd_helper",
+    "storagekitd",
+    "installd_helper",
+    "tccd",
+    "sandboxd",
+    "CoreServicesShell",
+    "launchd_sim",
+    "lsregister",
+    "fileproviderd",
+    "usermanagerd",
+    "authd",
+    "accountsd",
+    "system_installd",
+    "lsd_helper",
+    "osinstallerd",
+    "OSInstallHelper",
+    "asr",
+    "cryptexd",
+    "UserEventAgent",
+    "locationd",
+    "notifyutil",
+    "sysctl",
+    "ioreg",
+    "sh",
+    "bash",
+    "zsh",
+    "plutil",
+    "defaults",
+    "scutil",
+    "ifconfig",
+    "nvram",
+    "csrutil",
+    "recoverytool",
+    "BootPolicy",
+    "bootability",
+    "OSPersonalization",
+    "XProtectService",
+    "CFNetworkAgent",
+    "containermanagerd_system",
+    "CoreLocationAgent",
+    "launchd_helper",
+    "apfs_boot_util",
+    "kextd",
+    "fseventsd",
+    "analyticsd",
+    "security",
+    "smd",
+    "taskgated",
+    "amfid",
+    "coreduetd",
+    "revisiond",
+    "sysdiagnosed",
+    "log",
+    "thermalmonitord",
+    "systemsoundserverd",
+    "coreaudiod",
+    "WindowServerHelper",
+    "diskimagesiod",
+    "diskimages-helper",
+    "backupd",
+    "hdiutil",
+    "fontd",
+    "fontworker",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -212,6 +322,7 @@ impl std::fmt::Display for Detail {
 #[derive(Default)]
 pub(super) struct UserspaceTrace {
     startup: startup::Startup,
+    session: session::Session,
     roots: BTreeMap<u64, AddressSpace>,
     root_order: VecDeque<u64>,
     spaces_seen: u64,
@@ -267,8 +378,11 @@ impl UserspaceTrace {
     // a PID. Keep old IDs in history even after evicting their table pages.
     pub fn enter(&mut self, ram: &GuestMemory, mmu: &Mmu, frame: &Frame, instructions: u64) {
         self.startup.clock(instructions);
+        self.session.clock(instructions);
         let root = mmu.ttbr[0] & 0x0000_ffff_ffff_fffe;
-        if self.current_root != Some(root) {
+        let switched = self.current_root != Some(root);
+        let cached = switched && self.roots.contains_key(&root);
+        if switched {
             self.current_root = Some(root);
             self.current_space = match self.roots.get(&root) {
                 Some(&space) => space,
@@ -279,13 +393,21 @@ impl UserspaceTrace {
         // A successful SETEXEC can reuse the proxy's page-table root.
         // Require an exact executable_path match on a new stack before
         // retiring its old label, pending calls and thread correlation.
-        if self.startup.replacing(self.current_space, frame, ram, mmu) {
+        if self.startup.replacing(self.current_space, frame, ram, mmu)
+            || cached
+                && self
+                    .session
+                    .different_image(self.current_space, frame, ram, mmu)
+        {
+            self.session.retire(self.current_space, "image_changed");
+            self.startup.retire(self.current_space);
             let id = self.current_space.id;
             self.pending.retain(|p| p.trap.space.id != id);
             self.root_order.retain(|&r| r != root);
             self.roots.remove(&root);
             self.current_space = self.new_space(root, ram, mmu, frame, instructions);
         }
+        self.session.returned(self.current_space, frame, ram, mmu);
         self.startup.returned(self.current_space, frame, ram, mmu);
         if !self.pending.is_empty() {
             self.observe_return(frame, ram, mmu);
@@ -424,6 +546,8 @@ impl UserspaceTrace {
         }
 
         let selector = frame.x[16] as i32;
+        self.session
+            .call(self.current_space, frame, ram, live, selector);
         self.startup.svc(self.current_space, selector, frame);
         if matches!(
             selector,
@@ -463,7 +587,7 @@ impl UserspaceTrace {
                 &mut self.priority_lines
             }
             _ if silent => &mut self.lifecycle_lines,
-            SYS_GETPID if self.current_space.pid.is_none() => &mut self.pid_lines,
+            SYS_GETPID => &mut self.pid_lines,
             SYS_EXIT => {
                 self.exits += 1;
                 let status = frame.x[0] as u8;
@@ -510,6 +634,15 @@ impl UserspaceTrace {
                 let hint = target_hint(ram, &diagnostic_mmu(live), path).unwrap_or("unknown");
                 self.startup
                     .launch(self.current_space, selector, hint, frame, ram, live);
+                self.session.request(
+                    self.current_space,
+                    frame,
+                    ram,
+                    live,
+                    hint,
+                    path,
+                    self.startup.sequence(),
+                );
                 if hint == "WindowServer" {
                     self.window_exec += 1;
                 }
@@ -585,6 +718,7 @@ impl UserspaceTrace {
 
     pub fn progress(&self, frame: &Frame) {
         if !self.roots.is_empty() {
+            self.session.report(false);
             eprintln!(
                 "VMApple | EL0 tracked_spaces={} seen={} last_space={} startup_hint={} SVC80={} DIT_imm_writes={} SB={} exit_requests={} abort_requests={} inet_socket_requests={} connect_requests={} inet_connects={} unix_connects={} connect_ok={} connect_errors={} spawn_requests={} nonzero_exit_requests={}",
                 self.roots.len(),
@@ -611,6 +745,7 @@ impl UserspaceTrace {
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
         self.startup.finish();
+        self.session.report(true);
         eprintln!(
             "VMApple | provisioning calls activation443={} errors={} policy443={} errors={}",
             self.provision_calls[0],
@@ -688,7 +823,11 @@ impl UserspaceTrace {
         if self.roots.len() == MAX_ROOTS
             && let Some(evicted_root) = self.root_order.pop_front()
         {
-            self.roots.remove(&evicted_root);
+            if let Some(old) = self.roots.remove(&evicted_root) {
+                self.session.retire(old, "evicted");
+                self.startup.retire(old);
+                self.pending.retain(|p| p.trap.space.id != old.id);
+            }
         }
 
         self.spaces_seen += 1;
@@ -697,6 +836,7 @@ impl UserspaceTrace {
             pid: None,
             startup_image: startup_image_hint(ram, mmu, frame.x[31]),
         };
+        self.session.entry(space, frame, ram, mmu);
         self.startup.entry(space);
         if space.startup_hint() == "xpcproxy" && window_proxy(ram, mmu, frame.x[31]) {
             self.window_proxies += 1;
@@ -808,6 +948,25 @@ impl UserspaceTrace {
 
         if trap.selector == SYS_GETPID && errno == 0 && (1..=99999).contains(&frame.x[0]) {
             let pid = frame.x[0] as u32;
+            let previous = self.current_space.pid;
+            if let Some(old) = previous
+                && old != pid
+            {
+                // A fresh getpid contradicts the cached identity. The old
+                // image and its descriptor table cannot belong to this PID.
+                self.session.retire(self.current_space, "pid_changed");
+                self.startup.retire(self.current_space);
+                self.pending.retain(|p| p.trap.space.id != trap.space.id);
+                self.spaces_seen += 1;
+                self.current_space = AddressSpace {
+                    id: self.spaces_seen,
+                    ..Default::default()
+                };
+                eprintln!(
+                    "VMApple | tss55_pid_change old_space={} old_pid={old} space={} pid={pid}",
+                    trap.space.id, self.spaces_seen
+                );
+            }
             self.window_pids.remove(&pid);
             if self.current_space.startup_hint() == "WindowServer"
                 && self.window_pids.len() < MAX_ROOTS
@@ -815,7 +974,9 @@ impl UserspaceTrace {
                 self.window_pids.insert(pid);
             }
             self.current_space.pid = Some(pid);
-            self.startup.pid(self.current_space, pid);
+            if previous != Some(pid) {
+                self.startup.pid(self.current_space, pid);
+            }
             if let Some(space) = self.current_root.and_then(|root| self.roots.get_mut(&root)) {
                 *space = self.current_space;
             }
@@ -1122,6 +1283,15 @@ fn target_hint(ram: &GuestMemory, mmu: &Mmu, address: u64) -> Option<&'static st
 // XNU's dynamic executable stack starts with the Mach header pointer, argc,
 // argv[], envp[], then apple[]. Look for executable_path in apple[].
 fn startup_image_hint(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<&'static str> {
+    let path = startup_path(ram, live, sp)?;
+    let name = path.rsplit(|&byte| byte == b'/').next()?;
+    KNOWN_IMAGES
+        .iter()
+        .copied()
+        .find(|image| image.as_bytes() == name)
+}
+
+fn startup_path(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<Vec<u8>> {
     let mmu = diagnostic_mmu(live);
     let slot = |index: u64| {
         let mut bytes = [0; 8];
@@ -1159,10 +1329,7 @@ fn startup_image_hint(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<&'static
             let Some(path) = bytes[..end].strip_prefix(b"executable_path=/") else {
                 continue;
             };
-            let name = path.rsplit(|&byte| byte == b'/').next()?;
-            // Only allowlisted names can reach the log.
-            let image = KNOWN_IMAGES.iter().find(|known| known.as_bytes() == name);
-            return image.copied();
+            return (!path.is_empty()).then(|| path.to_vec());
         }
         return None;
     }

@@ -16,7 +16,7 @@
      return FAIL_PATH.get_or_init(|| test_path("fail"));
      #[cfg(not(any(test, feature = "testing")))]
 -    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
-+    FAIL_PATH.get_or_init(|| "tss54-reims-pvg-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss55-reims-pvg-fail.log".to_string())
  }
 
  pub fn draw_log_path() -> &'static str {
@@ -24,7 +24,7 @@
      return DRAW_PATH.get_or_init(|| test_path("draw"));
      #[cfg(not(any(test, feature = "testing")))]
 -    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
-+    DRAW_PATH.get_or_init(|| "tss54-reims-pvg-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss55-reims-pvg-draw.log".to_string())
  }
 
  /// Test-harness support: point the always-on sinks at per-process files so a

@@ -146,6 +146,19 @@ impl Queue {
         }
     }
 
+    // avail.idx and the device cursor, without touching descriptors or flags.
+    pub(super) fn indices(&self, dma: &Dma<'_>) -> Option<(u16, u16)> {
+        if !self.enabled || self.avail % 2 != 0 {
+            return None;
+        }
+        let bytes = dma.fetch(self.avail.checked_add(2)?).ok()?;
+        Some((u16::from_le_bytes(bytes), self.cursor))
+    }
+
+    pub(super) fn consumed(&self) -> u16 {
+        self.cursor
+    }
+
     fn load_chain(&mut self, dma: &Dma<'_>, mut index: u16) -> Result<()> {
         // Synchronous completion lets each queue reuse its descriptor buffers.
         let chain = &mut self.chain;

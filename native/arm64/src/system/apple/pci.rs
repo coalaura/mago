@@ -1,5 +1,7 @@
 //! Modern VirtIO PCI transport on the VMApple root complex. Bus 0 only,
 //! one 64-bit BAR per endpoint, wired INTx, no host PCI access.
+mod net_trace;
+
 use super::{
     IoProfile,
     block::{Disk, Overlay},
@@ -153,6 +155,9 @@ impl Bus {
             }
         }
         let function = &mut self.functions[AUXILIARY_INDEX];
+        if function.net.is_some() && function.ready() {
+            function.sample_net(dma, false);
+        }
         if function.ready()
             && let Some(net) = &mut function.net
             && net.service(
@@ -191,6 +196,7 @@ impl Bus {
         }
         let function = &self.functions[AUXILIARY_INDEX];
         if let Some(net) = &function.net {
+            function.report_transport(net);
             net.report(function.ready());
         }
     }
@@ -339,6 +345,7 @@ struct Function {
     verbose: bool,
     usb: super::usb::Usb,
     net: Option<Net>,
+    trace: net_trace::Trace,
     input: Option<super::input::Input>,
     service_time: [Duration; 2],
 }
@@ -361,6 +368,7 @@ impl Function {
             verbose,
             usb: Default::default(),
             net: None,
+            trace: Default::default(),
             input: None,
             service_time: [Duration::ZERO; 2],
         }
@@ -475,6 +483,9 @@ impl Function {
         }
         if read {
             data.fill(0);
+            if self.net.is_some() {
+                self.net_read(off, data.len());
+            }
             match off {
                 0..56 => {
                     let mut b = [0u8; 56];
@@ -600,6 +611,9 @@ impl Function {
             }
             _ => {}
         }
+        if self.net.is_some() {
+            self.net_write(off, value);
+        }
         if self.ready() && (!driver_was_ready || matches!(off, 0x3000 | 0x3004)) {
             self.service(dma)?;
         }
@@ -612,13 +626,18 @@ impl Function {
             return Ok(());
         }
         if let Some(net) = &mut self.net {
-            self.pending |= net.service(
+            let start = self.queues[1].consumed();
+            let result = net.service(
                 dma,
                 &mut self.queues,
                 true,
                 self.driver_features & NET_GUEST_CSUM != 0,
                 self.driver_features & NET_CSUM != 0,
-            )?;
+            );
+            self.trace.tx_chains += u64::from(self.queues[1].consumed().wrapping_sub(start));
+            self.trace.faults += u64::from(result.is_err());
+            self.sample_net(dma, true);
+            self.pending |= result?;
             return Ok(());
         }
         let mut start = self.verbose.then(Instant::now);

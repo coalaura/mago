@@ -9,6 +9,12 @@ import (
 )
 
 const (
+	netServicesFormat       = "TSS55 net_services calls=%d sockets=%d ioctls=%d errors=%d"
+	ipcFormat               = "TSS55 IPC reads=%d writes=%d unix_connects=%d errors=%d pending=%d pending_reads=%d unix_reads=%d oldest=%d"
+	sessionsFormat          = "TSS55 sessions daemon=%d ui=%d activation=%d policy=%d network=%d display=%d unknown=%d rotated=%d"
+	lifecycleFormat         = "TSS55 lifecycle calls=%d returns=%d mach=%d wait_results=%d nonzero=%d missed=%d at=%d"
+	nicFormat               = "TSS55 NIC ready=%d rx_enabled=%d tx_enabled=%d mac_reads=%d link_reads=%d rx_kicks=%d tx_kicks=%d tx_chains=%d"
+	ringsFormat             = "TSS55 rings readable=%d rx_pending=%d tx_pending=%d faults=%d resets=%d early_kicks=%d"
 	pacingFormat            = "PVG pacing hz=%d ticks=%d doorbells=%d fault_reads=%d firmware=%d early=%d product=%d"
 	copyFormat              = "PVG copy calls=%d unchanged=%d painted=%d failed=%d denied=%d headless=%d width=%d height=%d"
 	stateFormat             = "PVG state online=%t channels=%d mappings=%d epochs=%d boundary=%t retained=%t unpainted=%d held=%d"
@@ -35,6 +41,7 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	nic, rings, ipc, sessions                            [8]uint64
 	online, boundary, retained                           bool
 	proxy, exec, execErrors                              uint64
 	windowRequests, launchErrors, pidMatches, proxyExits uint64
@@ -42,7 +49,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [21]string
+	snapshots                                           [27]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -122,6 +129,54 @@ func (b *bootEvidence) checkpoints(w io.Writer) {
 		fmt.Fprintf(w, "VMApple | PVG startup stage=%s\n", stage)
 	}
 
+	if d.snapshots[25] != "" {
+		var stage string
+
+		switch {
+		case d.nic[0] == 0:
+			stage = "transport_not_ready"
+		case d.nic[1] == 0 || d.nic[2] == 0:
+			stage = "queues_disabled"
+		case d.rings[3] > 0:
+			stage = "queue_service_error"
+		case d.nic[7] > 0:
+			stage = "tx_consumed"
+		case d.snapshots[26] == "" || d.rings[0] != 3:
+			stage = "indices_unavailable"
+		case d.rings[2] > 0 && d.nic[6] == 0:
+			stage = "tx_posted_no_kick"
+		case d.rings[2] > 0:
+			stage = "tx_still_pending"
+		case d.rings[1] == 0:
+			stage = "no_rx_buffers"
+		case d.nic[6] > 0:
+			stage = "tx_kick_no_chain"
+		default:
+			stage = "rx_posted_no_tx"
+		}
+
+		fmt.Fprintf(w, "VMApple | VirtIO network stage=%s (sampled)\n", stage)
+	}
+
+	if d.snapshots[23] != "" {
+		stage := "no_recognized_entry"
+
+		switch {
+		case d.sessions[1] > 0:
+			stage = "ui_entry"
+		case d.sessions[2] > 0:
+			stage = "activation_entry"
+		case d.sessions[0] > 0 && d.ipc[6] > 0:
+			stage = "daemon_seen_unpaired_unix_read"
+		case d.sessions[0] > 0 && d.ipc[5] > 0:
+			stage = "daemon_seen_unpaired_read"
+		case d.sessions[0] > 0:
+			stage = "daemon_entry"
+		}
+
+		fmt.Fprintf(w, "VMApple | Recovery session stage=%s (launch and IPC hints only)\n", stage)
+	}
+
 	if b.windowSummary {
 		stage := "no_entry_observed"
 
@@ -195,6 +250,30 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS55 net_services ")):
+		d.numeric(line, 21, netServicesFormat, 4)
+	case bytes.HasPrefix(line, []byte("TSS55 IPC ")):
+		counters, ok := d.numeric(line, 22, ipcFormat, 8)
+		if ok {
+			d.ipc = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS55 sessions ")):
+		counters, ok := d.numeric(line, 23, sessionsFormat, 8)
+		if ok {
+			d.sessions = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS55 lifecycle ")):
+		d.numeric(line, 24, lifecycleFormat, 7)
+	case bytes.HasPrefix(line, []byte("TSS55 NIC ")):
+		counters, ok := d.numeric(line, 25, nicFormat, 8)
+		if ok {
+			d.nic = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS55 rings ")):
+		counters, ok := d.numeric(line, 26, ringsFormat, 6)
+		if ok {
+			d.rings = counters
+		}
 	case bytes.HasPrefix(line, []byte("TSS54 WindowServer ")):
 		counters, ok := d.numeric(line, 19, windowLaunchFormat, 6)
 		if ok {
