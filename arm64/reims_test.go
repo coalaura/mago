@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss55-reims-pvg-fail.log" {
+	if name != "tss56-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -368,5 +368,61 @@ OFF present_content rgb_nz=14532
 	got := reimsReport(strings.NewReader(input))
 	if !strings.Contains(got, "tasks_after_first=1 maps_after_first=1 pixel_counts=2 min_nonblack=271 max_nonblack=14532") || strings.Contains(got, "PRIVATE") {
 		t.Fatal(got)
+	}
+}
+
+func TestRecoverySocketAndSecurityReport(t *testing.T) {
+	var b bootEvidence
+
+	rows := []string{
+		"TSS56 socket connects=1 byte_reads=1 pending=1 received=0 eof=0 accepts=1 writes=0 oldest_ms=30000",
+		"TSS56 security entries=2 exits=1 nonzero=1 calls=18 daemon_calls=82 errors=2 pending=1",
+		"TSS56 interface media=2 unsupported=1 en_media=1 en_unsupported=0 en_flags=1 en_up=1 en_active=1",
+		"TSS56 dependencies jobs=105 forks=2 parents=110 waits=3 imports=1 milestones=8",
+		"TSS56 config mac_total=1 link_total=1 before_ready=1 resets=2",
+	}
+
+	for _, row := range rows {
+		b.observe([]byte("VMApple | " + row + " PRIVATE"))
+	}
+
+	b.observe([]byte("VMApple | tss56_launch seq=4 action=PRIVATE"))
+	b.observe([]byte("VMApple | TSS56 socket connects=0 byte_reads=PRIVATE"))
+
+	var out strings.Builder
+
+	b.diagnostics.report(&out)
+
+	for _, row := range rows {
+		if !strings.Contains(out.String(), row+"\n") || strings.Contains(out.String(), "PRIVATE") {
+			t.Fatal(row, out.String())
+		}
+	}
+
+	check := func(want string) {
+		t.Helper()
+		out.Reset()
+		b.checkpoints(&out)
+
+		if !strings.Contains(out.String(), "stage="+want+" ") {
+			t.Fatal(out.String())
+		}
+	}
+
+	check("byte_read_pending")
+	check("cli_call_pending")
+	b.observe([]byte("VMApple | " + strings.Replace(rows[0], "pending=1 received=0", "pending=0 received=1", 1)))
+	check("byte_received")
+	b.observe([]byte("VMApple | " + strings.Replace(rows[0], "pending=1 received=0 eof=0", "pending=0 received=0 eof=1", 1)))
+	check("eof_observed")
+	b.observe([]byte("VMApple | " + strings.Replace(rows[1], "pending=1", "pending=0", 1)))
+	check("cli_exit_unobserved")
+	b.observe([]byte("VMApple | boot attempt=2"))
+	out.Reset()
+	b.checkpoints(&out)
+	b.diagnostics.report(&out)
+
+	if strings.Contains(out.String(), "TSS56") || strings.Contains(out.String(), "stage=") {
+		t.Fatal(out.String())
 	}
 }

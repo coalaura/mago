@@ -67,7 +67,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss55-reims-pvg-fail.log"
+	return "tss56-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -383,7 +383,7 @@ func reimsReport(reader io.Reader) string {
 	fmt.Fprintf(&output, "VMApple | Reims records=%d read_error=%t\n", lines, scanner.Err() != nil)
 
 	if activity.presented {
-		fmt.Fprintf(&output, "VMApple | TSS55 display tasks_after_first=%d maps_after_first=%d pixel_counts=%d min_nonblack=%d max_nonblack=%d\n", activity.tasks, activity.maps, activity.samples, activity.low, activity.high)
+		fmt.Fprintf(&output, "VMApple | TSS56 display tasks_after_first=%d maps_after_first=%d pixel_counts=%d min_nonblack=%d max_nonblack=%d\n", activity.tasks, activity.maps, activity.samples, activity.low, activity.high)
 	}
 
 	keys := make([]string, 0, len(counts))

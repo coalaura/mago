@@ -82,6 +82,7 @@ const KNOWN_IMAGES: &[&str] = &[
     "softwareupdated",
     "bootpolicyd",
     "securityd",
+    "secd",
     "trustd",
     "networkd",
     "mDNSResponder",
@@ -408,7 +409,9 @@ impl UserspaceTrace {
             self.current_space = self.new_space(root, ram, mmu, frame, instructions);
         }
         self.session.returned(self.current_space, frame, ram, mmu);
-        self.startup.returned(self.current_space, frame, ram, mmu);
+        if let Some((child, seq)) = self.startup.returned(self.current_space, frame, ram, mmu) {
+            self.session.parent(self.current_space, child, seq);
+        }
         if !self.pending.is_empty() {
             self.observe_return(frame, ram, mmu);
         }
@@ -976,6 +979,7 @@ impl UserspaceTrace {
             self.current_space.pid = Some(pid);
             if previous != Some(pid) {
                 self.startup.pid(self.current_space, pid);
+                self.session.identified(self.current_space);
             }
             if let Some(space) = self.current_root.and_then(|root| self.roots.get_mut(&root)) {
                 *space = self.current_space;

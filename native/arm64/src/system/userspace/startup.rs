@@ -329,7 +329,14 @@ impl Startup {
         }
     }
 
-    pub(super) fn returned(&mut self, s: AddressSpace, f: &Frame, ram: &GuestMemory, live: &Mmu) {
+    pub(super) fn returned(
+        &mut self,
+        s: AddressSpace,
+        f: &Frame,
+        ram: &GuestMemory,
+        live: &Mmu,
+    ) -> Option<(u32, u64)> {
+        let mut spawned = None;
         let key = (s.id, f.tpidrro_el0);
         if self
             .launches
@@ -351,6 +358,7 @@ impl Startup {
                     let pid = u32::from_le_bytes(out);
                     if (1..=99999).contains(&pid) {
                         child = pid;
+                        spawned = Some((pid, a.seq));
                         if watched(a.target) && self.hints.len() < LIMIT {
                             self.hints.insert(pid, (a.target, a.seq));
                         }
@@ -387,6 +395,7 @@ impl Startup {
                 }
             }
         }
+        spawned
     }
 
     pub(super) fn clock(&mut self, now: u64) {

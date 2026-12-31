@@ -1,6 +1,7 @@
 //! Recovery IPC and process lifetime observations. Nothing here changes
 //! guest memory or examines I/O payloads, strings in messages or file data.
 use super::*;
+mod boot;
 
 const LIMIT: usize = 512;
 type Key = (u64, u64);
@@ -21,6 +22,7 @@ struct Call {
     pc: u64,
     sp: u64,
     op: &'static str,
+    selector: i32,
     fd: i32,
     desc: Descriptor,
     arg: u64,
@@ -28,6 +30,9 @@ struct Call {
     endpoint: usize,
     mach: (u32, u32, u32),
     logged: bool,
+    // Register arguments for matching metadata on return. Never log buffers.
+    meta: [u64; 3],
+    when: Option<std::time::Instant>,
 }
 
 impl Call {
@@ -59,9 +64,10 @@ impl Call {
 }
 
 // Intern names for this run only. Equal socket paths get the same number
-// across processes. No paths, executable strings or job arguments are emitted.
+// across processes. Restricted system labels are handled separately in boot.
 #[derive(Default)]
 pub(super) struct Session {
+    boot: boot::Boot,
     names: BTreeMap<Vec<u8>, usize>,
     jobs: BTreeMap<u64, usize>,
     images: BTreeMap<u64, usize>,
@@ -134,6 +140,12 @@ fn watched(name: &str) -> bool {
 
 fn operation(n: i32) -> Option<&'static str> {
     Some(match n {
+        2 | 66 => "fork",
+        31 => "getpeername",
+        32 => "getsockname",
+        106 => "listen",
+        430 => "makeport",
+        431 => "makefd",
         3 | 396 => "read",
         4 | 397 => "write",
         5 | 398 | 463 | 464 => "open",
@@ -264,6 +276,7 @@ impl Session {
         if job != 0 && self.jobs.len() < MAX_ROOTS {
             self.jobs.insert(s.id, job);
         }
+        self.image_event(s, path.as_deref(), id, job);
         if s.id <= 1024 || s.id.is_power_of_two() {
             eprintln!(
                 "VMApple | tss55_image space={} image={image} executable={id} role={kind} job={job} label={label} at={}",
@@ -282,17 +295,23 @@ impl Session {
         path: u64,
         seq: u64,
     ) {
-        if seq > 1024 && !seq.is_power_of_two() {
+        if seq > 1024
+            && !seq.is_power_of_two()
+            && !matches!(target, "security" | "securityd" | "recoveryosd")
+        {
             return;
         }
         let m = diagnostic_mmu(live);
-        let id =
-            cstring(ram, &m, path).map_or(0, |p| self.token(p.strip_prefix(b"/").unwrap_or(&p)));
+        let path = cstring(ram, &m, path);
+        let id = path
+            .as_deref()
+            .map_or(0, |p| self.token(p.strip_prefix(b"/").unwrap_or(p)));
         let (job, label) = if target == "xpcproxy" && f.x[16] as i32 == SYS_POSIX_SPAWN {
             self.job(ram, &m, f.x[3])
         } else {
             (self.jobs.get(&s.id).copied().unwrap_or(0), "inherited")
         };
+        self.launch_event(s, f, ram, &m, target, path.as_deref(), job, seq);
         eprintln!(
             "VMApple | tss55_job seq={seq} space={} caller={} target={target} executable={id} job={job} label={label} at={}",
             s.id,
@@ -303,6 +322,7 @@ impl Session {
 
     pub(super) fn retire(&mut self, s: AddressSpace, reason: &str) {
         if reason != "exit" {
+            self.leaving(s, None);
             self.rotated += 1;
             if self.rotated <= 512 {
                 eprintln!(
@@ -386,6 +406,7 @@ impl Session {
         let name = s.startup_hint();
         if n == SYS_EXIT {
             let code = f.x[0] as u8;
+            self.leaving(s, Some(code));
             self.exits += u64::from(code != 0);
             if self.exits <= 512 && code != 0 {
                 eprintln!(
@@ -406,7 +427,36 @@ impl Session {
         if !self.pending.is_empty() && self.pending.remove(&key).is_some() {
             self.lost += 1;
         }
-        let Some(op) = operation(n) else { return };
+        let op = if matches!(n, 92 | 406) && matches!(f.x[1] as i32, 0 | 67) {
+            "dup"
+        } else if let Some(op) = operation(n) {
+            op
+        } else if name == "security" {
+            // Retain the selector for a blocked CLI call, never its arguments.
+            "other"
+        } else {
+            return;
+        };
+        let security = matches!(name, "security" | "securityd");
+        let target = boot::focus_image(name);
+        let tracked = matches!(
+            op,
+            "read"
+                | "write"
+                | "readv"
+                | "writev"
+                | "sendto"
+                | "recvfrom"
+                | "dup"
+                | "dup2"
+                | "close"
+                | "open"
+        ) && (self
+            .fds
+            .get(&(s.id, f.x[0] as i32))
+            .copied()
+            .is_some_and(boot::tracked)
+            || op == "dup2" && self.fds.contains_key(&(s.id, f.x[1] as i32)));
         let primary = watched(name);
         let network = class(name) == "network"
             && matches!(
@@ -419,7 +469,10 @@ impl Session {
         );
         if !primary
             && !network
-            && !matches!(op, "bind" | "connect" | "wait4")
+            && !target
+            && !tracked
+            && !boot::socket_op(op)
+            && !matches!(op, "wait4" | "fork")
             && !(service && op == "mach_msg2")
         {
             return;
@@ -435,7 +488,7 @@ impl Session {
         };
         let fd = match op {
             "pipe" | "socket" | "socketpair" | "kqueue" | "open" | "mach_msg2" | "wait4"
-            | "poll" | "select" | "kevent_id" => -1,
+            | "poll" | "select" | "kevent_id" | "fork" | "makefd" | "other" => -1,
             _ => f.x[0] as i32,
         };
         let desc = self.fds.get(&(s.id, fd)).copied().unwrap_or_default();
@@ -468,7 +521,17 @@ impl Session {
         } else {
             self.threads.get(&key).copied().unwrap_or(0)
         };
-        let logged = if network {
+        let logged = if op == "other" {
+            false
+        } else if security {
+            let count = if name == "security" {
+                &mut self.boot.sec_calls
+            } else {
+                &mut self.boot.securityd_calls
+            };
+            *count += 1;
+            *count <= 256 || count.is_power_of_two()
+        } else if network {
             self.net_calls += 1;
             self.net_ioctl += u64::from(op == "ioctl");
             self.net_sockets += u64::from(op == "socket");
@@ -497,6 +560,7 @@ impl Session {
             pc: f.pc.wrapping_add(4),
             sp: f.x[31],
             op,
+            selector: n,
             fd,
             desc,
             arg,
@@ -508,7 +572,16 @@ impl Session {
             },
             mach,
             logged,
+            meta: match op {
+                "wait4" | "ioctl" | "getsockname" | "getpeername" | "sendmsg" | "recvmsg" => {
+                    [f.x[0], f.x[1], f.x[2]]
+                }
+                _ => [0; 3],
+            },
+            when: (target || tracked || boot::socket_op(op) || op == "wait4")
+                .then(std::time::Instant::now),
         };
+        self.begin(&c);
         if logged {
             if network {
                 eprintln!(
@@ -610,7 +683,15 @@ impl Session {
                         fresh.kind = "unknown";
                     }
                 }
-                "socket" | "open" | "kqueue" | "accept" => {
+                "makefd" => {
+                    out_fd = rc;
+                    fresh.kind = "import";
+                }
+                "accept" => {
+                    out_fd = rc;
+                    fresh.endpoint = c.desc.endpoint;
+                }
+                "socket" | "open" | "kqueue" => {
                     out_fd = rc;
                 }
                 "pipe" => {
@@ -651,6 +732,7 @@ impl Session {
                 object = fresh.object;
             }
         }
+        self.dependency(&c, ram, live, rc, error, out_fd);
         if c.logged {
             eprintln!(
                 "VMApple | tss55_return seq={} space={} thread={} op={} fd={} out_fd={out_fd} second={second} object={object} rc={rc} error={error} at={} elapsed={}",
@@ -670,6 +752,7 @@ impl Session {
             "VMApple | TSS55 net_services calls={} sockets={} ioctls={} errors={}",
             self.net_calls, self.net_sockets, self.net_ioctl, self.net_errors
         );
+        self.report_boot(finish);
         let mut pending = 0;
         let mut reads = 0;
         let mut sockets = 0;

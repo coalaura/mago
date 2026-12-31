@@ -9,6 +9,11 @@ import (
 )
 
 const (
+	socket56Format          = "TSS56 socket connects=%d byte_reads=%d pending=%d received=%d eof=%d accepts=%d writes=%d oldest_ms=%d"
+	security56Format        = "TSS56 security entries=%d exits=%d nonzero=%d calls=%d daemon_calls=%d errors=%d pending=%d"
+	interface56Format       = "TSS56 interface media=%d unsupported=%d en_media=%d en_unsupported=%d en_flags=%d en_up=%d en_active=%d"
+	dependencies56Format    = "TSS56 dependencies jobs=%d forks=%d parents=%d waits=%d imports=%d milestones=%d"
+	config56Format          = "TSS56 config mac_total=%d link_total=%d before_ready=%d resets=%d"
 	netServicesFormat       = "TSS55 net_services calls=%d sockets=%d ioctls=%d errors=%d"
 	ipcFormat               = "TSS55 IPC reads=%d writes=%d unix_connects=%d errors=%d pending=%d pending_reads=%d unix_reads=%d oldest=%d"
 	sessionsFormat          = "TSS55 sessions daemon=%d ui=%d activation=%d policy=%d network=%d display=%d unknown=%d rotated=%d"
@@ -41,6 +46,7 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	socket56, security56                                 [8]uint64
 	nic, rings, ipc, sessions                            [8]uint64
 	online, boundary, retained                           bool
 	proxy, exec, execErrors                              uint64
@@ -49,7 +55,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [27]string
+	snapshots                                           [32]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -158,6 +164,42 @@ func (b *bootEvidence) checkpoints(w io.Writer) {
 		fmt.Fprintf(w, "VMApple | VirtIO network stage=%s (sampled)\n", stage)
 	}
 
+	if d.snapshots[27] != "" {
+		stage := "no_connect_observed"
+
+		switch {
+		case d.socket56[2] > 0:
+			stage = "byte_read_pending"
+		case d.socket56[3] > 0:
+			stage = "byte_received"
+		case d.socket56[4] > 0:
+			stage = "eof_observed"
+		case d.socket56[1] > 0:
+			stage = "read_without_confirmed_byte"
+		case d.socket56[0] > 0:
+			stage = "connect_without_byte_read"
+		}
+
+		fmt.Fprintf(w, "VMApple | recoveryosd socket stage=%s (observed calls only)\n", stage)
+	}
+
+	if d.snapshots[28] != "" {
+		stage := "no_cli_entry"
+
+		switch {
+		case d.security56[6] > 0:
+			stage = "cli_call_pending"
+		case d.security56[0] > d.security56[1]:
+			stage = "cli_exit_unobserved"
+		case d.security56[2] > 0:
+			stage = "cli_nonzero_observed"
+		case d.security56[1] > 0:
+			stage = "cli_exit_observed"
+		}
+
+		fmt.Fprintf(w, "VMApple | security stage=%s (observed calls only)\n", stage)
+	}
+
 	if d.snapshots[23] != "" {
 		stage := "no_recognized_entry"
 
@@ -250,6 +292,22 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS56 socket ")):
+		counters, ok := d.numeric(line, 27, socket56Format, 8)
+		if ok {
+			d.socket56 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS56 security ")):
+		counters, ok := d.numeric(line, 28, security56Format, 7)
+		if ok {
+			d.security56 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS56 interface ")):
+		d.numeric(line, 29, interface56Format, 7)
+	case bytes.HasPrefix(line, []byte("TSS56 dependencies ")):
+		d.numeric(line, 30, dependencies56Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS56 config ")):
+		d.numeric(line, 31, config56Format, 4)
 	case bytes.HasPrefix(line, []byte("TSS55 net_services ")):
 		d.numeric(line, 21, netServicesFormat, 4)
 	case bytes.HasPrefix(line, []byte("TSS55 IPC ")):

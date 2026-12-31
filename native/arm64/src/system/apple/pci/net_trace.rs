@@ -8,6 +8,9 @@ pub(super) struct Trace {
     writes: u64,
     kicks: [u64; 2],
     ignored: u64,
+    mac_total: u64,
+    link_total: u64,
+    before_ready: u64,
     mac_reads: u64,
     link_reads: u64,
     isr_reads: u64,
@@ -19,9 +22,24 @@ pub(super) struct Trace {
 
 impl Function {
     pub(super) fn net_read(&mut self, off: usize, len: usize) {
+        let ready = self.ready();
         let t = &mut self.trace;
-        t.mac_reads += u64::from((0x2000..0x2006).contains(&off));
-        t.link_reads += u64::from(off < 0x2008 && off + len > 0x2006);
+        let mac = (0x2000..0x2006).contains(&off);
+        let link = off < 0x2008 && off.saturating_add(len) > 0x2006;
+        if mac || link {
+            t.mac_reads += u64::from(mac);
+            t.link_reads += u64::from(link);
+            t.mac_total += u64::from(mac);
+            t.link_total += u64::from(link);
+            t.before_ready += u64::from(!ready);
+            let n = t.mac_total + t.link_total;
+            if n <= 16 || n.is_power_of_two() {
+                eprintln!(
+                    "VMApple | tss56_config off={off:#x} len={len} ready={ready} status={:#x} mac={mac} link={link}",
+                    self.status
+                );
+            }
+        }
         t.isr_reads += u64::from(off == 0x1000);
     }
 
@@ -33,6 +51,9 @@ impl Function {
                 let resets = t.resets + 1;
                 *t = Trace {
                     resets,
+                    mac_total: t.mac_total,
+                    link_total: t.link_total,
+                    before_ready: t.before_ready,
                     ..Default::default()
                 };
             }
@@ -99,6 +120,10 @@ impl Function {
             t.ignored
         );
         eprintln!(
+            "VMApple | TSS56 config mac_total={} link_total={} before_ready={} resets={}",
+            t.mac_total, t.link_total, t.before_ready, t.resets
+        );
+        eprintln!(
             "VMApple | TSS55 NIC ready={} rx_enabled={} tx_enabled={} mac_reads={} link_reads={} rx_kicks={} tx_kicks={} tx_chains={}",
             u8::from(self.ready()),
             u8::from(self.queues[0].enabled),
@@ -159,6 +184,9 @@ mod tests {
         f.mmio(&mut dma, 20, &mut [0], false).unwrap();
         assert_eq!(f.trace.resets, 1);
         assert_eq!(f.trace.link_reads, 0);
+        assert_eq!((f.trace.mac_total, f.trace.link_total), (1, 1));
+        f.mmio(&mut dma, 0x2006, &mut cfg[..2], true).unwrap();
+        assert_eq!((f.trace.before_ready, f.trace.link_total), (1, 2));
         f.mmio(&mut dma, 0x3004, &mut [1, 0], false).unwrap();
         assert_eq!(f.trace.ignored, 1);
     }
