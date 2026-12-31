@@ -1,6 +1,7 @@
 //! Bounded userspace diagnostics for verbose disk boots.
 
 mod images;
+mod startup;
 
 use super::{Access, DIT, EL_MASK, Frame, Mmu, PAGE, SSBS};
 use guestmem::GuestMemory;
@@ -112,6 +113,17 @@ const KNOWN_IMAGES: &[&str] = &[
     "syslogd",
     "securityagent",
     "SystemUIServer",
+    "coreservicesd",
+    "CoreServicesUIAgent",
+    "lsd",
+    "distnoted",
+    "RecoveryOSAssistant",
+    "RecoveryAssistant",
+    "RecoveryOSUI",
+    "MacOSXInstaller",
+    "macOS Installer",
+    "OSInstallerLoginSession",
+    "OSInstallerProgress",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -199,6 +211,7 @@ impl std::fmt::Display for Detail {
 
 #[derive(Default)]
 pub(super) struct UserspaceTrace {
+    startup: startup::Startup,
     roots: BTreeMap<u64, AddressSpace>,
     root_order: VecDeque<u64>,
     spaces_seen: u64,
@@ -253,6 +266,7 @@ impl UserspaceTrace {
     // TTBR0 pages can be recycled. A space label is a correlation hint, not
     // a PID. Keep old IDs in history even after evicting their table pages.
     pub fn enter(&mut self, ram: &GuestMemory, mmu: &Mmu, frame: &Frame, instructions: u64) {
+        self.startup.clock(instructions);
         let root = mmu.ttbr[0] & 0x0000_ffff_ffff_fffe;
         if self.current_root != Some(root) {
             self.current_root = Some(root);
@@ -262,6 +276,17 @@ impl UserspaceTrace {
             };
         }
 
+        // A successful SETEXEC can reuse the proxy's page-table root.
+        // Require an exact executable_path match on a new stack before
+        // retiring its old label, pending calls and thread correlation.
+        if self.startup.replacing(self.current_space, frame, ram, mmu) {
+            let id = self.current_space.id;
+            self.pending.retain(|p| p.trap.space.id != id);
+            self.root_order.retain(|&r| r != root);
+            self.roots.remove(&root);
+            self.current_space = self.new_space(root, ram, mmu, frame, instructions);
+        }
+        self.startup.returned(self.current_space, frame, ram, mmu);
         if !self.pending.is_empty() {
             self.observe_return(frame, ram, mmu);
         }
@@ -399,6 +424,7 @@ impl UserspaceTrace {
         }
 
         let selector = frame.x[16] as i32;
+        self.startup.svc(self.current_space, selector, frame);
         if matches!(
             selector,
             SYS_KILL
@@ -482,6 +508,8 @@ impl UserspaceTrace {
                 self.spawns += u64::from(spawn);
                 let path = frame.x[usize::from(spawn)];
                 let hint = target_hint(ram, &diagnostic_mmu(live), path).unwrap_or("unknown");
+                self.startup
+                    .launch(self.current_space, selector, hint, frame, ram, live);
                 if hint == "WindowServer" {
                     self.window_exec += 1;
                 }
@@ -582,6 +610,7 @@ impl UserspaceTrace {
 
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
+        self.startup.finish();
         eprintln!(
             "VMApple | provisioning calls activation443={} errors={} policy443={} errors={}",
             self.provision_calls[0],
@@ -668,6 +697,7 @@ impl UserspaceTrace {
             pid: None,
             startup_image: startup_image_hint(ram, mmu, frame.x[31]),
         };
+        self.startup.entry(space);
         if space.startup_hint() == "xpcproxy" && window_proxy(ram, mmu, frame.x[31]) {
             self.window_proxies += 1;
             if self.window_proxies.is_power_of_two() {
@@ -785,6 +815,7 @@ impl UserspaceTrace {
                 self.window_pids.insert(pid);
             }
             self.current_space.pid = Some(pid);
+            self.startup.pid(self.current_space, pid);
             if let Some(space) = self.current_root.and_then(|root| self.roots.get_mut(&root)) {
                 *space = self.current_space;
             }
@@ -1089,7 +1120,7 @@ fn target_hint(ram: &GuestMemory, mmu: &Mmu, address: u64) -> Option<&'static st
 }
 
 // XNU's dynamic executable stack starts with the Mach header pointer, argc,
-// argv[], envp[], then apple[]. Look for executable_path in apple[0].
+// argv[], envp[], then apple[]. Look for executable_path in apple[].
 fn startup_image_hint(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<&'static str> {
     let mmu = diagnostic_mmu(live);
     let slot = |index: u64| {
@@ -1109,21 +1140,31 @@ fn startup_image_hint(ram: &GuestMemory, live: &Mmu, sp: u64) -> Option<&'static
             continue;
         }
 
-        let mut bytes = [0; MAX_STARTUP_ENTRY_BYTES];
-        let address = slot(index + 1)?;
-        let first_chunk = bytes.len().min((PAGE - address % PAGE) as usize);
-        read_ram(ram, &mmu, address, &mut bytes[..first_chunk])?;
-        if !bytes[..first_chunk].contains(&0) && first_chunk < bytes.len() {
-            let next_address = address + first_chunk as u64;
-            read_ram(ram, &mmu, next_address, &mut bytes[first_chunk..])?;
-        }
+        // Scan only the first few Apple-vector keys. Never fall back to
+        // argv[0], which can be a launch label rather than the image.
+        for key in 1..=8 {
+            let address = slot(index + key)?;
+            if address == 0 {
+                return None;
+            }
+            let mut bytes = [0; MAX_STARTUP_ENTRY_BYTES];
+            let first_chunk = bytes.len().min((PAGE - address % PAGE) as usize);
+            read_ram(ram, &mmu, address, &mut bytes[..first_chunk])?;
+            if !bytes[..first_chunk].contains(&0) && first_chunk < bytes.len() {
+                let next_address = address + first_chunk as u64;
+                read_ram(ram, &mmu, next_address, &mut bytes[first_chunk..])?;
+            }
 
-        let end = bytes.iter().position(|&byte| byte == 0)?;
-        let path = bytes[..end].strip_prefix(b"executable_path=/")?;
-        let name = path.rsplit(|&byte| byte == b'/').next()?;
-        // Only allowlisted names can reach the log.
-        let image = KNOWN_IMAGES.iter().find(|known| known.as_bytes() == name);
-        return image.copied();
+            let end = bytes.iter().position(|&byte| byte == 0)?;
+            let Some(path) = bytes[..end].strip_prefix(b"executable_path=/") else {
+                continue;
+            };
+            let name = path.rsplit(|&byte| byte == b'/').next()?;
+            // Only allowlisted names can reach the log.
+            let image = KNOWN_IMAGES.iter().find(|known| known.as_bytes() == name);
+            return image.copied();
+        }
+        return None;
     }
 
     None

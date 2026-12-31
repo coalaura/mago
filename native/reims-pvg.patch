@@ -16,7 +16,7 @@
      return FAIL_PATH.get_or_init(|| test_path("fail"));
      #[cfg(not(any(test, feature = "testing")))]
 -    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
-+    FAIL_PATH.get_or_init(|| "tss53-reims-pvg-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss54-reims-pvg-fail.log".to_string())
  }
 
  pub fn draw_log_path() -> &'static str {
@@ -24,7 +24,7 @@
      return DRAW_PATH.get_or_init(|| test_path("draw"));
      #[cfg(not(any(test, feature = "testing")))]
 -    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
-+    DRAW_PATH.get_or_init(|| "tss53-reims-pvg-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss54-reims-pvg-draw.log".to_string())
  }
 
  /// Test-harness support: point the always-on sinks at per-process files so a
@@ -149,7 +149,40 @@
      /// Cached `sIOSurfaceDeviceDescriptor` (0x200) from MappingInternal+0x38.
      /// Used for biplanar plane selection by texture geometry; empty when unknown.
      pub device_desc: Vec<u8>,
-@@ -5341,6 +5346,7 @@
+@@ -4034,6 +4039,16 @@
+         // the pair of page-table roots; `Redefinition::root_moved` is the
+         // question this route used to ask of `TaskEntry::directory_pfn`, and two
+         // records of one fact are what this group moved to stop.
++        crate::runtime::capture_trace::task(
++            self,
++            if self.tasks.is_active(task_id) {
++                "redefine"
++            } else {
++                "define"
++            },
++            task_id,
++            0,
++        );
+         let redefined = self.define_task_namespace(task_id, directory_pfn);
+         if let Some(redefinition) = redefined {
+             crate::runtime::drain::note_store_route(if redefinition.root_moved() {
+@@ -4138,6 +4153,7 @@
+         self.map_audit.remove(&task_id);
+         self.node_guard.remove(&task_id);
+         self.tasks.remove(task_id);
++        crate::runtime::capture_trace::task(self, "delete", task_id, 0);
+         true
+     }
+
+@@ -4149,6 +4165,7 @@
+         };
+         task.object_list_pfn = pfn;
+         task.object_list_count = count;
++        crate::runtime::capture_trace::task(self, "object_list", task_id, count);
+         true
+     }
+
+@@ -5341,6 +5358,7 @@
          let had = !e.page_entries.is_empty() || e.contig_ptr != 0;
          e.page_entries.clear();
          e.page_table_kva = 0;
@@ -157,7 +190,7 @@
          e.condemned_entries = None;
          Self::bump_map_generation(e);
          let (retired, retired_import) = Self::take_mapping_view(e);
-@@ -5377,6 +5383,7 @@
+@@ -5377,6 +5395,7 @@
          }
          e.condemned_entries = Some(std::mem::take(&mut e.page_entries));
          e.page_table_kva = 0;
@@ -165,7 +198,7 @@
          let (retired, retired_import) = Self::take_mapping_view(e);
          let retired_token = Self::take_guest_write_token(e);
          if let Some(v) = retired {
-@@ -5424,6 +5431,7 @@
+@@ -5424,6 +5443,7 @@
              e.page_entries.clear();
          }
          e.page_table_kva = 0;
@@ -173,7 +206,21 @@
          e.device_desc.clear();
          e.content_generation = 0;
          e.surface_content_epoch = 0;
-@@ -5465,6 +5473,7 @@
+@@ -5451,6 +5471,7 @@
+         // generation when it is. Dropping it eagerly demoted a proven swapchain
+         // buffer to a private resident for every draw until its next present,
+         // which is the black-desktop class.
++        crate::runtime::capture_trace::surface(self, "map", mapping_id, 0, 0);
+         true
+     }
+
+@@ -5460,11 +5481,13 @@
+             StateMutationDecline::UnmapSurfaceIdSentinel { mapping_id }.emit(u64::from(mapping_id));
+             return false;
+         }
++        crate::runtime::capture_trace::surface(self, "unmap", mapping_id, 0, 0);
+         self.forget_compositor_mapping(mapping_id);
+         if let Some(e) = self.mappings.get_mut(&mapping_id) {
              e.mapped = false;
              e.page_entries.clear();
              e.page_table_kva = 0;
@@ -181,7 +228,7 @@
              e.condemned_entries = None;
              e.mapping_internal = 0;
              e.device_desc.clear();
-@@ -5516,6 +5525,7 @@
+@@ -5516,6 +5539,7 @@
          e.mapping_internal = mapping_internal;
          e.page_entries.clear();
          e.page_table_kva = 0;
@@ -189,9 +236,17 @@
          e.condemned_entries = None;
          e.device_desc.clear();
          e.content_generation = 0;
+@@ -5619,6 +5643,7 @@
+         e.width = width;
+         e.height = height;
+         e.format = format;
++        crate::runtime::capture_trace::surface(self, "geometry", mapping_id, 0, 0);
+         true
+     }
+
 --- /dev/null
 +++ b/crates/reims-vgpu/src/runtime/capture_trace.rs
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,277 @@
 +//! Local diagnostics for the ARM64 recovery probe. These functions never
 +//! supply registers, alter mapper validation or select a render path.
 +use crate::protocol::iosurface_pages::{guest_kernel_va, MAPPER_REQUEST_MAP, MAPPER_REQUEST_UNMAP};
@@ -204,7 +259,7 @@
 +pub fn enable() {
 +    ENABLED.store(true, Ordering::Relaxed);
 +    crate::observe::off(
-+        "tss53_start schema=4 pixel_limit=128_draws histogram_bins=16 bbox=inclusive mapper_layouts=2 compact=true type9=pass_local sample_limit=128_then_powers_of_two",
++        "tss54_start schema=5 identity_property=ordered pixel_limit=128_draws histogram_bins=16 bbox=inclusive mapper_layouts=2 compact=true type9=pass_local sample_limit=128_then_powers_of_two",
 +    );
 +}
 +
@@ -431,9 +486,213 @@
 +pub(super) fn disable_for_test() {
 +    ENABLED.store(false, Ordering::Relaxed);
 +}
++
++use crate::model::DeviceState;
++use std::sync::atomic::AtomicU64;
++
++pub(crate) fn task(state: &DeviceState, event: &str, id: u32, count: u32) {
++    static EVENTS: AtomicU64 = AtomicU64::new(0);
++    if !enabled() {
++        return;
++    }
++    let n = EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
++    if n <= 512 || n.is_power_of_two() {
++        crate::observe::off(format!("tss54_task event={event} seq={n} task={id} object_slots={count} objects={} bindings={} epoch={}",state.objects.len(),state.texture_to_mapping.len(),state.present.present_epoch));
++    }
++}
++
++pub(crate) fn surface(state: &DeviceState, event: &str, id: u32, task: u32, reference: u32) {
++    if !enabled() {
++        return;
++    }
++    static EVENTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++    let group = match event {
++        "map" => 0,
++        "unmap" => 1,
++        "geometry" => 2,
++        "resolved" => 3,
++        _ => 4,
++    };
++    let n = EVENTS[group].fetch_add(1, Ordering::Relaxed) + 1;
++    if n > 128 && !n.is_power_of_two() {
++        return;
++    }
++    if let Some(m) = state.mappings.get(&id) {
++        crate::observe::off(format!("tss54_surface event={event} occurrence={n} mid={id} task={task} ref={reference} owner_hint={} mapped={} generation={} width={} height={} fmt={:#x} pages={} content={} epoch={}",
++            m.owner_task_hint,m.mapped,m.map_generation,m.width,m.height,m.format,m.page_entries.len(),m.content_generation,state.present.present_epoch));
++    } else {
++        crate::observe::off(format!("tss54_surface event={event} occurrence={n} mid={id} task={task} ref={reference} absent=true"));
++    }
++}
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/drain/display_trace.rs
+@@ -0,0 +1,155 @@
++//! Capture the guest's event subscriptions without arming any extra event.
++use super::*;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++fn sample(n: u64) -> bool {
++    n <= 16 || n.is_power_of_two() || n % 1024 == 0
++}
++
++pub(super) fn subscription(site: &str, mask: Option<u32>) {
++    if !crate::runtime::capture_trace::enabled() {
++        return;
++    }
++    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
++    static COUNT: AtomicU64 = AtomicU64::new(0);
++    let value = mask.map_or(1_u64 << 32, u64::from);
++    let prev = LAST.swap(value, Relaxed);
++    if value == prev {
++        return;
++    }
++    let n = COUNT.fetch_add(1, Relaxed) + 1;
++    if n <= 128 || n.is_power_of_two() {
++        let bits = mask.unwrap_or_default();
++        crate::observe::off(format!("tss54_subscription change={n} site={site} readable={} mask={bits:#x} vbl={} present={} online={} offline={}",
++           mask.is_some(),bits&DISPLAY_VBL_EVENT_MASK!=0,bits&DISPLAY_PRESENT_EVENT_MASK!=0,
++           bits&DISPLAY_ONLINE_EVENT_MASK!=0,bits&DISPLAY_OFFLINE_EVENT_MASK!=0));
++    }
++}
++
++pub(super) fn snapshot<H: HostMemory>(state: &DeviceState, host: &H, site: &str) {
++    if !crate::runtime::capture_trace::enabled() {
++        return;
++    }
++    static SAMPLES: AtomicU64 = AtomicU64::new(0);
++    static EVENTS: AtomicU64 = AtomicU64::new(0);
++    let count = if site == "present" { &SAMPLES } else { &EVENTS };
++    let n = count.fetch_add(1, Relaxed) + 1;
++    if !sample(n) {
++        return;
++    }
++    let page = state.display.shared_gpa;
++    let read = |offset| -> Option<u32> {
++        if page == 0 {
++            return None;
++        }
++        let mut bytes = [0; 4];
++        host.read_gpa(page.checked_add(offset)?, &mut bytes).ok()?;
++        Some(ld32(&bytes))
++    };
++    let mask = read(DISPLAY_SHARED_ENABLE_MASK);
++    let pending = read(DISPLAY_SHARED_PENDING);
++    let bits = mask.unwrap_or_default();
++    let owed = pending.unwrap_or_default();
++    crate::observe::off(format!("tss54_display site={site} occurrence={n} registered={} index={} ack={} epoch={} mid={} mask_read={} pending_read={} mask={bits:#x} pending={owed:#x} enabled_pending={:#x} vbl={} present={}",
++        page!=0,state.display.display_index,state.display.online_acked,state.present.present_epoch,
++        state.present.present_mapping,mask.is_some(),pending.is_some(),bits&owed,bits&DISPLAY_VBL_EVENT_MASK!=0,bits&DISPLAY_PRESENT_EVENT_MASK!=0));
++}
++
++// Exact wire shape seen in the Recovery trace. No other transform,
++// property, display or trailing bytes inherit this treatment.
++pub(super) fn identity(payload: &[u8]) -> bool {
++    const WORDS: [u32; 16] = [
++        0, 1, 0, 12, 0x3f800000, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000, 0,
++    ];
++    payload.len() == 64 && payload.chunks_exact(4).map(ld32).eq(WORDS)
++}
++
++pub(super) fn property(stage: &str, channel: u32, packet: &Packet) {
++    if !crate::runtime::capture_trace::enabled() {
++        return;
++    }
++    static COUNT: AtomicU64 = AtomicU64::new(0);
++    let n = COUNT.fetch_add(1, Relaxed) + 1;
++    if n <= 128 || n.is_power_of_two() {
++        crate::observe::off(format!(
++            "tss54_property stage={stage} ch={channel} stamp={:#x} waits={} bytes={} identity={}",
++            packet.completion_stamp,
++            packet.stamp_waits.len(),
++            packet.payload.len(),
++            identity(&packet.payload)
++        ));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn body() -> Vec<u8> {
++        let mut b = vec![0; 64];
++        for (i, v) in [
++            (1, 1u32),
++            (3, 12),
++            (4, 1f32.to_bits()),
++            (9, 1f32.to_bits()),
++            (14, 1f32.to_bits()),
++        ] {
++            b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
++        }
++        b
++    }
++    #[test]
++    fn only_observed_identity_is_accepted() {
++        let b = body();
++        assert!(identity(&b));
++        for n in 0..64 {
++            assert!(!identity(&b[..n]));
++            let mut altered = b.clone();
++            altered[n] ^= 1;
++            assert!(!identity(&altered));
++        }
++        assert!(!identity(&[b, vec![0; 4]].concat()));
++    }
++
++    #[test]
++    fn property_retires_through_the_child_timeline() {
++        use crate::runtime::host::FakeHost;
++        let mut state = DeviceState::new(crate::model::DeviceId(1), PAGE_SHIFT_ARM64E);
++        let mut host = FakeHost::new();
++        let size = 1usize << PAGE_SHIFT_ARM64E;
++        let page = 64u64 << PAGE_SHIFT_ARM64E;
++        host.map_range(page, size * 2, 0);
++        state.gfx.fifo_base_page = 64;
++        state.gfx.fifo_start = size as u32;
++        state.gfx.fifo_length = size as u32;
++        state.open_child_domains_for_test(1 << 4);
++        let slot = |i| page + stamp_slot_offset(i, size as u64).unwrap();
++        let stamp = |host: &FakeHost| {
++            let mut b = [0; 4];
++            host.read_gpa(slot(4), &mut b).unwrap();
++            ld32(&b)
++        };
++        let p = Packet {
++            opcode: CHILD_OP_DISPLAY_SET_PROPERTIES,
++            stamp_waits: vec![StampWait { index: 5, value: 7 }],
++            completion_stamp: 0x400,
++            total_size: PACKET_HEADER_LEN + PACKET_STAMP_LEN + 64,
++            payload: body(),
++            next_head: 0,
++        };
++        admit_and_park(
++            &mut state,
++            &mut host,
++            crate::runtime::ingress::Fifo::child(4).unwrap(),
++            4,
++            p,
++        );
++        settle_model_work(&mut state, &mut host);
++        assert_eq!(state.parked.len(), 1);
++        assert_eq!(stamp(&host), 0);
++        gpa_map::write_u32(&mut host, slot(5), 7, size).unwrap();
++        settle_model_work(&mut state, &mut host);
++        assert!(state.parked.is_empty());
++        assert_eq!(stamp(&host), 0x400);
++        assert_eq!(state.present.present_epoch, 0);
++    }
++}
 --- a/crates/reims-vgpu/src/runtime/drain/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/drain/mod.rs
-@@ -2156,6 +2156,14 @@
+@@ -29,6 +29,7 @@
+ use reims_vgpu_core::query::{self, QueryKind, RequestWords};
+
+ pub(crate) mod census;
++mod display_trace;
+ pub use census::*;
+
+ // The Vulkan rail's completion-stamp publication, named rather than
+@@ -2156,15 +2157,43 @@
  ) {
      use reims_vgpu_core::identity::StampSlot;
 
@@ -447,8 +706,38 @@
 +    );
      let arrived = arrival_work(state, host, fifo, &packet);
      let session = state.session_generation();
++    // A verified identity transform changes no pixels. Order its waits and
++    // completion with the model's existing child fence. The parked packet
++    // retains the actual opcode and payload for dispatch. Other shapes still
++    // go through the protocol's unresolved-property path.
++    let mut fence = None;
++    if fifo.channel() == WireChannel::Child && packet.opcode == CHILD_OP_DISPLAY_SET_PROPERTIES {
++        if display_trace::identity(&packet.payload) {
++            fence = Some(Packet {
++                opcode: CHILD_OP_NOP,
++                payload: Vec::new(),
++                stamp_waits: packet.stamp_waits.clone(),
++                completion_stamp: packet.completion_stamp,
++                total_size: packet.total_size.saturating_sub(64),
++                next_head: packet.next_head,
++            });
++            display_trace::property("identity", fifo.domain().0, &packet);
++        } else {
++            display_trace::property("unsupported", fifo.domain().0, &packet);
++        }
++    }
      let built = crate::runtime::ingress::device_packet(
-@@ -2766,6 +2774,12 @@
+         state,
+         host,
+         fifo,
+         session,
+         StampSlot(stamp_slot_index(completion_slot)),
+-        &packet,
++        fence.as_ref().unwrap_or(&packet),
+         crate::runtime::ingress::PacketReads {
+             submission: arrived.submission.as_ref(),
+             repointed: arrived.repointed,
+@@ -2766,6 +2795,12 @@
      // on a path that is silent after its first sighting.
      detail: impl FnOnce() -> String,
  ) {
@@ -461,7 +750,7 @@
      note_store_route("packet_unadmitted");
      note_store_route(reason);
      // Latched under the *refusal's* own slug rather than under
-@@ -4880,6 +4894,7 @@
+@@ -4880,6 +4915,7 @@
              // `max_rgb` was a second full 8 MiB walk of the frame, under the
              // device lock, for a value this call already returns.
              let (rgb_nz, max_rgb, px0) = crate::observe::bgra_rgb_stats(&state.present.frame_bgra);
@@ -469,7 +758,41 @@
              let verdict = present_content_verdict(&state.present.frame_bgra, max_rgb);
              if verdict == PresentContentVerdict::Unsampled {
                  // Not a decline: an engine resident carried the frame to the
-@@ -6073,6 +6088,15 @@
+@@ -4953,6 +4989,7 @@
+     // +0x188 retain (also when geometry held the paint): display
+     // shared-page present bit + conditional display IRQ.
+     signal_display_present_complete(state, host);
++    display_trace::snapshot(state, host, "present");
+     ChildPacketDisposition::Complete
+ }
+
+@@ -5960,7 +5997,12 @@
+     retained: Option<crate::runtime::exec::RetainedInputs<'_>>,
+ ) -> ChildPacketDisposition {
+     note_packet_domain_definition(state, channel_id, packet.opcode);
+-    note_packet_class(reims_vgpu_protocol::packets::Channel::Child, packet.opcode);
++    if packet.opcode == CHILD_OP_DISPLAY_SET_PROPERTIES && display_trace::identity(&packet.payload)
++    {
++        note_store_route("packet_class_control");
++    } else {
++        note_packet_class(reims_vgpu_protocol::packets::Channel::Child, packet.opcode);
++    }
+     note_lifetime_task_definition(state, reims_vgpu_protocol::packets::Channel::Child, packet);
+     match packet.opcode {
+         CHILD_OP_DEFINE_TASK2 => {
+@@ -6009,9 +6051,11 @@
+         }
+         CHILD_OP_SETUP_SHARED_STATE => {
+             apply_setup_shared_state(state, host, &packet.payload, Some(channel_id));
++            display_trace::snapshot(state, host, "register");
+         }
+         CHILD_OP_ONLINE_ACK => {
+             state.display.online_acked = true;
++            display_trace::snapshot(state, host, "ack");
+             // The connectionChange-ack (process_online opcode 2) is believed to
+             // echo the shared-descriptor `+0x200` token back to the host in its
+             // payload. We consume the ack (online_acked)
+@@ -6073,6 +6117,15 @@
                  }
              };
              let mapping = decoded.target;
@@ -485,7 +808,18 @@
              note_display_txn_payload(state, channel_id, packet, &decoded);
              // Per-present decode census (~30k/session under animation); the
              // present rate lives in the present_proxy summary, so gate the
-@@ -6868,12 +6892,20 @@
+@@ -6137,6 +6190,10 @@
+                 UnimplementedCommand::DisplaySleepState,
+                 packet,
+             );
++        }
++        CHILD_OP_DISPLAY_SET_PROPERTIES if display_trace::identity(&packet.payload) => {
++            display_trace::property("executed", channel_id, packet);
++            display_trace::snapshot(state, host, "identity");
+         }
+         CHILD_OP_DISPLAY_SET_PROPERTIES => {
+             note_unimplemented(
+@@ -6868,12 +6925,20 @@
              let mapping_id = ld32(&e[MAPPER_REQUEST_MAPPING_ID..]);
              // Capture was taken at producer write for published entry (idx+1).
              let cap = match state.mapper_capture {
@@ -507,7 +841,15 @@
                      if let Some(c) = cap {
                          if c.request_type == MAPPER_REQUEST_MAP {
                              let _ = crate::runtime::mapper::apply_capture(state, &c, mapping_id);
-@@ -6919,6 +6951,16 @@
+@@ -6886,6 +6951,7 @@
+                             state.mapper_capture = Some(c);
+                         }
+                     }
++                    crate::runtime::capture_trace::surface(state, "resolved", mapping_id, 0, 0);
+                 }
+                 MAPPER_REQUEST_UNMAP => {
+                     // Deferred-writeback: DROP, never write — same recycled-page
+@@ -6919,6 +6985,16 @@
                          payload: Vec::new(),
                      });
                  }
@@ -524,6 +866,35 @@
              }
              consumer = idx.wrapping_add(1);
          }
+@@ -7220,12 +7296,14 @@
+         .read_gpa(gpa + DISPLAY_SHARED_ENABLE_MASK, &mut mask_le)
+         .is_err()
+     {
++        display_trace::subscription("signal", None);
+         return false;
+     }
+     let mask = ld32(&mask_le);
+     // Every signal path passes through here, so this is where the guest's own
+     // statement of what it wants is observable without stopping the world.
+     crate::runtime::drain::census::note_display_enable_mask(mask);
++    display_trace::subscription("mask", Some(mask));
+     mask & event_mask != 0
+ }
+
+@@ -7382,11 +7460,13 @@
+         // The guest published this page's address itself; a read of it the host
+         // cannot perform is not a reason to start signalling classes nobody
+         // asked for. Counted as not-enabled, which is what it is from here.
++        display_trace::subscription("refresh", None);
+         note_vbl(VBL_NOT_ENABLED, now_ms);
+         return;
+     }
+     let mask = ld32(&mask_le);
+     crate::runtime::drain::census::note_display_enable_mask(mask);
++    display_trace::subscription("mask", Some(mask));
+
+     let vbl = mask & DISPLAY_VBL_EVENT_MASK != 0;
+     let transaction = mask & DISPLAY_PRESENT_EVENT_MASK != 0;
 --- a/crates/reims-vgpu/src/runtime/draw/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/draw/mod.rs
 @@ -90,6 +90,7 @@
@@ -2837,7 +3208,15 @@
  /// (`/tmp/reims-vgpu-fail.log`); `line()` is the `REIMS_VGPU_DRAW_LOG=1`-gated tier.
 --- a/crates/reims-vgpu/src/runtime/objects/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/objects/mod.rs
-@@ -3603,6 +3603,13 @@
+@@ -3585,6 +3585,7 @@
+         return None;
+     }
+     state.texture_to_mapping.insert((task_id, ref_), mapping_id);
++    crate::runtime::capture_trace::surface(state, "bind", mapping_id, task_id, ref_);
+     let mapping_id = resource.register_mapper_ref_texture_mapping(mapping_id);
+     // Resolved: re-arm so a later genuine failure on this ref logs again.
+     clear_mapper_ref_texture_fail(task_id, ref_);
+@@ -3603,6 +3604,13 @@
      host: &M,
      surface_id: u32,
  ) -> bool {
@@ -2851,7 +3230,7 @@
      let ready = state
          .mappings
          .get(&surface_id)
-@@ -3921,6 +3928,7 @@
+@@ -3921,6 +3929,7 @@
          m.page_entries = entries;
          m.mapped = true;
          m.page_table_kva = 0;

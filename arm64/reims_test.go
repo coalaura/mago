@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss53-reims-pvg-fail.log" {
+	if name != "tss54-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -239,4 +239,63 @@ OFF tss53_pixels kind=PRIVATE result=ok
 			t.Fatal(got)
 		}
 	}
+}
+
+func TestReimsStartupReport(t *testing.T) {
+	input := `OFF tss54_start schema=5
+OFF tss54_subscription change=1 site=mask readable=true mask=0xc vbl=false present=false online=true offline=true
+OFF tss54_subscription readable=false vbl=false present=false
+OFF tss54_subscription readable=true vbl=true present=true
+OFF tss54_display site=ack index=PRIVATE
+OFF tss54_task event=define task=PRIVATE
+OFF tss54_task event=definePRIVATE
+OFF tss54_surface event=bind ref=PRIVATE
+OFF tss54_property stage=identity stamp=PRIVATE
+OFF tss54_property stage=executed stamp=PRIVATE
+OFF tss54_property stage=unsupported stamp=PRIVATE
+`
+	got := reimsReport(strings.NewReader(input))
+	labels := []string{"tss54_start", "subscription_no_vbl_or_present", "subscription_unreadable", "subscription_vbl_present", "display_snapshot_ack", "task_define", "task_unknown", "surface_bind", "display_property_identity", "display_property_executed", "display_property_unsupported"}
+
+	for _, label := range labels {
+		if !strings.Contains(got, "event="+label+" count=1\n") || strings.Contains(got, "PRIVATE") {
+			t.Fatal(label, got)
+		}
+	}
+}
+
+func TestStartupCheckpoints(t *testing.T) {
+	b := bootEvidence{windowSummary: true}
+	d := &b.diagnostics
+	window := "VMApple | TSS54 WindowServer requests=1 setexec=1 errors=0 pid_matches=1 proxy_exits=0 candidate_calls=27"
+	recovery := "VMApple | TSS54 Recovery requests=3 entries=2 errors=1 exits=0 candidate_calls=12 service_errors=1 pending=2 evicted=0"
+
+	d.observe([]byte(window + " PRIVATE"))
+	d.observe([]byte(recovery + " PRIVATE"))
+
+	var out strings.Builder
+
+	d.report(&out)
+
+	if strings.Contains(out.String(), "PRIVATE") || !strings.Contains(out.String(), window) || !strings.Contains(out.String(), recovery) {
+		t.Fatal(out.String())
+	}
+
+	check := func(want string) {
+		t.Helper()
+		out.Reset()
+		b.checkpoints(&out)
+
+		if !strings.Contains(out.String(), "WindowServer stage="+want+" ") {
+			t.Fatal(want, out.String())
+		}
+	}
+
+	check("pid_match_without_entry")
+	d.observe([]byte(strings.Replace(window, "proxy_exits=0", "proxy_exits=1", 1)))
+	check("proxy_exit_after_request")
+	d.observe([]byte(strings.Replace(window, "errors=0", "errors=2", 1)))
+	check("launch_error")
+	b.windowSpaces = 1
+	check("entry_observed")
 }

@@ -15,6 +15,8 @@ const (
 	categoryFormat          = "PVG categories black=%d present=%d mapper=%d vulkan=%d display=%d channel=%d draw=%d other=%d"
 	linkFormat              = "link tx arp=%d ipv4=%d ipv6=%d other=%d discover=%d request=%d offer=%d ack=%d"
 	flowFormat              = "TCP flow capacity=%d half_open_expired=%d restarted=%d dial_errors=%d relay_errors=%d"
+	windowLaunchFormat      = "TSS54 WindowServer requests=%d setexec=%d errors=%d pid_matches=%d proxy_exits=%d candidate_calls=%d"
+	recoveryLaunchFormat    = "TSS54 Recovery requests=%d entries=%d errors=%d exits=%d candidate_calls=%d service_errors=%d pending=%d evicted=%d"
 	launchFormat            = "WindowServer startup proxy=%d exec=%d exec_errors=%d last_errno=%d entries=%d reaped=%d abrt=%d"
 	relayFormat             = "TCP relay bytes_out=%d bytes_in=%d client_hello=%d tbsc_hello=%d tbsc_reply=%d"
 	splitFormat             = "TCP split syn=%d established=%d upstream_connected=%d errors=%d"
@@ -33,13 +35,14 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
-	online, boundary, retained bool
-	proxy, exec, execErrors    uint64
-	link                       [8]uint64
+	online, boundary, retained                           bool
+	proxy, exec, execErrors                              uint64
+	windowRequests, launchErrors, pidMatches, proxyExits uint64
+	link                                                 [8]uint64
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [19]string
+	snapshots                                           [21]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -129,10 +132,18 @@ func (b *bootEvidence) checkpoints(w io.Writer) {
 			stage = "signal_observed"
 		case b.windowSpaces > 0:
 			stage = "entry_observed"
+		case d.launchErrors > 0:
+			stage = "launch_error"
+		case d.proxyExits > 0:
+			stage = "proxy_exit_after_request"
+		case d.pidMatches > 0:
+			stage = "pid_match_without_entry"
 		case d.execErrors > 0:
 			stage = "exec_error"
 		case d.exec > 0:
 			stage = "exec_without_entry"
+		case d.windowRequests > 0:
+			stage = "request_without_entry"
 		case d.proxy > 0:
 			stage = "proxy_without_entry"
 		}
@@ -184,6 +195,16 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS54 WindowServer ")):
+		counters, ok := d.numeric(line, 19, windowLaunchFormat, 6)
+		if ok {
+			d.windowRequests = counters[0]
+			d.launchErrors = counters[2]
+			d.pidMatches = counters[3]
+			d.proxyExits = counters[4]
+		}
+	case bytes.HasPrefix(line, []byte("TSS54 Recovery ")):
+		d.numeric(line, 20, recoveryLaunchFormat, 8)
 	case bytes.HasPrefix(line, []byte("WindowServer startup ")):
 		counters, ok := d.numeric(line, 18, launchFormat, 7)
 		if ok {

@@ -24,7 +24,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss53-reims-pvg-fail.log"
+	return "tss54-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -51,12 +51,47 @@ func verifiedWorker(supervisor, expected string) (string, error) {
 	return path, nil
 }
 
+func reimsLabel(line, field, prefix string, labels ...string) string {
+	for _, label := range labels {
+		if strings.Contains(line+" ", " "+field+"="+label+" ") {
+			return prefix + label
+		}
+	}
+
+	return prefix + "unknown"
+}
+
 // Only static labels enter the shareable report. Keep renderer text, addresses,
 // guest input, mapping IDs and shader data in the local raw log.
 func reimsEvent(line string) string {
 	line = strings.TrimPrefix(line, "OFF ")
 
 	switch {
+	case strings.HasPrefix(line, "tss54_property "):
+		return reimsLabel(line, "stage", "display_property_", "identity", "executed", "unsupported")
+	case strings.HasPrefix(line, "tss54_subscription "):
+		if !strings.Contains(line+" ", " readable=true ") {
+			return "subscription_unreadable"
+		}
+
+		switch {
+		case strings.Contains(line+" ", " vbl=true present=true "):
+			return "subscription_vbl_present"
+		case strings.Contains(line+" ", " vbl=true present=false "):
+			return "subscription_vbl"
+		case strings.Contains(line+" ", " vbl=false present=true "):
+			return "subscription_present"
+		case strings.Contains(line+" ", " vbl=false present=false "):
+			return "subscription_no_vbl_or_present"
+		default:
+			return "subscription_unknown"
+		}
+	case strings.HasPrefix(line, "tss54_display "):
+		return reimsLabel(line, "site", "display_snapshot_", "register", "ack", "present", "identity")
+	case strings.HasPrefix(line, "tss54_task "):
+		return reimsLabel(line, "event", "task_", "define", "redefine", "delete", "object_list")
+	case strings.HasPrefix(line, "tss54_surface "):
+		return reimsLabel(line, "event", "surface_", "map", "unmap", "bind", "geometry", "resolved")
 	case strings.HasPrefix(line, "tss53_pixels "):
 		kinds := []string{"texture", "draw", "present"}
 
@@ -204,7 +239,7 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
+	case "tss54_start", "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
 		"tss52_start", "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
 		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
