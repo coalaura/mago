@@ -15,6 +15,7 @@ const normalPolicyNonce = "Ap,LocalPolicyNonceHash"
 // Correlate one boot attempt's actual disk reads with its userspace.
 // WindowServer alone runs in both environments.
 type bootEvidence struct {
+	reims                                   string
 	pending                                 []byte
 	oversized                               bool
 	reads                                   bootReads
@@ -308,6 +309,7 @@ func (b *bootEvidence) report(payloads []bootExtents, w io.Writer) bool {
 		fmt.Fprintf(w, "VMApple | display evidence WindowServer_spaces=%d (entry hints only)\n", b.windowSpaces)
 	}
 
+	fmt.Fprint(w, b.reims)
 	b.checkpoints(w)
 	b.diagnostics.report(w)
 

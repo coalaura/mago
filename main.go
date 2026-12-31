@@ -700,7 +700,7 @@ func execute(ctx context.Context, opts options) error {
 		return newMachine(opts).client(ctx)
 	}
 
-	if !nativeAvailable && (opts.action != "arm64" || !opts.inspectISC && !opts.diagnoseProvisioning) {
+	if !nativeAvailable && (opts.action != "arm64" || arm64.WorkerSHA == "" && !opts.inspectISC && !opts.diagnoseProvisioning) {
 		return errors.New("this development build has no embedded OpenVMM, run the native build first")
 	}
 

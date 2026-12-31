@@ -1,0 +1,178 @@
+package arm64
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const reimsFile = "tss49-reims-pvg-fail.log"
+
+// WorkerSHA is set by the linker only for a split ARM64 diagnostic build.
+// Standard builds keep using the native engine linked into the supervisor.
+var WorkerSHA string
+
+func verifiedWorker(supervisor, expected string) (string, error) {
+	path := filepath.Join(filepath.Dir(supervisor), "mago-tss49-vp.exe")
+
+	file, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open ARM64 worker: %w", err)
+	}
+
+	defer file.Close()
+
+	digest := sha256.New()
+
+	_, err = io.Copy(digest, file)
+	if err != nil {
+		return "", err
+	}
+
+	if fmt.Sprintf("%x", digest.Sum(nil)) != expected {
+		return "", fmt.Errorf("ARM64 worker checksum mismatch for %s", filepath.Base(path))
+	}
+
+	return path, nil
+}
+
+// Only static labels enter the shareable report. Keep renderer text, addresses,
+// guest input, mapping IDs and shader data in the local raw log.
+func reimsEvent(line string) string {
+	line = strings.TrimPrefix(line, "OFF ")
+
+	switch {
+	case strings.HasPrefix(line, "present_capture FAIL "):
+		if strings.Contains(line, " reason=no_resident_content ") || strings.HasSuffix(line, " reason=no_resident_content") {
+			return "capture_no_resident_content"
+		}
+
+		return "capture_failed"
+	case strings.HasPrefix(line, "present capture fail "):
+		if strings.Contains(line, " keep_prior=0 ") {
+			return "capture_without_prior"
+		}
+
+		if strings.Contains(line, " keep_prior=1 ") {
+			return "capture_kept_prior"
+		}
+
+		return "present_capture_failed"
+	case strings.HasPrefix(line, "scanout post_boundary no retain "):
+		return "scanout_no_retain"
+	case strings.HasPrefix(line, "present_capture "):
+		if strings.Contains(line, " src=host_cache ") {
+			return "capture_host_cache"
+		}
+
+		if strings.Contains(line, " src=resident ") {
+			return "capture_resident"
+		}
+	case strings.HasPrefix(line, "present_paint Painted "):
+		return "painted"
+	case strings.HasPrefix(line, "present_paint Unchanged "):
+		return "unchanged"
+	}
+
+	event, _, _ := strings.Cut(line, " ")
+
+	switch event {
+	case "linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
+		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
+		"exec_cmdbuf", "metal_draw", "multi_draw_chain_break", "shader_resource_declared_unbound",
+		"present_black_retain", "present_black", "present_content", "present_order_hold",
+		"present_order_release", "display_clear", "host_cache_store", "host_cache_evict",
+		"present_txn", "present_route", "m2v_store", "m2v_load_seed", "present_paint":
+		return event
+	}
+
+	return ""
+}
+
+func reimsReasons(line string, counts map[string]int) {
+	for field := range strings.FieldsSeq(line) {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok || (key != "reason" && key != "refused_by" && key != "class") {
+			continue
+		}
+
+		switch value {
+		case "engine_draw_not_attempted", "engine_drew_store_lost_it", "engine_draw_no_color0_geom",
+			"draw_mtl_fragment_buffer_miss", "draw_mtl_fragment_mtlb_load", "draw_mtl_fragment_texture_miss",
+			"draw_mtl_no_color_target", "draw_mtl_pipeline_load", "draw_mtl_writeback_none",
+			"draw_mtl_vertex_buffer_miss", "draw_mtl_vertex_texture_miss", "draw_prepare_sampler",
+			"draw_prepare_fragment_mtlb_missing", "draw_prepare_vertex_mtlb_missing", "draw_prepare_geometry_unsupported",
+			"draw_prepare_vertex_translate", "draw_prepare_fragment_translate", "draw_prepare_fragment_buffer_missing",
+			"draw_prepare_vertex_buffer_missing", "draw_prepare_reflected_resource_unsupported",
+			"draw_prepare_attachment_alias_identity_missing", "draw_prepare_chain_resident_identity_missing",
+			"draw_prepare_stage_in_bytes_missing", "draw_prepare_unbound_storage_buffer",
+			"m2v_vertex_translate", "m2v_fragment_translate", "m2v_translation_pending_at_sync_boundary",
+			"vk_engine_init", "vk_engine_draw", "vk_engine_pipeline", "vk_engine_readback",
+			"vk_engine_fence_timeout", "vk_device_lost_exec_submit", "vk_pipeline_driver_refused",
+			"vk_engine_storage_read_resident_absent", "vk_exec_map_readback", "vk_exec_invalidate_readback",
+			"no_resident_content", "draw_prepare_pipeline_missing", "draw_prepare_texture_resolve_missing",
+			"draws_skipped_after_engine_refusal", "frag_declared_descriptor_unbound", "vk_exec_submit",
+			"mapper_ref_texture_seed_cache_geom", "mapper_ref_texture_seed_cache_absent",
+			"no_list_entry", "no_metal", "missing_mtlb", "draw_mtl_core_failed", "draw_mtl_zero_geom",
+			"prior_output_missing", "draw_mtl_vertex_mtlb_load", "render_draw_count_out_of_range",
+			"cpu_portability_write_fail", "dst_stride_below_tight", "translation_deferred",
+			"readback_texel_not_scanout", "accepted_without_executor", "indexed_without_index_buffer":
+			counts[key+"="+value]++
+		default:
+			counts[key+"=unclassified"]++
+		}
+	}
+}
+
+func summarizeReims(dir string) string {
+	file, err := os.Open(filepath.Join(dir, reimsFile))
+	if err != nil {
+		return "VMApple | Reims log unavailable\n"
+	}
+
+	defer file.Close()
+
+	return reimsReport(file)
+}
+
+func reimsReport(reader io.Reader) string {
+	counts := make(map[string]int)
+	lines := 0
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), 4<<20)
+
+	for scanner.Scan() {
+		lines++
+
+		line := scanner.Text()
+
+		event := reimsEvent(line)
+		if event != "" {
+			counts["event="+event]++
+		}
+
+		reimsReasons(line, counts)
+	}
+
+	var output strings.Builder
+
+	fmt.Fprintf(&output, "VMApple | Reims records=%d read_error=%t\n", lines, scanner.Err() != nil)
+	keys := make([]string, 0, len(counts))
+
+	for key := range counts {
+		keys = append(keys, key)
+	}
+
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		fmt.Fprintf(&output, "VMApple | Reims %s count=%d\n", key, counts[key])
+	}
+
+	return output.String()
+}

@@ -161,6 +161,13 @@ func TestRecoveryProbeSeed(t *testing.T) {
 			os.Exit(4)
 		}
 
+		if os.Getenv("MAGO_ARM64_PVG") == "true" {
+			err := os.WriteFile(reimsFile, []byte("OFF present_capture FAIL mid=7 reason=no_resident_content frame_mapping=0 t=18\n"), 0600)
+			if err != nil {
+				os.Exit(5)
+			}
+		}
+
 		fmt.Fprintln(os.Stderr, "VMApple | boot attempt=1 trial=true")
 		os.Exit(0)
 	}
@@ -187,7 +194,7 @@ func TestRecoveryProbeSeed(t *testing.T) {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRecoveryProbeSeed$")
 	cmd.Env = append(os.Environ(), "MAGO_TEST_PROBE_CHILD=yes")
 
-	err = runColdBoot(ctx, cmd, dir, Options{Network: true, TCPMode: "wire", CaptureDir: dir, ProbeRecovery: true})
+	err = runColdBoot(ctx, cmd, dir, Options{Network: true, TCPMode: "wire", CaptureDir: dir, ProbeRecovery: true, PVG: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,5 +212,14 @@ func TestRecoveryProbeSeed(t *testing.T) {
 	report, err := os.ReadFile(filepath.Join(filepath.Dir(paths[0]), "provisioning.txt"))
 	if err != nil || !bytes.Contains(report, []byte("disposable=true recovery_probe=true")) {
 		t.Fatal(err, string(report))
+	}
+
+	names := []string{"runtime.log", "provisioning.txt"}
+
+	for _, name := range names {
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(paths[0]), name))
+		if err != nil || !bytes.Contains(data, []byte("Reims event=capture_no_resident_content count=1")) || bytes.Contains(data, []byte("mid=7")) {
+			t.Fatal(name, err, string(data))
+		}
 	}
 }

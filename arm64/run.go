@@ -146,6 +146,13 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	if WorkerSHA != "" && !opts.DiagnoseProvisioning && !opts.InspectISC {
+		self, err = verifiedWorker(self, WorkerSHA)
+		if err != nil {
+			return err
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -599,6 +606,20 @@ func bootRestoredMachine(ctx context.Context, self, dir string, opts Options, fr
 		defer cancel()
 	}
 
+	// Reims opens relative paths in the worker's private capture directory.
+	// Preserve the original meaning of both disk arguments when changing cwd.
+	if opts.PVG && opts.CaptureDir != "" {
+		rom, err = filepath.Abs(rom)
+		if err != nil {
+			return err
+		}
+
+		dir, err = filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+	}
+
 	cmd := arm64Command(ctx, self, append(args, mode, rom, dir)...)
 	cmd.Stdout = os.Stdout
 
@@ -653,6 +674,15 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 			return err
 		}
 
+		if opts.PVG {
+			capture, err = filepath.Abs(capture)
+			if err != nil {
+				return err
+			}
+
+			cmd.Dir = capture
+		}
+
 		log, err := os.OpenFile(filepath.Join(capture, "runtime.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
@@ -667,6 +697,10 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 		cmd.Stderr = report
 		cmd.Stdout = report
 		fmt.Fprintf(report, "VMApple | framebuffer capture directory %s\n", capture)
+
+		if opts.PVG {
+			fmt.Fprintf(report, "VMApple | Reims local diagnostics %s (raw renderer data)\n", reimsFile)
+		}
 	}
 
 	if opts.ProbeRecovery {
@@ -802,6 +836,15 @@ func runColdBoot(ctx context.Context, cmd *exec.Cmd, dir string, opts Options) e
 	}
 
 	err = cmd.Wait()
+
+	if opts.PVG && capture != "" {
+		evidence.reims = summarizeReims(capture)
+
+		if !track {
+			fmt.Fprint(report, evidence.reims)
+		}
+	}
+
 	fmt.Fprintf(report, "VMApple | supervisor child_exit=%d context=%v result=%v\n", cmd.ProcessState.ExitCode(), ctx.Err(), err)
 
 	if opts.session != nil {

@@ -1,5 +1,15 @@
 --- a/crates/reims-vgpu-observe/src/sink.rs
 +++ b/crates/reims-vgpu-observe/src/sink.rs
+@@ -118,3 +118,3 @@
+     #[cfg(not(any(test, feature = "testing")))]
+-    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss49-reims-pvg-fail.log".to_string())
+ }
+@@ -125,3 +125,3 @@
+     #[cfg(not(any(test, feature = "testing")))]
+-    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss49-reims-pvg-draw.log".to_string())
+ }
 @@ -585,6 +585,49 @@
  }
 
