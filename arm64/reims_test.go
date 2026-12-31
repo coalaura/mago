@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss50-reims-pvg-fail.log" {
+	if name != "tss51-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -136,5 +136,44 @@ metal_draw mrt_request fail task=1 pipe=12 slots=[8, 9]
 		if strings.Contains(got, private) {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestTSS51ReimsStages(t *testing.T) {
+	input := `OFF tss51_mapper seq=2 layout=x19_w20_x21
+OFF tss51_mapper seq=3 layout=x19_w21_x22
+OFF tss51_mapper seq=4 layout=PRIVATE
+OFF tss51_identity seq=2 mapping=3 owner_match=true
+OFF tss51_backing seq=2 resolved=true pages=1
+OFF tss51_descriptor result=accepted
+OFF tss51_descriptor result=PRIVATE
+OFF tss51_target result=built mask=0
+OFF tss51_target result=no_primary_identity
+OFF tss51_engine result=executed
+OFF tss51_engine result=failed
+`
+	got := reimsReport(strings.NewReader(input))
+	expected := []string{
+		"mapper_recovery_layout",
+		"mapper_standard_layout",
+		"mapper_layout_unmatched",
+		"tss51_identity",
+		"mapper_backing_resolved",
+		"type9_accepted",
+		"type9_refused",
+		"type9_target_built",
+		"type9_target_refused",
+		"type9_engine_executed",
+		"type9_engine_failed",
+	}
+
+	for _, label := range expected {
+		if !strings.Contains(got, "event="+label+" count=1\n") {
+			t.Fatal(label, got)
+		}
+	}
+
+	if strings.Contains(got, "PRIVATE") || strings.Contains(got, "mapping=") {
+		t.Fatal(got)
 	}
 }

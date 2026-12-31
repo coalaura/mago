@@ -18,13 +18,13 @@ var WorkerSHA string
 var reimsFile = reimsLogName(WorkerSHA)
 
 // The optional split worker still writes its own TSS49 file. An embedded
-// engine writes the filename configured by native/pvg-observe.patch.
+// engine writes the filename configured by native/pvg-tss51.patch.
 func reimsLogName(workerSHA string) string {
 	if workerSHA != "" {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss50-reims-pvg-fail.log"
+	return "tss51-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -57,6 +57,45 @@ func reimsEvent(line string) string {
 	line = strings.TrimPrefix(line, "OFF ")
 
 	switch {
+	case strings.HasPrefix(line, "tss51_mapper "):
+		switch {
+		case strings.Contains(line+" ", " layout=x19_w20_x21 "):
+			return "mapper_recovery_layout"
+		case strings.Contains(line+" ", " layout=x19_w21_x22 "):
+			return "mapper_standard_layout"
+		default:
+			return "mapper_layout_unmatched"
+		}
+	case strings.HasPrefix(line, "tss51_backing "):
+		if strings.Contains(line+" ", " resolved=true ") {
+			return "mapper_backing_resolved"
+		}
+
+		return "mapper_backing_unresolved"
+	case strings.HasPrefix(line, "tss51_descriptor "):
+		if strings.Contains(line+" ", " result=accepted ") {
+			return "type9_accepted"
+		}
+
+		return "type9_refused"
+	case strings.HasPrefix(line, "tss51_target "):
+		if strings.Contains(line+" ", " result=built ") {
+			return "type9_target_built"
+		}
+
+		return "type9_target_refused"
+	case strings.HasPrefix(line, "tss51_encode "):
+		if strings.Contains(line+" ", " result=ok ") {
+			return "type9_encode_ok"
+		}
+
+		return "type9_encode_failed"
+	case strings.HasPrefix(line, "tss51_engine "):
+		if strings.Contains(line+" ", " result=executed ") {
+			return "type9_engine_executed"
+		}
+
+		return "type9_engine_failed"
 	case strings.HasPrefix(line, "tss50_type9 "):
 		return "type9_sample"
 	case strings.HasPrefix(line, "tss50_capture "):
@@ -104,7 +143,7 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
+	case "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
 		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
 		"exec_cmdbuf", "metal_draw", "multi_draw_chain_break", "shader_resource_declared_unbound",
@@ -125,7 +164,10 @@ func reimsReasons(line string, counts map[string]int) {
 		}
 
 		switch value {
-		case "absent", "table_missing", "unspecified", "invalid_format", "masked", "writable",
+		case "iosurface_validate_mapping_id_mismatch", "iosurface_validate_internal_size_mismatch",
+			"iosurface_validate_internal_owner_mismatch", "iosurface_mapper_internal_mapping_id_read",
+			"iosurface_mapper_internal_owner_read", "iosurface_mapper_internal_size_read",
+			"absent", "table_missing", "unspecified", "invalid_format", "masked", "writable",
 			"rt_wrong_type", "mapper_capture_request_type_mismatch", "surface_write_mapping_not_resident",
 			"present_backing_restaled", "present_backing_never_stored", "ingress_row_unresolved",
 			"mapper_capture_internal_zero", "mapper_capture_internal_kva_invalid", "mapper_capture_mapper_kva_invalid",

@@ -107,6 +107,7 @@ def prepare():
         ("pvg.patch", SOURCE),
         ("pvg-observe.patch", BUILD / "pvg"),
         ("pvg-tss50.patch", BUILD / "pvg"),
+        ("pvg-tss51.patch", BUILD / "pvg"),
     )
     for patch, directory in patches:
         command("patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "native" / patch, cwd=directory)

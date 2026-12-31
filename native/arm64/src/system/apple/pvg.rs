@@ -24,7 +24,7 @@ const IOSFC_IRQ: u32 = 32 + 0x10;
 // producer MMIO write. Keep no reference to the running VP or its TLB.
 #[derive(Default)]
 struct Handoff {
-    regs: Option<[u64; 3]>,
+    regs: Option<[u64; 4]>,
     tables: Option<([u64; 2], u64, u64)>,
     published: u64,
     register_reads: u64,
@@ -241,8 +241,9 @@ unsafe extern "C" fn xreg(ctx: *mut c_void, index: u32, out: *mut u64) -> i32 {
     };
     let slot = match index {
         19 => 0,
-        21 => 1,
-        22 => 2,
+        20 => 1,
+        21 => 2,
+        22 => 3,
         _ => {
             h.misses += 1;
             return -1;
@@ -266,6 +267,7 @@ unsafe extern "C" fn kva(ctx: *mut c_void, mut va: u64, out: *mut u8, len: usize
         return -1;
     };
     let Some((ttbr, tcr, sctlr)) = h.tables else {
+        tss50::kva_miss("no_publisher", len);
         h.misses += 1;
         return -2;
     };
@@ -275,6 +277,7 @@ unsafe extern "C" fn kva(ctx: *mut c_void, mut va: u64, out: *mut u8, len: usize
         || va >> 48 != 0xffff
         || va.checked_add(len as u64).is_none()
     {
+        tss50::kva_miss("range", len);
         h.misses += 1;
         return -1;
     }
@@ -289,15 +292,18 @@ unsafe extern "C" fn kva(ctx: *mut c_void, mut va: u64, out: *mut u8, len: usize
     let mut dst = unsafe { std::slice::from_raw_parts_mut(out, len) };
     while !dst.is_empty() {
         let n = dst.len().min((PAGE - va % PAGE) as usize);
-        let Some(off) = mmu
-            .walk(&m.ram, va, false, Access::Read)
-            .ok()
-            .and_then(|pa| m.board.ram(pa, n))
-        else {
+        let Ok(pa) = mmu.walk(&m.ram, va, false, Access::Read) else {
+            tss50::kva_miss("walk", len);
+            h.misses += 1;
+            return -1;
+        };
+        let Some(off) = m.board.ram(pa, n) else {
+            tss50::kva_miss("outside_ram", len);
             h.misses += 1;
             return -1;
         };
         if m.ram.read_at(off, &mut dst[..n]).is_err() {
+            tss50::kva_miss("read", len);
             h.misses += 1;
             return -1;
         }
@@ -598,7 +604,7 @@ impl Display {
                 .handoff
                 .lock()
                 .map_err(|_| anyhow::anyhow!("PVG mapper unavailable"))?;
-            h.regs = Some([regs[19], regs[21], regs[22]]);
+            h.regs = Some([regs[19], regs[20], regs[21], regs[22]]);
             h.tables = Some((mmu.ttbr, mmu.tcr, mmu.sctlr));
             h.published += 1;
             (h.published, h.register_reads, h.kva_reads, h.misses)
@@ -997,9 +1003,11 @@ mod tests {
         let ctx = std::ptr::from_ref(&mem).cast_mut().cast();
         let mut output = 0;
         assert_eq!(unsafe { xreg(ctx, 19, &mut output) }, -2);
-        mem.handoff.lock().unwrap().regs = Some([1, 2, 3]);
-        assert_eq!(unsafe { xreg(ctx, 21, &mut output) }, 0);
-        assert_eq!(output, 2);
+        mem.handoff.lock().unwrap().regs = Some([1, 2, 3, 4]);
+        for reg in 19..=22 {
+            assert_eq!(unsafe { xreg(ctx, reg, &mut output) }, 0);
+            assert_eq!(output, u64::from(reg - 18));
+        }
         assert_eq!(unsafe { xreg(ctx, 30, &mut output) }, -1);
         let data = [14, 2, 6, 9];
         let mut copy = [0; 4];
