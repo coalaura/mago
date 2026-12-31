@@ -77,3 +77,64 @@ func TestVerifiedWorker(t *testing.T) {
 		t.Fatal("wrong worker accepted")
 	}
 }
+
+func TestReimsLogName(t *testing.T) {
+	name := reimsLogName("")
+	if name != "tss50-reims-pvg-fail.log" {
+		t.Fatal(name)
+	}
+
+	name = reimsLogName("split")
+	if name != "tss49-reims-pvg-fail.log" {
+		t.Fatal(name)
+	}
+}
+
+func TestTSS50LocalDetailsStayLocal(t *testing.T) {
+	input := `OFF tss50_start schema=1
+OFF tss50_type9 occurrence=1 slot=1 prefix_hex=badcafe slot_state=absent
+OFF tss50_type9 occurrence=2 slot_state=PRIVATE
+OFF tss50_publish seq=1 w_map_mask=0x40
+OFF tss50_request seq=1 w21=0x1234 type_match=false
+OFF tss50_capture seq=1 result=mapper_capture_request_type_mismatch
+OFF tss50_drained seq=1 mapping=7 internal=false pages=0
+OFF tss50_ring seq=1 consumer_before=0 consumer_after=1
+OFF tss50_complete seq=1 misses=0
+OFF tss50_capture seq=2 result=accepted
+rt_resolve reason=rt_wrong_type object_type=9
+mapper_capture_fail reason=mapper_capture_request_type_mismatch
+OFF linux_m2v_async done pipe=12 stage=Vertex ok spv=5088
+metal_draw mrt_request fail task=1 pipe=12 slots=[8, 9]
+`
+	got := reimsReport(strings.NewReader(input))
+	expected := []string{
+		"event=type9_sample count=2",
+		"slot_state=absent count=1",
+		"slot_state=unclassified count=1",
+		"event=tss50_publish count=1",
+		"event=tss50_request count=1",
+		"event=tss50_drained count=1",
+		"event=tss50_ring count=1",
+		"event=tss50_complete count=1",
+		"event=mapper_capture_accepted count=1",
+		"event=mapper_capture_declined count=1",
+		"reason=mapper_capture_request_type_mismatch count=1",
+		"reason=rt_wrong_type count=1",
+		"event=shader_translated count=1",
+		"event=mrt_request_failed count=1",
+	}
+
+	for _, want := range expected {
+		if !strings.Contains(got, want+"\n") {
+			t.Fatal(want, got)
+		}
+	}
+
+	privateFields := []string{"badcafe", "PRIVATE", "w21", "seq=", "mask=", "0x1234", "slot=", "slots=", "mapping=", "pages=", "consumer_before="}
+
+	for _, private := range privateFields {
+		if strings.Contains(got, private) {
+			t.Fatal(got)
+		}
+	}
+}

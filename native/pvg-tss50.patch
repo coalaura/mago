@@ -1,0 +1,744 @@
+--- a/crates/reims-vgpu/src/runtime/mod.rs
++++ b/crates/reims-vgpu/src/runtime/mod.rs
+@@ -36,6 +36,8 @@
+ #[allow(clippy::result_large_err, clippy::large_enum_variant)]
+ pub mod compute_session;
+ pub mod decode;
++/// ARM64 capture diagnostics.
++pub mod tss50;
+ pub mod drain;
+ /// The always-on log sink every decline and census writes to
+ /// (`/tmp/reims-vgpu-fail.log`); `line()` is the `REIMS_VGPU_DRAW_LOG=1`-gated tier.
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/tss50.rs
+@@ -0,0 +1,221 @@
++//! Local diagnostics for the ARM64 recovery probe. These functions never
++//! supply registers, alter mapper validation or select a render path.
++use crate::protocol::iosurface_pages::{guest_kernel_va, MAPPER_REQUEST_MAP, MAPPER_REQUEST_UNMAP};
++use std::cell::Cell;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++/// Enable only in the capture worker, before its first MMIO transaction.
++pub fn enable() {
++    ENABLED.store(true, Ordering::Relaxed);
++    crate::observe::off("tss50_start schema=1 descriptor_limit=64 register_values=classified");
++}
++
++pub(crate) fn enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++thread_local! {
++    static PUBLISH: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++fn masks(regs: &[u64; 32]) -> [u32; 3] {
++    let mut matched = [0; 3];
++    // x31 denotes SP/ZR, not a general-purpose candidate.
++    for (i, &v) in regs[..31].iter().enumerate() {
++        let bit = 1u32 << i;
++        match v as u32 {
++            MAPPER_REQUEST_MAP => matched[0] |= bit,
++            MAPPER_REQUEST_UNMAP => matched[1] |= bit,
++            _ => {}
++        }
++        if guest_kernel_va(v) {
++            matched[2] |= bit;
++        }
++    }
++    matched
++}
++
++/// Scope the ID to this thread's synchronous IOSurface producer write.
++pub struct Publication(Option<u64>);
++
++impl Drop for Publication {
++    fn drop(&mut self) {
++        PUBLISH.set(self.0);
++    }
++}
++
++/// Record register classes only. Bit i corresponds to architectural register i.
++pub fn publish(seq: u64, regs: &[u64; 32], bytes: &[u8]) -> Publication {
++    let trace = enabled() && (seq <= 256 || seq.is_power_of_two());
++    let guard = Publication(PUBLISH.replace(trace.then_some(seq)));
++    if trace {
++        let [map, unmap, kva] = masks(regs);
++        let mut word = [0u8; 4];
++        let n = bytes.len().min(word.len());
++        word[..n].copy_from_slice(&bytes[..n]);
++        crate::observe::off(format!(
++            "tss50_publish seq={seq} mmio=0x1018 bytes={} producer={} w_map_mask={map:#010x} w_unmap_mask={unmap:#010x} x_kva_mask={kva:#010x} x19={} x21={} x22={} lr_page_offset={:#x}",
++            bytes.len(), u32::from_le_bytes(word), class(regs[19]), class(regs[21]), class(regs[22]), regs[30] & 0xfff));
++    }
++    guard
++}
++
++fn class(value: u64) -> &'static str {
++    if value == 0 {
++        "zero"
++    } else if guest_kernel_va(value) {
++        "kva"
++    } else if value <= u32::MAX as u64 {
++        "u32"
++    } else {
++        "other"
++    }
++}
++
++/// Counter deltas from just this write, after the temporary handoff is cleared.
++pub fn complete(ok: bool, reads: u64, kva: u64, misses: u64) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!(
++            "tss50_complete seq={seq} access_ok={ok} register_reads={reads} kva_reads={kva} misses={misses}"));
++    }
++}
++
++pub(super) fn ring(state: &crate::model::DeviceState, before: u32) {
++    if let Some(seq) = PUBLISH.get() {
++        let r = &state.iosfc;
++        crate::observe::off(format!(
++            "tss50_ring seq={seq} producer={} consumer_before={before} consumer_after={} capacity={} configured={} pending={} capture_pending={}",
++            r.producer, r.consumer, r.capacity, r.ring_base != 0, state.pending.iosfc, state.mapper_capture.is_some()));
++    }
++}
++
++pub(super) fn drained(
++    state: &crate::model::DeviceState,
++    index: u32,
++    kind: u32,
++    mid: u32,
++    matched: bool,
++) {
++    if let Some(seq) = PUBLISH.get() {
++        let m = state.mappings.get(&mid);
++        crate::observe::off(format!(
++            "tss50_drained seq={seq} index={index} request_type={kind} mapping={mid} capture_matched={matched} mapped={} internal={} pages={} geometry={} width={} height={}",
++            m.is_some_and(|x| x.mapped), m.is_some_and(|x| x.mapping_internal != 0),
++            m.map_or(0, |x| x.page_entries.len()), m.is_some_and(|x| x.has_geom),
++            m.map_or(0, |x| x.width), m.map_or(0, |x| x.height)));
++    }
++}
++
++pub(super) fn capture(producer: u32, result: &'static str) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!(
++            "tss50_capture seq={seq} producer={producer} result={result}"
++        ));
++    }
++}
++
++pub(super) fn request(
++    producer: u32,
++    req: &crate::protocol::iosurface_pages::MapperRequestEntry,
++    mapper: u64,
++    request: u64,
++    internal: u64,
++) {
++    if let Some(seq) = PUBLISH.get() {
++        crate::observe::off(format!(
++            "tss50_request seq={seq} producer={producer} mapping={} request_type={} reserved_zero={} x19={} x21={} w21={:#x} x22={} type_match={} same_pointer={}",
++            req.mapping_id, req.request_type, req.reserved == 0, class(mapper), class(request),
++            request as u32, class(internal), request as u32 == req.request_type, mapper != 0 && mapper == internal));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn register_classes_use_the_same_low_word_as_capture() {
++        let mut regs = [0; 32];
++        regs[1] = 1;
++        regs[21] = (5u64 << 32) | 2;
++        regs[19] = 0xffff_ffff_ffff_1000;
++        regs[31] = 1;
++        assert_eq!(masks(&regs), [2, 1 << 21, 1 << 19]);
++    }
++
++    #[test]
++    fn raw_request_is_correlated_even_when_the_ring_disagrees() {
++        use crate::model::{DeviceId, DeviceState, PAGE_SHIFT_ARM64E};
++        use crate::protocol::endian::st32;
++        use crate::runtime::host::{FakeHost, HostMemory};
++        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++        let mut host = FakeHost::new();
++        let ring = 0x7100_0000;
++        state.iosfc.ring_base = ring;
++        let mut entry = [0; 16];
++        st32(&mut entry, MAPPER_REQUEST_MAP);
++        st32(&mut entry[4..], 777);
++        host.map_range(ring, 16, 0);
++        host.write_gpa(ring, &entry).unwrap();
++        let mut regs = [0; 32];
++        regs[20] = 1;
++        regs[21] = 0xfffffe00_10000000;
++        regs[22] = 0xfffffe00_10001000;
++        for i in [19, 21, 22] {
++            host.set_xreg(i, regs[i as usize]);
++        }
++        let cap = crate::observe::FailCapture::start();
++        enable();
++        let guard = publish(7, &regs, &1u32.to_le_bytes());
++        crate::runtime::mmio::iosfc_write(
++            &mut state,
++            &mut host,
++            crate::model::IOSFC_REG_PRODUCER,
++            1,
++            4,
++        );
++        complete(true, 3, 0, 0);
++        drop(guard);
++        disable_for_test();
++        assert!(state.mapper_capture.is_none());
++        let lines = cap.lines().join("\n");
++        assert!(
++            lines.contains(
++                "tss50_publish seq=7 mmio=0x1018 bytes=4 producer=1 w_map_mask=0x00100000"
++            ),
++            "{lines}"
++        );
++        assert!(
++            lines.contains("tss50_request seq=7 producer=1 mapping=777 request_type=1"),
++            "{lines}"
++        );
++        assert!(
++            lines.contains("x21=kva w21=0x10000000 x22=kva type_match=false"),
++            "{lines}"
++        );
++        assert!(
++            lines.contains(
++                "tss50_capture seq=7 producer=1 result=mapper_capture_request_type_mismatch"
++            ),
++            "{lines}"
++        );
++        assert!(
++            lines.contains(
++                "tss50_complete seq=7 access_ok=true register_reads=3 kva_reads=0 misses=0"
++            ),
++            "{lines}"
++        );
++        assert!(lines.contains("tss50_drained seq=7 index=0 request_type=1 mapping=777 capture_matched=false mapped=true internal=false pages=0"), "{lines}");
++        assert!(
++            lines.contains("tss50_ring seq=7 producer=1 consumer_before=0 consumer_after=1"),
++            "{lines}"
++        );
++        assert_eq!(PUBLISH.get(), None);
++    }
++}
++
++#[cfg(test)]
++pub(super) fn disable_for_test() {
++    ENABLED.store(false, Ordering::Relaxed);
++}
+--- a/crates/reims-vgpu/src/runtime/draw/mod.rs
++++ b/crates/reims-vgpu/src/runtime/draw/mod.rs
+@@ -90,6 +90,7 @@
+ // ladder's two report helpers are its own working parts and only these two
+ // items have callers outside it.
+ mod render_target;
++mod type9;
+ use render_target::{lookup_render_target, ResolvedRenderTarget};
+
+ /// Bind **index** cap for the buffer argument table.
+@@ -2407,7 +2408,15 @@
+         // Resolve both sides independently. The source proves the multisample
+         // attachment's shape; the destination becomes the guest-visible target
+         // that the backend stores and reads back.
+-        let Some(source_target) = lookup_render_target(state, host, task_id, att) else {
++        let pass = type9::Pass {
++            pipe: pipeline_ref,
++            slot,
++            colors: color_slots,
++            resolve: false,
++        };
++        let Some(source_target) =
++            render_target::lookup_in_pass(state, host, task_id, att, Some(pass))
++        else {
+             crate::runtime::drain::note_store_route("mrt_slot_unresolved");
+             return None;
+         };
+@@ -2418,9 +2427,16 @@
+                 level: 0,
+                 ..att
+             };
+-            let Some(resolve_target) =
+-                lookup_render_target(state, host, task_id, resolve_attachment)
+-            else {
++            let Some(resolve_target) = render_target::lookup_in_pass(
++                state,
++                host,
++                task_id,
++                resolve_attachment,
++                Some(type9::Pass {
++                    resolve: true,
++                    ..pass
++                }),
++            ) else {
+                 crate::runtime::drain::note_store_route("mrt_resolve_target_unresolved");
+                 return None;
+             };
+--- a/crates/reims-vgpu/src/runtime/draw/render_target.rs
++++ b/crates/reims-vgpu/src/runtime/draw/render_target.rs
+@@ -741,11 +741,21 @@
+     task_id: u32,
+     att: crate::runtime::render_pass::ColorAttachment,
+ ) -> Option<ResolvedRenderTarget> {
++    lookup_in_pass(state, host, task_id, att, None)
++}
++
++pub(super) fn lookup_in_pass<M: HostMemory + HostOps>(
++    state: &mut DeviceState,
++    host: &M,
++    task_id: u32,
++    att: crate::runtime::render_pass::ColorAttachment,
++    pass: Option<type9::Pass<'_>>,
++) -> Option<ResolvedRenderTarget> {
+     let texture_ref = att.texture_ref;
+     if texture_ref == 0 {
+         return None;
+     }
+-    match resolve_render_target(state, host, task_id, att) {
++    match resolve_render_target(state, host, task_id, att, pass) {
+         Ok(rt) => Some(rt),
+         Err(refusal) => {
+             // Per attachment, per check: the guest re-issues the same pass every
+@@ -774,6 +784,7 @@
+     host: &M,
+     task_id: u32,
+     att: crate::runtime::render_pass::ColorAttachment,
++    pass: Option<type9::Pass<'_>>,
+ ) -> Result<ResolvedRenderTarget, RenderTargetRefusal> {
+     use RenderTargetCause as C;
+     let texture_ref = att.texture_ref;
+@@ -982,6 +993,9 @@
+     if entry.object_type != OBJECT_TYPE_TEXTURE
+         && entry.object_type != OBJECT_TYPE_TEXTURE_GENERATE_MIPMAPS
+     {
++        if let Some(pass) = pass {
++            type9::rejected(state, host, task_id, pass, resolved_ref, entry);
++        }
+         return Err(C::WrongType {
+             object_type: entry.object_type,
+         }
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/draw/type9.rs
+@@ -0,0 +1,261 @@
++//! Diagnostics only. A refusal must remain a refusal even if a probe fails.
++use super::{gva_mem, objects, ColorAttachment, DeviceState, HostMemory};
++use crate::runtime::decode::resource::{
++    decode_render_pipeline_descriptor, ListObjectEntry, OBJECT_TYPE_SERIALIZER_OBJECT,
++};
++use std::fmt::Write;
++use std::sync::Mutex;
++
++#[derive(Clone, Copy)]
++pub(super) struct Pass<'a> {
++    pub pipe: u32,
++    pub slot: u32,
++    pub colors: &'a [(u32, ColorAttachment)],
++    pub resolve: bool,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Key {
++    task: u32,
++    pipe: u32,
++    slot: u32,
++    resolve: bool,
++    base: u32,
++    entry: ListObjectEntry,
++}
++
++// Object references are recycled. A new descriptor address or length is a new
++// sample. Periodic repeats also catch replacement in place at the same address.
++#[derive(Default)]
++struct Samples {
++    keys: Vec<Key>,
++    total: u64,
++}
++
++impl Samples {
++    fn next(&mut self, key: Key) -> Option<u64> {
++        self.total = self.total.saturating_add(1);
++        let fresh = self.keys.len() < 128 && !self.keys.contains(&key);
++        if fresh {
++            self.keys.push(key);
++        }
++        (fresh || self.total.is_power_of_two()).then_some(self.total)
++    }
++}
++
++fn describe_pipeline<M: HostMemory>(
++    state: &DeviceState,
++    host: &M,
++    task: u32,
++    pass: Pass<'_>,
++) -> String {
++    let Some(e) = objects::probe_list_entry(state, host, task, pass.pipe) else {
++        return "pipeline=missing".into();
++    };
++    if e.object_type != OBJECT_TYPE_SERIALIZER_OBJECT || e.descriptor_length > 65536 {
++        return format!(
++            "pipeline=skipped pipe_type={} pipe_len={}",
++            e.object_type, e.descriptor_length
++        );
++    }
++    let Some(bytes) = objects::read_descriptor(state, host, task, &e) else {
++        return "pipeline=unreadable".into();
++    };
++    let Ok(p) = decode_render_pipeline_descriptor(&bytes) else {
++        return "pipeline=undecodable".into();
++    };
++    let status = match p.color_attachments.iter().find(|c| c.slot == pass.slot) {
++        None if !p.has_color_attachment_offset => "table_missing",
++        None => "absent",
++        Some(c) if !c.has_pixel_format => "unspecified",
++        Some(c) if c.pixel_format == 0 => "invalid_format",
++        Some(c) if c.write_mask.bits() == 0 => "masked",
++        Some(_) => "writable",
++    };
++    let mut result = format!(
++        "pipeline=decoded samples={} color_table={} color_count={} slot_state={status}",
++        p.raster_sample_count.max(1),
++        p.has_color_attachment_offset,
++        p.color_attachments.len()
++    );
++    for c in p.color_attachments.iter().take(8) {
++        let _ = write!(
++            result,
++            " pso{}=fmt:{:#x},specified:{},mask:{:#x},blend:{}",
++            c.slot,
++            c.pixel_format,
++            c.has_pixel_format,
++            c.write_mask.bits(),
++            c.blending_enabled
++        );
++    }
++    result
++}
++
++pub(super) fn rejected<M: HostMemory>(
++    state: &DeviceState,
++    host: &M,
++    task: u32,
++    pass: Pass<'_>,
++    base: u32,
++    entry: ListObjectEntry,
++) {
++    if !crate::runtime::tss50::enabled() || entry.object_type != 9 {
++        return;
++    }
++    static SAMPLES: Mutex<Samples> = Mutex::new(Samples {
++        keys: Vec::new(),
++        total: 0,
++    });
++    let key = Key {
++        task,
++        pipe: pass.pipe,
++        slot: pass.slot,
++        resolve: pass.resolve,
++        base,
++        entry,
++    };
++    let Some(n) = SAMPLES.lock().ok().and_then(|mut s| s.next(key)) else {
++        return;
++    };
++    let mut out = format!("tss50_type9 occurrence={n} task={task} pipe={} slot={} role={} base={base} object_type=9 desc_len={}",
++        pass.pipe, pass.slot, if pass.resolve { "resolve" } else { "source" }, entry.descriptor_length);
++    for &(slot, a) in pass.colors.iter().take(8) {
++        let _ = write!(
++            out,
++            " color{slot}=ref:{},resolve:{},level:{},slice:{},plane:{},load:{},store:{}",
++            a.texture_ref,
++            a.resolve_texture_ref,
++            a.level,
++            a.slice,
++            a.depth_plane,
++            a.load_action,
++            a.store_action
++        );
++    }
++    let mut buf = [0u8; 64];
++    let len = (entry.descriptor_length as usize).min(buf.len());
++    if len != 0
++        && entry.descriptor_gva.checked_add(len as u64).is_some()
++        && gva_mem::try_read_task_gva_by_id(
++            host,
++            &state.tasks,
++            task,
++            entry.descriptor_gva,
++            &mut buf[..len],
++            state.page_shift,
++        )
++        .is_ok()
++    {
++        let _ = write!(out, " prefix_bytes={len} prefix_hex=");
++        for byte in &buf[..len] {
++            let _ = write!(out, "{byte:02x}");
++        }
++    } else {
++        out.push_str(" prefix_bytes=0 prefix_unreadable=true");
++    }
++    out.push(' ');
++    out.push_str(&describe_pipeline(state, host, task, pass));
++    crate::observe::off(out);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn sample_recycled_and_repeated_refs_with_a_hard_bound() {
++        let mut s = Samples::default();
++        let mut key = Key {
++            task: 1,
++            pipe: 12,
++            slot: 1,
++            resolve: false,
++            base: 9,
++            entry: ListObjectEntry {
++                object_type: 9,
++                descriptor_length: 16,
++                descriptor_gva: 0x190,
++            },
++        };
++        assert_eq!(s.next(key), Some(1));
++        assert_eq!(s.next(key), Some(2));
++        assert_eq!(s.next(key), None);
++        assert_eq!(s.next(key), Some(4));
++        key.entry.descriptor_gva += 16;
++        assert_eq!(s.next(key), Some(5));
++        for n in 0..10000 {
++            key.base = n;
++            s.next(key);
++        }
++        assert_eq!(s.keys.len(), 128);
++    }
++
++    #[test]
++    fn traces_type9_slot_and_bounded_prefix_without_accepting_it() {
++        use crate::model::{DeviceId, PAGE_SHIFT_ARM64E};
++        use crate::protocol::endian::st32;
++        use crate::runtime::decode::resource::{
++            list_object_entry_offset, OBJECT_LIST_ENTRY_LEN, PIPELINE_TAG_COLOR_ATTACH_OFFSET,
++            PIPELINE_TAG_VERTEX_FUNC, SERIALIZER_OBJECT_RENDER_PIPELINE,
++        };
++        use crate::runtime::gva_mem::{define_task_pages_arm64e, write_task_gva_arm64e};
++        use crate::runtime::host::FakeHost;
++        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
++        let mut host = FakeHost::new();
++        define_task_pages_arm64e(&mut host, &mut state, 4, 16);
++        assert!(state.set_object_list(1, 0, 256));
++
++        let mut pipe = [0u8; 37];
++        st32(&mut pipe, SERIALIZER_OBJECT_RENDER_PIPELINE);
++        st32(&mut pipe[4..], 37);
++        st32(&mut pipe[8..], 13);
++        pipe[16..19].copy_from_slice(&[2, PIPELINE_TAG_COLOR_ATTACH_OFFSET, 4]);
++        st32(&mut pipe[19..], 13);
++        pipe[23..25].copy_from_slice(&[PIPELINE_TAG_VERTEX_FUNC, 4]);
++        st32(&mut pipe[25..], 2);
++        for (reference, tag, address, data) in [
++            (19, 9u8, 0x1000u64, &[0x35; 96][..]),
++            (12, OBJECT_TYPE_SERIALIZER_OBJECT, 0x2000, &pipe[..]),
++        ] {
++            let mut list = [0u8; OBJECT_LIST_ENTRY_LEN];
++            st32(&mut list, u32::from(tag) | ((data.len() as u32) << 8));
++            list[4..].copy_from_slice(&address.to_le_bytes());
++            let off = list_object_entry_offset(reference, 256).unwrap();
++            write_task_gva_arm64e(&mut host, &state.tasks[1], off, &list);
++            write_task_gva_arm64e(&mut host, &state.tasks[1], address, data);
++        }
++        let att = ColorAttachment {
++            texture_ref: 19,
++            ..Default::default()
++        };
++        let pass = Pass {
++            pipe: 12,
++            slot: 1,
++            colors: &[(1, att)],
++            resolve: false,
++        };
++        let cap = crate::observe::FailCapture::start();
++        crate::runtime::tss50::enable();
++        let rt = super::super::render_target::lookup_in_pass(&mut state, &host, 1, att, Some(pass));
++        crate::runtime::tss50::disable_for_test();
++        assert!(rt.is_none());
++        assert!(cap.one("rt_resolve").contains("object_type=9"));
++        let lines = cap.lines();
++        let detail = lines
++            .iter()
++            .find(|line| line.starts_with("OFF tss50_type9 "))
++            .unwrap();
++        assert!(
++            detail.contains("pipe=12 slot=1 role=source base=19 object_type=9 desc_len=96"),
++            "{detail}"
++        );
++        assert!(
++            detail.contains(&format!(
++                "prefix_bytes=64 prefix_hex={} pipeline=decoded",
++                "35".repeat(64)
++            )),
++            "{detail}"
++        );
++        assert!(detail.contains("slot_state=absent"), "{detail}");
++    }
++}
+--- a/crates/reims-vgpu/src/runtime/mapper/mod.rs
++++ b/crates/reims-vgpu/src/runtime/mapper/mod.rs
+@@ -17,6 +17,7 @@
+     MAPPER_REQUEST_UNMAP,
+ };
+ use crate::runtime::host::{HostMemory, HostOps, MemError};
++use crate::runtime::tss50;
+
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum MapperDecline {
+@@ -197,17 +198,26 @@
+     producer: u32,
+ ) -> Option<MapperCapture> {
+     if producer == 0 || state.iosfc.ring_base == 0 {
++        tss50::capture(producer, "ring_not_ready");
+         return None;
+     }
+-    let entry_off = mapper_request_published_entry_offset(producer)?;
++    let entry_off = mapper_request_published_entry_offset(producer).or_else(|| {
++        tss50::capture(producer, "invalid_offset");
++        None
++    })?;
+     let mut e = [0u8; MAPPER_REQUEST_ENTRY_LEN];
+     host.read_gpa(state.iosfc.ring_base + entry_off, &mut e)
++        .inspect_err(|_| tss50::capture(producer, "ring_read"))
+         .ok()?;
+-    let request = decode_mapper_request_entry(&e).ok()?;
++    let request = decode_mapper_request_entry(&e)
++        .inspect_err(|_| tss50::capture(producer, "ring_decode"))
++        .ok()?;
+     if request.request_type != MAPPER_REQUEST_MAP && request.request_type != MAPPER_REQUEST_UNMAP {
++        tss50::capture(producer, "unknown_request");
+         return None;
+     }
+     if !crate::model::is_mapping_id(request.mapping_id) {
++        tss50::capture(producer, "invalid_mapping");
+         return None;
+     }
+
+@@ -221,13 +231,15 @@
+         Ok(value) => value,
+         Err(error) => {
+             let decline = MapperDecline::CaptureMapperXregRead(error);
++            tss50::capture(producer, crate::observe::Decline::slug(&decline));
+             return capture_xreg_failed(mid, producer, decline);
+         }
+     };
+-    let rtype = match host.read_xreg(MAPPER_CAPTURE_REG_REQUEST_TYPE) {
+-        Ok(value) => value as u32,
++    let raw_type = match host.read_xreg(MAPPER_CAPTURE_REG_REQUEST_TYPE) {
++        Ok(value) => value,
+         Err(error) => {
+             let decline = MapperDecline::CaptureRequestTypeXregRead(error);
++            tss50::capture(producer, crate::observe::Decline::slug(&decline));
+             return capture_xreg_failed(mid, producer, decline);
+         }
+     };
+@@ -235,11 +247,15 @@
+         Ok(value) => value,
+         Err(error) => {
+             let decline = MapperDecline::CaptureInternalXregRead(error);
++            tss50::capture(producer, crate::observe::Decline::slug(&decline));
+             return capture_xreg_failed(mid, producer, decline);
+         }
+     };
++    tss50::request(producer, &request, mapper, raw_type, internal);
++    let rtype = raw_type as u32;
+     if rtype != request.request_type {
+         let decline = MapperDecline::CaptureRequestTypeMismatch;
++        tss50::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -253,6 +269,7 @@
+     }
+     if internal == 0 {
+         let decline = MapperDecline::CaptureInternalZero;
++        tss50::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -264,6 +281,7 @@
+     }
+     if !guest_kernel_va(internal) {
+         let decline = MapperDecline::CaptureInternalKvaInvalid;
++        tss50::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -276,6 +294,7 @@
+     }
+     if mapper != 0 && !guest_kernel_va(mapper) {
+         let decline = MapperDecline::CaptureMapperKvaInvalid;
++        tss50::capture(producer, crate::observe::Decline::slug(&decline));
+         note_capture_fail(
+             mid,
+             crate::observe::Decline::slug(&decline),
+@@ -292,6 +311,7 @@
+         Ok(f) => f,
+         Err(status) => {
+             let reason = refusal_reason(&status);
++            tss50::capture(producer, reason);
+             note_capture_fail(
+                 mid,
+                 reason,
+@@ -308,6 +328,7 @@
+     let status = validate_mapper_internal(&mem, mid, &fields);
+     if status != iosurface_pages::Status::Ok {
+         let reason = refusal_reason(&status);
++        tss50::capture(producer, reason);
+         note_capture_fail(
+             mid,
+             reason,
+@@ -320,6 +341,7 @@
+         return None;
+     }
+
++    tss50::capture(producer, "accepted");
+     Some(MapperCapture {
+         producer,
+         mapper_device_kva: mapper,
+--- a/crates/reims-vgpu/src/runtime/mmio.rs
++++ b/crates/reims-vgpu/src/runtime/mmio.rs
+@@ -280,6 +280,7 @@
+         IOSFC_REG_DESC_TABLE => state.iosfc.desc_table = data,
+         IOSFC_REG_PRODUCER => {
+             let producer = data as u32;
++            let before = state.iosfc.consumer;
+             state.iosfc.producer = producer;
+             if state.iosfc.consumer != producer {
+                 // Capture MappingInternal* while x19/x21/x22 still hold the
+@@ -294,6 +295,7 @@
+                 // Deliver enqueued IRQs / scanout actions on the main loop.
+                 host.schedule_bh();
+             }
++            crate::runtime::tss50::ring(state, before);
+         }
+         IOSFC_REG_CONSUMER => state.iosfc.consumer = data as u32,
+         _ => {}
+--- a/crates/reims-vgpu/src/runtime/drain/mod.rs
++++ b/crates/reims-vgpu/src/runtime/drain/mod.rs
+@@ -6920,6 +6920,13 @@
+                     });
+                 }
+             }
++            // The producer callback captures the last published entry only.
++            if idx + 1 == end {
++                crate::runtime::tss50::drained(
++                    state, idx, rtype, mapping_id,
++                    cap.is_some_and(|c| c.request_type == rtype),
++                );
++            }
+             consumer = idx.wrapping_add(1);
+         }
+     } else {

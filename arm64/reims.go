@@ -11,11 +11,21 @@ import (
 	"strings"
 )
 
-const reimsFile = "tss49-reims-pvg-fail.log"
-
 // WorkerSHA is set by the linker only for a split ARM64 diagnostic build.
 // Standard builds keep using the native engine linked into the supervisor.
 var WorkerSHA string
+
+var reimsFile = reimsLogName(WorkerSHA)
+
+// The optional split worker still writes its own TSS49 file. An embedded
+// engine writes the filename configured by native/pvg-observe.patch.
+func reimsLogName(workerSHA string) string {
+	if workerSHA != "" {
+		return "tss49-reims-pvg-fail.log"
+	}
+
+	return "tss50-reims-pvg-fail.log"
+}
 
 func verifiedWorker(supervisor, expected string) (string, error) {
 	path := filepath.Join(filepath.Dir(supervisor), "mago-tss49-vp.exe")
@@ -47,6 +57,18 @@ func reimsEvent(line string) string {
 	line = strings.TrimPrefix(line, "OFF ")
 
 	switch {
+	case strings.HasPrefix(line, "tss50_type9 "):
+		return "type9_sample"
+	case strings.HasPrefix(line, "tss50_capture "):
+		if strings.Contains(line+" ", " result=accepted ") {
+			return "mapper_capture_accepted"
+		}
+
+		return "mapper_capture_declined"
+	case strings.HasPrefix(line, "linux_m2v_async done ") && strings.Contains(line, " ok spv="):
+		return "shader_translated"
+	case strings.HasPrefix(line, "metal_draw mrt_request fail "):
+		return "mrt_request_failed"
 	case strings.HasPrefix(line, "present_capture FAIL "):
 		if strings.Contains(line, " reason=no_resident_content ") || strings.HasSuffix(line, " reason=no_resident_content") {
 			return "capture_no_resident_content"
@@ -82,7 +104,8 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
+	case "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
+		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
 		"exec_cmdbuf", "metal_draw", "multi_draw_chain_break", "shader_resource_declared_unbound",
 		"present_black_retain", "present_black", "present_content", "present_order_hold",
@@ -97,12 +120,16 @@ func reimsEvent(line string) string {
 func reimsReasons(line string, counts map[string]int) {
 	for field := range strings.FieldsSeq(line) {
 		key, value, ok := strings.Cut(field, "=")
-		if !ok || (key != "reason" && key != "refused_by" && key != "class") {
+		if !ok || (key != "reason" && key != "refused_by" && key != "class" && key != "slot_state") {
 			continue
 		}
 
 		switch value {
-		case "engine_draw_not_attempted", "engine_drew_store_lost_it", "engine_draw_no_color0_geom",
+		case "absent", "table_missing", "unspecified", "invalid_format", "masked", "writable",
+			"rt_wrong_type", "mapper_capture_request_type_mismatch", "surface_write_mapping_not_resident",
+			"present_backing_restaled", "present_backing_never_stored", "ingress_row_unresolved",
+			"mapper_capture_internal_zero", "mapper_capture_internal_kva_invalid", "mapper_capture_mapper_kva_invalid",
+			"engine_draw_not_attempted", "engine_drew_store_lost_it", "engine_draw_no_color0_geom",
 			"draw_mtl_fragment_buffer_miss", "draw_mtl_fragment_mtlb_load", "draw_mtl_fragment_texture_miss",
 			"draw_mtl_no_color_target", "draw_mtl_pipeline_load", "draw_mtl_writeback_none",
 			"draw_mtl_vertex_buffer_miss", "draw_mtl_vertex_texture_miss", "draw_prepare_sampler",

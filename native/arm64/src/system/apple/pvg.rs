@@ -8,6 +8,7 @@ use guestmem::GuestMemory;
 use pvg::qemu::{abi::*, host_ops::ReimsVgpuHostOps};
 use pvg::runtime::drain::{Arrival, Ring, arrival};
 use pvg::runtime::host::{HostAction, HostActionKind, HostMemory, MemError};
+use pvg::runtime::tss50;
 use std::ffi::c_void;
 use std::sync::{
     Mutex,
@@ -501,6 +502,9 @@ impl Drop for Display {
 }
 impl Display {
     pub fn new(board: Board, ram: &GuestMemory) -> Result<Self> {
+        if std::env::var_os("MAGO_ARM64_CAPTURE").is_some_and(|p| !p.is_empty()) {
+            tss50::enable();
+        }
         let hz = std::env::var("MAGO_ARM64_PVG_HZ").unwrap_or_default();
         let period = refresh_period(if hz.is_empty() { 0 } else { hz.parse()? })?;
         let mem = Box::new(Memory {
@@ -588,7 +592,7 @@ impl Display {
         buf: &mut [u8],
         cache: &mut Cache,
     ) -> Result<()> {
-        {
+        let (seq, reads, kva, misses) = {
             let mut h = self
                 .mem
                 .handoff
@@ -597,7 +601,9 @@ impl Display {
             h.regs = Some([regs[19], regs[21], regs[22]]);
             h.tables = Some((mmu.ttbr, mmu.tcr, mmu.sctlr));
             h.published += 1;
-        }
+            (h.published, h.register_reads, h.kva_reads, h.misses)
+        };
+        let _publication = tss50::publish(seq, regs, buf);
         let status = self.access(false, 0x1018, buf, false, cache);
         let mut h = self
             .mem
@@ -606,6 +612,13 @@ impl Display {
             .map_err(|_| anyhow::anyhow!("PVG mapper unavailable"))?;
         h.regs = None;
         h.tables = None;
+        let delta = (
+            h.register_reads - reads,
+            h.kva_reads - kva,
+            h.misses - misses,
+        );
+        drop(h);
+        tss50::complete(status.is_ok(), delta.0, delta.1, delta.2);
         status
     }
     pub fn access(
