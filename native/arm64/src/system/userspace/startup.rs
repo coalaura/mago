@@ -17,6 +17,7 @@ pub(super) fn recovery(name: &str) -> bool {
             | "OSInstallerLoginSession"
             | "OSInstallerProgress"
             | "recoveryosd"
+            | "recoveryos_agent"
             | "Recovery"
             | "RecoveryOS"
             | "Recovery Assistant"

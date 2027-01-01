@@ -174,6 +174,7 @@ pub(super) fn focus_image(name: &str) -> bool {
     matches!(
         name,
         "recoveryosd"
+            | "recoveryos_agent"
             | "security"
             | "securityd"
             | "trustd"
@@ -241,7 +242,7 @@ impl Session {
         }
     }
 
-    fn job_label(&self, job: usize) -> &str {
+    pub(super) fn job_label(&self, job: usize) -> &str {
         if job == 0 {
             return "none";
         }

@@ -194,6 +194,7 @@ pub struct Vp {
     instructions: u64,
     idle_ticks: u64,
     clock: Clock,
+    display_divisor: u64,
     entries: u64,
     assists: u64,
     breakdown: AssistCounts,
@@ -245,6 +246,22 @@ impl Vp {
         }
         let install = matches!(&boot.target, Target::Xnu(dev) if dev.install && !dev.disk_boot);
         let clock = Clock::new(install, wall_clock);
+        // Keep ordinary boots, restores, virtual time and pre-scanout timing
+        // unchanged. The parent watchdog and host I/O stay on real time.
+        let display_divisor = if xnu_disk_boot
+            && wall_clock
+            && std::env::var("MAGO_ARM64_PROBE_ISC").as_deref() == Ok("1")
+        {
+            match std::env::var("MAGO_PVG_CLOCK_DIVISOR").as_deref() {
+                Ok("2") => 2,
+                Ok("4") => 4,
+                Ok("8") => 8,
+                Ok("1") | Err(_) => 1,
+                _ => bail!("MAGO_PVG_CLOCK_DIVISOR must be 1, 2, 4 or 8"),
+            }
+        } else {
+            1
+        };
         if clock == Clock::AwaitMux {
             eprintln!("VMApple | restore clock virtual until USB mux session");
         }
@@ -278,6 +295,7 @@ impl Vp {
             instructions: 0,
             idle_ticks: 0,
             clock,
+            display_divisor,
             entries: 0,
             assists: 0,
             breakdown: AssistCounts::default(),
@@ -550,6 +568,7 @@ impl Vp {
             let high = timer.ctl & 3 == 1 && now >= timer.compare;
             if high != timer.pending {
                 if high && let Some(trace) = &mut self.userspace_trace {
+                    trace.schedule.deadline(intid as u32, now - timer.compare);
                     trace.schedule.timer(intid as u32);
                 }
                 self.gic.cpu.set_ppi_irq(intid, high);
@@ -612,10 +631,11 @@ impl Vp {
                 && dev.disk_boot
             {
                 let transition = dev.service_boot(ram, &mut self.cache, &self.gic.dist)?;
-                if let Some(trace) = &mut self.userspace_trace
-                    && dev.has_scanout()
-                {
-                    trace.schedule.scanout(self.instructions);
+                if dev.has_scanout() {
+                    self.clock.display(&self.start, self.display_divisor);
+                    if let Some(trace) = &mut self.userspace_trace {
+                        trace.schedule.scanout(self.instructions);
+                    }
                 }
                 if transition || dev.host_stop {
                     self.frame.exclusive_size = 0;
@@ -818,10 +838,11 @@ impl Vp {
                             dev.observe_video(ram, 0, Some(&self.mmu));
                         }
                         let transition = dev.service_boot(ram, &mut self.cache, &self.gic.dist)?;
-                        if let Some(trace) = &mut self.userspace_trace
-                            && dev.has_scanout()
-                        {
-                            trace.schedule.scanout(self.instructions);
+                        if dev.has_scanout() {
+                            self.clock.display(&self.start, self.display_divisor);
+                            if let Some(trace) = &mut self.userspace_trace {
+                                trace.schedule.scanout(self.instructions);
+                            }
                         }
                         if transition {
                             self.frame.exclusive_size = 0;

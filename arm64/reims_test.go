@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss58-reims-pvg-fail.log" {
+	if name != "tss59-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -523,5 +523,56 @@ func TestPressureReport(t *testing.T) {
 
 	if strings.Contains(out.String(), "TSS58") || strings.Contains(out.String(), "marker_access=") || strings.Contains(out.String(), "send118_pending=") {
 		t.Fatal(out.String())
+	}
+}
+
+func TestRecoveryProbeReport(t *testing.T) {
+	var (
+		b   bootEvidence
+		out strings.Builder
+	)
+
+	rows := []string{
+		"TSS59 scheduler post=1 context_changes=1 deadlines=1 late_1ms=1 max_guest_late_us=1 max_host_ack_us=1",
+		"TSS59 logging tracked=1 switches=1 lost=1 rx_seen=1 rx_idle_ms=1 write_seen=1 write_idle_ms=1",
+		"TSS59 agent entries=1 calls=1 returns=1 errors=1 mach=1 ws_candidates=1 logs=1 exits=1",
+		"TSS59 carrier deferred=1 generation=1 up=1 notified=1 acknowledged=1 irq_pending=1 gen_reads=1 intx_masked=1",
+	}
+
+	for _, row := range rows {
+		b.observe([]byte("VMApple | " + row + " PRIVATE"))
+	}
+
+	b.observe([]byte("VMApple | TSS59 agent entries=99 calls=PRIVATE"))
+	b.diagnostics.report(&out)
+	b.checkpoints(&out)
+
+	for _, row := range rows {
+		if !strings.Contains(out.String(), row+"\n") || strings.Contains(out.String(), "PRIVATE") {
+			t.Fatal(row, out.String())
+		}
+	}
+
+	if !strings.Contains(out.String(), "agent entered=true") || !strings.Contains(out.String(), "notification sent=true isr_read=true") {
+		t.Fatal(out.String())
+	}
+
+	b.observe([]byte("VMApple | boot attempt=2"))
+	out.Reset()
+	b.checkpoints(&out)
+	b.diagnostics.report(&out)
+
+	if strings.Contains(out.String(), "TSS59") || strings.Contains(out.String(), "agent entered=") {
+		t.Fatal(out.String())
+	}
+}
+
+func TestReimsCostsAndPixelMilestone(t *testing.T) {
+	cost := "tss59_cost drains=1024 packets=8 decode_us=500 submits=2 submit_us=1 fences=3 fence_us=5 max_fence_us=2 map_us=7 readbacks=20 readback_us=21 reused=19 present_us=55 max_present_us=44 inclusive=1"
+	input := "OFF " + cost + " PRIVATE\nOFF tss59_cost drains=9999 PRIVATE\nOFF present_content rgb_nz=333 t=53\nOFF present_content rgb_nz=1200 t=91\nOFF present_content rgb_nz=7000 t=192\n"
+	out := reimsReport(strings.NewReader(input))
+
+	if !strings.Contains(out, cost+"\n") || !strings.Contains(out, "first_over_1024 sample=2 reims_ms=91") || strings.Contains(out, "PRIVATE") {
+		t.Fatal(out)
 	}
 }

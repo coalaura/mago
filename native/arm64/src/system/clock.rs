@@ -6,6 +6,9 @@ pub(super) enum Clock {
     Virtual,
     AwaitMux,
     Host,
+    // Optional Recovery timing experiment. The counter keeps its value at
+    // handoff. Only subsequent host-time deltas are divided.
+    Display { origin: u64, divisor: u64 },
     Slew { host: u64, guest: u64 },
 }
 
@@ -18,6 +21,16 @@ impl Clock {
         }
     }
 
+    pub fn display(&mut self, start: &std::time::Instant, divisor: u64) {
+        if *self == Self::Host && matches!(divisor, 2 | 4 | 8) {
+            let origin = (start.elapsed().as_nanos() * super::HZ as u128 / 1_000_000_000) as u64;
+            *self = Self::Display { origin, divisor };
+            eprintln!(
+                "VMApple | tss59_clock phase=first_scanout divisor={divisor} origin={origin}"
+            );
+        }
+    }
+
     pub fn virtual_time(self) -> bool {
         matches!(self, Self::Virtual | Self::AwaitMux)
     }
@@ -25,6 +38,9 @@ impl Clock {
     // At most one extra or withheld tick per eight host ticks. Both
     // directions advance monotonically and meet the host without overshoot.
     pub fn ticks(self, now: u64) -> u64 {
+        if let Self::Display { origin, divisor } = self {
+            return origin + now.saturating_sub(origin) / divisor;
+        }
         let Self::Slew { host, guest } = self else {
             return now;
         };
@@ -41,6 +57,32 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_epoch_is_continuous_and_one_way() {
+        let start = std::time::Instant::now();
+        for mut c in [
+            Clock::Virtual,
+            Clock::AwaitMux,
+            Clock::Slew { host: 5, guest: 1 },
+        ] {
+            let original = c;
+            c.display(&start, 4);
+            assert_eq!(c, original);
+        }
+        let mut c = Clock::Host;
+        c.display(&start, 1);
+        assert_eq!(c, Clock::Host);
+        c.display(&start, 4);
+        let Clock::Display { origin, .. } = c else {
+            panic!()
+        };
+        c.display(&start, 2);
+        for n in 0..100 {
+            assert_eq!(c.ticks(origin + n), origin + n / 4);
+        }
+        assert!(!c.virtual_time());
+    }
 
     #[test]
     fn install_only_and_explicit_override() {

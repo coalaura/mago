@@ -7,6 +7,9 @@ use std::{cell::Cell, time::Instant};
 #[derive(Default, Clone, Copy)]
 pub(super) struct Probe {
     buffer: Option<(u64, u32)>,
+    send_only: bool,
+    kernel: u64,
+    watch_window: bool,
     send_timeout: Option<u32>,
     client_hint: Option<u64>,
     create: bool,
@@ -25,6 +28,21 @@ struct ServerRequest {
 
 #[derive(Default)]
 pub(super) struct Pressure {
+    // TPIDR_EL1 tokens never leave the observer. Count re-entry only
+    // between a matching SVC and return, without inferring run queue state.
+    in_kernel: BTreeMap<u64, (u64, u64, u64)>,
+    redispatches: u64,
+    receive_at: Option<Instant>,
+    write_at: Option<Instant>,
+    lost_sends: u64,
+    agent_entries: u64,
+    agent_calls: u64,
+    agent_returns: u64,
+    agent_mach: u64,
+    agent_errors: u64,
+    agent_ws: u64,
+    agent_logs: u64,
+    agent_exits: u64,
     send: u64,
     sent: u64,
     timeouts: u64,
@@ -103,18 +121,40 @@ fn header(buf: Option<(u64, u32)>, ram: &GuestMemory, live: &Mmu) -> Option<(u32
 }
 
 fn log_send(c: &Call) -> bool {
-    c.mach.2 == 118 && c.mach.0 != 0 && c.mach.1 == 0 && check::monitor(c.space.startup_hint())
+    c.probe.send_only && c.mach.2 == 118 && c.mach.0 != 0
 }
 
 impl Pressure {
     pub(super) fn forget(&mut self, seq: u64) {
         self.stages.remove(&seq);
+        let before = self.in_kernel.len();
+        self.in_kernel.retain(|_, (_, s, _)| *s != seq);
+        self.lost_sends += (before - self.in_kernel.len()) as u64;
     }
 }
 
 impl Session {
+    pub(in super::super) fn switched_kernel(&mut self, token: u64) {
+        let p = &mut self.pressure;
+        if let Some((_, _, n)) = p.in_kernel.get_mut(&token) {
+            *n += 1;
+            p.redispatches += 1;
+        }
+    }
+
+    pub(super) fn agent_started(&mut self, space: u64) {
+        self.pressure.agent_entries += 1;
+        eprintln!("VMApple | tss59_agent_entry space={space} at={}", self.now);
+    }
+
+    pub(super) fn agent_exit(&mut self, code: u8) {
+        self.pressure.agent_exits += 1;
+        eprintln!("VMApple | tss59_agent_exit status={code} at={}", self.now);
+    }
+
     pub(super) fn drop_probes(&mut self, space: u64) {
         let p = &mut self.pressure;
+        p.in_kernel.retain(|_, (id, _, _)| *id != space);
         p.gaps.retain(|(id, _), _| *id != space);
         p.servers.retain(|(id, _), _| *id != space);
         p.stages.retain(|seq, _| {
@@ -161,16 +201,49 @@ impl Session {
             };
             c.probe.create = flags & 0x200 != 0;
         }
-        if c.op != "mach_msg2" || !check::monitor(image) {
+        let (port, recv, id) = c.mach;
+        let p = &mut self.pressure;
+        if image == "recoveryos_agent" {
+            p.agent_calls += 1;
+            p.agent_mach += u64::from(c.op == "mach_msg2");
+            if sampled(p.agent_calls) || port != 0 && p.agent_mach <= 192 {
+                eprintln!(
+                    "VMApple | tss59_agent seq={} space={} thread={} selector={} send={port} recv={recv} id={id} at={}",
+                    c.seq, c.space.id, c.thread, c.selector, self.now
+                );
+            }
+        }
+        if c.op != "mach_msg2" {
             return;
         }
-        let p = &mut self.pressure;
-        let (port, recv, id) = c.mach;
+        c.probe.send_only = f.x[1] & 3 == 1;
+        if image == "WindowServer"
+            && recv != 0
+            && p.agent_calls > p.agent_returns
+            && self
+                .pending
+                .values()
+                .any(|q| q.space.startup_hint() == "recoveryos_agent" && q.mach.0 != 0)
+        {
+            c.probe.buffer = receive_buffer(f, ram, m);
+            // Capture only when a client is pending. Recheck it on return.
+            c.probe.watch_window = true;
+        }
         if recv != 0 && matches!(image, "securityd" | "security" | "syslogd") {
             c.probe.buffer = receive_buffer(f, ram, m);
         }
         if log_send(c) {
             p.send += 1;
+            p.agent_logs += u64::from(image == "recoveryos_agent");
+            if f.tpidr_el1 != 0 && p.in_kernel.len() < LIMIT {
+                c.probe.kernel = f.tpidr_el1;
+                if p.in_kernel
+                    .insert(c.probe.kernel, (c.space.id, c.seq, 0))
+                    .is_some()
+                {
+                    p.lost_sends += 1;
+                }
+            }
             c.probe.send_timeout = (f.x[1] & 16 != 0).then_some(f.x[7] as u32);
             // Identify overlap on the same thread, without guessing if a
             // different worker thread logged on behalf of this request.
@@ -242,6 +315,7 @@ impl Session {
         match image {
             "syslogd" if id == 118 => {
                 p.received += 1;
+                p.receive_at = Some(Instant::now());
                 if !sampled(p.received) {
                     return;
                 }
@@ -312,7 +386,45 @@ impl Session {
                 self.now
             );
         }
-        if !check::monitor(image) {
+        if image == "recoveryos_agent" {
+            let p = &mut self.pressure;
+            p.agent_returns += 1;
+            p.agent_errors += u64::from(error != 0);
+            if sampled(p.agent_returns)
+                || c.age_ms() >= 1000
+                || c.mach.0 != 0 && p.agent_mach <= 192
+            {
+                eprintln!(
+                    "VMApple | tss59_agent_return seq={} selector={} id={} error={error} ms={} at={}",
+                    c.seq,
+                    c.selector,
+                    c.mach.2,
+                    c.age_ms(),
+                    self.now
+                );
+            }
+        }
+        if c.probe.watch_window
+            && error == 0
+            && let Some((id, _, _)) = header(c.probe.buffer, ram, m)
+            && id != 0
+        {
+            let mut candidates = self.pending.values().filter(|q| {
+                q.space.startup_hint() == "recoveryos_agent" && q.mach.0 != 0 && q.mach.2 == id
+            });
+            if let Some(q) = candidates.next()
+                && candidates.next().is_none()
+            {
+                self.pressure.agent_ws += 1;
+                if sampled(self.pressure.agent_ws) {
+                    eprintln!(
+                        "VMApple | tss59_ws_candidate id={id} client_seq={} server_seq={} at={}",
+                        q.seq, c.seq, self.now
+                    );
+                }
+            }
+        }
+        if !check::monitor(image) && !log_send(c) {
             return;
         }
         if c.mach.1 != 0 && error == 0 && matches!(image, "securityd" | "security" | "syslogd") {
@@ -373,6 +485,17 @@ impl Session {
                 r.log_calls += 1;
                 r.log_ms += ms;
             }
+            if let Some(&(_, seq, dispatches)) = p.in_kernel.get(&c.probe.kernel)
+                && seq == c.seq
+            {
+                p.in_kernel.remove(&c.probe.kernel);
+                if ms >= 1000 || sampled(p.send) {
+                    eprintln!(
+                        "VMApple | tss59_send_return seq={seq} image={image} redispatches={dispatches} ms={ms} error={error} at={}",
+                        self.now
+                    );
+                }
+            }
             p.sent += u64::from(error == 0);
             p.timeouts += u64::from(error == 0x10000004);
             p.send_slow += u64::from(ms >= 1000);
@@ -396,6 +519,7 @@ impl Session {
                 } else {
                     p.writes += 1;
                     if error == 0 {
+                        p.write_at = Some(Instant::now());
                         p.bytes += rc.max(0) as u64;
                     }
                 }
@@ -416,11 +540,58 @@ impl Session {
 
     pub(super) fn report_pressure(&self, finish: bool) {
         let p = &self.pressure;
+        let age = |t: Option<Instant>| t.map_or(0, |t| t.elapsed().as_millis());
+        eprintln!(
+            "VMApple | TSS59 logging tracked={} switches={} lost={} rx_seen={} rx_idle_ms={} write_seen={} write_idle_ms={}",
+            p.in_kernel.len(),
+            p.redispatches,
+            p.lost_sends,
+            u8::from(p.receive_at.is_some()),
+            age(p.receive_at),
+            u8::from(p.write_at.is_some()),
+            age(p.write_at)
+        );
+        eprintln!(
+            "VMApple | TSS59 agent entries={} calls={} returns={} errors={} mach={} ws_candidates={} logs={} exits={}",
+            p.agent_entries,
+            p.agent_calls,
+            p.agent_returns,
+            p.agent_errors,
+            p.agent_mach,
+            p.agent_ws,
+            p.agent_logs,
+            p.agent_exits
+        );
         let mut oldest = 0;
         let mut count = 0;
         for c in self.pending.values() {
+            if matches!(c.space.startup_hint(), "recoveryos_agent" | "recoveryosd")
+                && (finish || c.age_ms() > 1000)
+            {
+                eprintln!(
+                    "VMApple | tss59_recovery_wait image={} seq={} thread={} selector={} id={} port={} receive={} ms={}",
+                    c.space.startup_hint(),
+                    c.seq,
+                    c.thread,
+                    c.selector,
+                    c.mach.2,
+                    c.mach.0,
+                    c.mach.1,
+                    c.age_ms()
+                );
+            }
             if log_send(c) {
                 count += 1;
+                if let Some(&(_, seq, dispatches)) = p.in_kernel.get(&c.probe.kernel)
+                    && seq == c.seq
+                    && (finish || count <= 12)
+                {
+                    eprintln!(
+                        "VMApple | tss59_inflight seq={seq} image={} redispatches={dispatches} ms={}",
+                        c.space.startup_hint(),
+                        c.age_ms()
+                    );
+                }
                 oldest = oldest.max(c.age_ms());
                 if count <= 8 || finish {
                     eprintln!(
@@ -530,6 +701,86 @@ mod tests {
         f.pc += 4;
         f.x[0] = rc;
         t.returned(s, &f, r, &Mmu::default());
+    }
+
+    #[test]
+    fn all_senders_include_unknown_tasks_and_track_kernel_reentry() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        for (i, image) in [
+            "recoveryosd",
+            "WindowServer",
+            "configd",
+            "trustd",
+            "mobileassetd",
+            "runningboardd",
+            "systemkeychain",
+            "secd",
+            "unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = task(i as u64 + 1, image);
+            let mut f = mach(118, 42, 0);
+            f.tpidr_el1 = 100 + i as u64;
+            t.call(s, &f, &r, &m, -47);
+            t.switched_kernel(17);
+            t.switched_kernel(f.tpidr_el1);
+            assert_eq!(t.pressure.in_kernel.len(), 1);
+            end(&mut t, s, f, &r, 0);
+            assert!(t.pressure.in_kernel.is_empty());
+        }
+        let s = task(11, "securityd");
+        let f = mach(118, 42, 42);
+        t.call(s, &f, &r, &m, -47);
+        end(&mut t, s, f, &r, 0x10004003);
+        assert_eq!(
+            (t.pressure.send, t.pressure.sent, t.pressure.redispatches),
+            (9, 9, 9)
+        );
+    }
+
+    #[test]
+    fn exact_proxy_path_and_window_candidate() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let proxy = task(3, "xpcproxy");
+        let job = t.token(b"com.apple.recoveryos_agent");
+        t.jobs.insert(3, job);
+        let f = Frame::default();
+        r.write_at(128, b"/System/Library/Agent.app/Contents/MacOS/Other\0")
+            .unwrap();
+        t.request(proxy, &f, &r, &m, "unknown", BASE + 128, 1);
+        r.write_plain(32, &(BASE + 512)).unwrap();
+        r.write_at(
+            512,
+            b"executable_path=/System/Library/Agent.app/Contents/MacOS/Other\0",
+        )
+        .unwrap();
+        assert_eq!(t.agent_hint(&r, &m, BASE), Some("recoveryos_agent"));
+        r.write_at(512, b"executable_path=/usr/bin/Other\0")
+            .unwrap();
+        assert_eq!(t.agent_hint(&r, &m, BASE), None);
+        let client = task(4, "recoveryos_agent");
+        let server = task(5, "WindowServer");
+        let a = mach(42, 123, 456);
+        let b = mach(0, 0, 234);
+        t.call(client, &a, &r, &m, -47);
+        t.call(server, &b, &r, &m, -47);
+        msg(&r, 42, 234, 345);
+        end(&mut t, server, b, &r, 0);
+        end(&mut t, client, a, &r, 0);
+        assert_eq!(
+            (
+                t.pressure.agent_calls,
+                t.pressure.agent_returns,
+                t.pressure.agent_ws
+            ),
+            (1, 1, 1)
+        );
     }
 
     #[test]

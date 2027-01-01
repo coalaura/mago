@@ -114,7 +114,14 @@ impl Bus {
 
     pub fn enable_nat(&mut self, mac: [u8; 6]) -> Result<()> {
         ensure!(!self.restore_usb, "cannot replace restore USB");
-        self.functions[AUXILIARY_INDEX].net = Some(Net::new(mac)?);
+        let function = &mut self.functions[AUXILIARY_INDEX];
+        function.net = Some(Net::new(mac)?);
+        if std::env::var("MAGO_ARM64_PROBE_ISC").as_deref() == Ok("1")
+            && std::env::var("MAGO_RECOVERY_LINK").as_deref() == Ok("deferred")
+        {
+            function.defer_link = true;
+            function.set_carrier(false);
+        }
         eprintln!("VMApple | VirtIO net enabled, user-mode NAT with DHCP and DNS");
         Ok(())
     }
@@ -156,6 +163,10 @@ impl Bus {
         }
         let function = &mut self.functions[AUXILIARY_INDEX];
         if function.net.is_some() && function.ready() {
+            if function.link_start.is_some() && function.publish_link(Instant::now()) {
+                function.update_irq(dist, AUXILIARY_SLOT);
+                notified = true;
+            }
             function.sample_net(dma, false);
         }
         if function.ready()
@@ -210,6 +221,17 @@ impl Bus {
         let function = &self.functions[AUXILIARY_INDEX];
         if let Some(net) = &function.net {
             function.report_transport(net);
+            eprintln!(
+                "VMApple | TSS59 carrier deferred={} generation={} up={} notified={} acknowledged={} irq_pending={} gen_reads={} intx_masked={}",
+                u8::from(function.defer_link),
+                function.generation,
+                net.config[6] & 1,
+                function.link_changes,
+                function.link_acks,
+                u8::from(function.config_pending),
+                function.gen_reads,
+                u8::from(function.command & 0x400 != 0)
+            );
             net.report(function.ready());
         }
     }
@@ -348,6 +370,13 @@ struct Function {
     bar: u64,
     line: u8,
     pending: bool,
+    config_pending: bool,
+    generation: u8,
+    gen_reads: u64,
+    defer_link: bool,
+    link_start: Option<Instant>,
+    link_changes: u64,
+    link_acks: u64,
     device_sel: u32,
     driver_sel: u32,
     driver_features: u64,
@@ -371,6 +400,13 @@ impl Function {
             bar: 0,
             line: 0,
             pending: false,
+            config_pending: false,
+            generation: 0,
+            gen_reads: 0,
+            defer_link: false,
+            link_start: None,
+            link_changes: 0,
+            link_acks: 0,
             device_sel: 0,
             driver_sel: 0,
             driver_features: 0,
@@ -387,13 +423,54 @@ impl Function {
         }
     }
 
+    fn set_carrier(&mut self, up: bool) {
+        if let Some(net) = &mut self.net {
+            let value = (net.config[6] & !1) | u8::from(up);
+            if value != net.config[6] {
+                net.config[6] = value;
+                self.generation = self.generation.wrapping_add(1);
+            }
+        }
+    }
+
+    // One attachment per negotiation. Do not rely on a guest queue kick
+    // to deliver a configuration change to a driver waiting for carrier.
+    fn publish_link(&mut self, now: Instant) -> bool {
+        if !self.ready()
+            || !self.defer_link
+            || self.driver_features & NET_STATUS == 0
+            || !self
+                .link_start
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.link_start = None;
+        self.set_carrier(true);
+        self.config_pending = true;
+        self.link_changes += 1;
+        eprintln!(
+            "VMApple | tss59_link generation={} irq=configuration intx_masked={}",
+            self.generation,
+            self.command & 0x400 != 0
+        );
+        true
+    }
+
+    fn interrupt(&self) -> bool {
+        self.pending || self.config_pending
+    }
+
     fn ready(&self) -> bool {
         let required = DRIVER_OK | FEATURES_OK;
         self.command & 4 != 0 && self.status & (required | FAILED) == required
     }
 
     fn update_irq(&self, dist: &Distributor, slot: usize) {
-        dist.set_spi_irq(64 + slot as u32, self.pending && self.command & 0x400 == 0);
+        dist.set_spi_irq(
+            64 + slot as u32,
+            self.interrupt() && self.command & 0x400 == 0,
+        );
     }
 
     fn config(&mut self, off: usize, data: &mut [u8], read: bool) {
@@ -407,7 +484,7 @@ impl Function {
         let mut b = [0u8; 256];
         b[0..4].copy_from_slice(&(if block { 0x1a00106bu32 } else { 0x1a01106b }).to_le_bytes());
         b[4..6].copy_from_slice(&self.command.to_le_bytes());
-        b[6] = 0x10 | u8::from(self.pending) << 3;
+        b[6] = 0x10 | u8::from(self.interrupt()) << 3;
         b[8..12].copy_from_slice(&(if block { 0x01000001u32 } else { 0x0c03fe01 }).to_le_bytes());
         b[32..40].copy_from_slice(&(self.bar | 4).to_le_bytes());
         b[44..48].copy_from_slice(&(if block { 0x00021af4u32 } else { 0x1a01106b }).to_le_bytes());
@@ -509,6 +586,10 @@ impl Function {
                     b[16..18].fill(0xff);
                     b[18] = self.queues.len() as u8;
                     b[20] = self.status;
+                    b[21] = self.generation;
+                    if self.net.is_some() && off <= 21 && off + data.len() > 21 {
+                        self.gen_reads += 1;
+                    }
                     b[22..24].copy_from_slice(&self.selected.to_le_bytes());
                     b[26..28].fill(0xff);
                     if let Some(q) = self.queues.get(self.selected as usize) {
@@ -523,9 +604,17 @@ impl Function {
                 }
                 0x1000 => {
                     if let Some(net) = &mut self.net {
-                        net.isr(self.pending);
+                        net.isr(self.pending || self.config_pending);
                     }
-                    data[0] = u8::from(std::mem::take(&mut self.pending));
+                    let config = std::mem::take(&mut self.config_pending);
+                    data[0] = u8::from(std::mem::take(&mut self.pending)) | (u8::from(config) << 1);
+                    if config {
+                        self.link_acks += 1;
+                        eprintln!(
+                            "VMApple | tss59_link_ack isr={} generation={}",
+                            data[0], self.generation
+                        );
+                    }
                 }
                 0x2000..0x2060 => {
                     if let Some(disk) = &self.disk {
@@ -558,6 +647,11 @@ impl Function {
                 self.status = value as u8;
                 if self.status == 0 {
                     self.pending = false;
+                    self.config_pending = false;
+                    self.link_start = None;
+                    if self.defer_link {
+                        self.set_carrier(false);
+                    }
                     self.device_sel = 0;
                     self.driver_sel = 0;
                     self.driver_features = 0;
@@ -576,6 +670,13 @@ impl Function {
                     self.status &= !(DRIVER_OK | FEATURES_OK);
                 }
                 if !driver_was_ready && self.status & DRIVER_OK != 0 {
+                    if self.defer_link {
+                        if self.driver_features & NET_STATUS != 0 {
+                            self.link_start = Some(Instant::now());
+                        } else {
+                            self.set_carrier(true);
+                        }
+                    }
                     if self.disk.is_none() && self.net.is_none() && self.input.is_none() {
                         self.usb.start();
                     }
@@ -758,6 +859,55 @@ mod tests {
             assert_eq!(f.queues.len(), 2);
         }
     }
+
+    #[test]
+    fn deferred_network_link_is_negotiated_and_acknowledged_once() {
+        let dev = Devices::new(1 << 20, 7, false);
+        let ram = dev.memory(&[0; 4]).unwrap();
+        let mut dma = Dma {
+            board: dev.board,
+            ram: &ram,
+            cache: &mut Cache::default(),
+        };
+        let mut f = Function::new(None, false);
+        f.net = Some(Net::new([2, 1, 2, 3, 4, 5]).unwrap());
+        f.defer_link = true;
+        f.set_carrier(false);
+        f.command = 6;
+        f.driver_features = VERSION_1 | NET_STATUS | NET_MAC;
+        f.mmio(&mut dma, 20, &mut [15], false).unwrap();
+        let t = f.link_start.unwrap();
+        assert!(!f.publish_link(t));
+        let mut config = [0; 8];
+        f.mmio(&mut dma, 0x2000, &mut config, true).unwrap();
+        assert_eq!(config, [2, 1, 2, 3, 4, 5, 0, 0]);
+        let generation = f.generation;
+        assert!(f.publish_link(t + Duration::from_secs(1)));
+        assert!(!f.publish_link(t + Duration::from_secs(2)));
+        let mut observed_generation = [0];
+        f.mmio(&mut dma, 21, &mut observed_generation, true)
+            .unwrap();
+        assert_eq!(observed_generation, [generation + 1]);
+        f.mmio(&mut dma, 0x2000, &mut config, true).unwrap();
+        assert_eq!(config[6], 1);
+        assert!(f.interrupt());
+        f.pending = true;
+        for expected in [3, 0] {
+            let mut isr = [0];
+            f.mmio(&mut dma, 0x1000, &mut isr, true).unwrap();
+            assert_eq!(isr, [expected]);
+        }
+        assert_eq!(f.link_acks, 1);
+        assert!(!f.interrupt());
+        f.mmio(&mut dma, 20, &mut [0], false).unwrap();
+        assert!(!f.publish_link(t + Duration::from_secs(3)));
+        f.driver_features = VERSION_1;
+        f.mmio(&mut dma, 20, &mut [15], false).unwrap();
+        assert_eq!(f.net.as_ref().unwrap().config[6], 1);
+        assert!(f.link_start.is_none());
+        assert!(!f.interrupt());
+    }
+
     #[test]
     fn bar_sizing_status_negotiation_and_interrupt_ack() {
         let dev = Devices::new(1 << 20, 7, false);

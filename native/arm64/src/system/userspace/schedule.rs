@@ -59,6 +59,12 @@ struct Phase {
 
 #[derive(Default)]
 pub(in crate::system) struct Scheduler {
+    kernel_switches: u64,
+    timer_events: u64,
+    late_1ms: u64,
+    peak_late_us: u64,
+    raised: Option<Instant>,
+    ack_peak_us: u64,
     processes: BTreeMap<u64, Process>,
     running: Option<(u64, u64)>,
     phase: [Phase; 2],
@@ -150,10 +156,29 @@ impl Scheduler {
         self.phase[self.scanout as usize].entry += u64::from(irq);
     }
 
+    pub(super) fn switched_kernel(&mut self) {
+        self.kernel_switches += 1;
+    }
+
+    pub(in crate::system) fn deadline(&mut self, id: u32, ticks: u64) {
+        if id == 27 {
+            let us = ticks / (crate::system::HZ / 1_000_000);
+            self.timer_events += 1;
+            self.late_1ms += u64::from(us >= 1000);
+            self.peak_late_us = self.peak_late_us.max(us);
+            self.raised = Some(Instant::now());
+        }
+    }
+
     pub(in crate::system) fn timer(&mut self, id: u32) {
         self.phase[self.scanout as usize].high.count(id);
     }
     pub(in crate::system) fn ack(&mut self, id: u32) {
+        if id == 27
+            && let Some(t) = self.raised.take()
+        {
+            self.ack_peak_us = self.ack_peak_us.max(t.elapsed().as_micros() as u64);
+        }
         self.phase[self.scanout as usize].ack.count(id);
     }
     pub(in crate::system) fn eoi(&mut self, id: u32) {
@@ -165,6 +190,12 @@ impl Scheduler {
             return;
         }
         self.account(at, false, false);
+        self.kernel_switches = 0;
+        self.timer_events = 0;
+        self.late_1ms = 0;
+        self.peak_late_us = 0;
+        self.raised = None;
+        self.ack_peak_us = 0;
         self.scanout = true;
         self.switched = Some(Instant::now());
         self.last_summary = None;
@@ -179,6 +210,14 @@ impl Scheduler {
         let now = Instant::now();
         let phase = self.scanout as usize;
         let p = self.phase[phase];
+        eprintln!(
+            "VMApple | TSS59 scheduler post={phase} context_changes={} deadlines={} late_1ms={} max_guest_late_us={} max_host_ack_us={}",
+            self.kernel_switches,
+            self.timer_events,
+            self.late_1ms,
+            self.peak_late_us,
+            self.ack_peak_us
+        );
         let (mut window, mut network, mut chain) = (0u64, 0u64, 0u64);
         for (&id, task) in &self.processes {
             let name = task.space.startup_hint();
@@ -264,6 +303,19 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deadlines_reset_at_handoff() {
+        let mut t = Scheduler::default();
+        t.deadline(30, 48000);
+        t.deadline(27, 24000);
+        assert_eq!((t.timer_events, t.peak_late_us, t.late_1ms), (1, 1000, 1));
+        t.ack(27);
+        assert!(t.raised.is_none());
+        t.scanout(1);
+        t.deadline(27, 24);
+        assert_eq!((t.timer_events, t.peak_late_us, t.late_1ms), (1, 1, 0));
+    }
+
     #[test]
     fn splits_at_first_paint_and_excludes_kernel_time() {
         let mut t = Scheduler::default();

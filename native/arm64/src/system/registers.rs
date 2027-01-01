@@ -246,7 +246,14 @@ impl Vp {
                         // Timers are level-triggered, including while IRQs are masked.
                         self.update_timers();
                     }
-                    0xc684 => self.frame.tpidr_el1 = value,
+                    0xc684 => {
+                        if self.frame.tpidr_el1 != value
+                            && let Some(trace) = &mut self.userspace_trace
+                        {
+                            trace.kernel_switch(value);
+                        }
+                        self.frame.tpidr_el1 = value;
+                    }
                     0xde82 => self.frame.tpidr_el0 = value,
                     0xde83 => self.frame.tpidrro_el0 = value,
                     _ if stored(raw) => {

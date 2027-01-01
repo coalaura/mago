@@ -9,6 +9,10 @@ import (
 )
 
 const (
+	scheduler59Format       = "TSS59 scheduler post=%d context_changes=%d deadlines=%d late_1ms=%d max_guest_late_us=%d max_host_ack_us=%d"
+	logging59Format         = "TSS59 logging tracked=%d switches=%d lost=%d rx_seen=%d rx_idle_ms=%d write_seen=%d write_idle_ms=%d"
+	agent59Format           = "TSS59 agent entries=%d calls=%d returns=%d errors=%d mach=%d ws_candidates=%d logs=%d exits=%d"
+	carrier59Format         = "TSS59 carrier deferred=%d generation=%d up=%d notified=%d acknowledged=%d irq_pending=%d gen_reads=%d intx_masked=%d"
 	pressure58Format        = "TSS58 pressure send118=%d sent=%d pending=%d oldest_ms=%d slow=%d timeouts=%d max_ms=%d syslog_recv118=%d"
 	syslog58Format          = "TSS58 syslog reads=%d writes=%d bytes=%d syncs=%d errors=%d slow=%d peak_ms=%d"
 	dispatch58Format        = "TSS58 dispatch irq_pending=%d irq_returns=%d longest_ms=%d requests=%d attempts=%d replies=%d unreadable=%d"
@@ -60,6 +64,7 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	logging59, agent59, carrier59                        [8]uint64
 	pressure58, lifecycle58                              [8]uint64
 	schedule57, keychain57, logger57                     [8]uint64
 	socket56, security56                                 [8]uint64
@@ -71,7 +76,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [46]string
+	snapshots                                           [50]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -178,6 +183,18 @@ func (b *bootEvidence) checkpoints(w io.Writer) {
 		}
 
 		fmt.Fprintf(w, "VMApple | VirtIO network stage=%s (sampled)\n", stage)
+	}
+
+	if d.snapshots[47] != "" && d.logging59[3] != 0 {
+		fmt.Fprintf(w, "VMApple | log service receive_idle_ms=%d observed_sends_pending=%d\n", d.logging59[4], d.pressure58[2])
+	}
+
+	if d.snapshots[48] != "" {
+		fmt.Fprintf(w, "VMApple | Recovery agent entered=%t mach_calls=%d window_candidates=%d exit_requests=%d\n", d.agent59[0] > 0, d.agent59[4], d.agent59[5], d.agent59[7])
+	}
+
+	if d.snapshots[49] != "" {
+		fmt.Fprintf(w, "VMApple | carrier notification sent=%t isr_read=%t tx_seen=%t\n", d.carrier59[3] > 0, d.carrier59[4] > 0, d.nic[7] > 0)
 	}
 
 	if d.snapshots[39] != "" {
@@ -349,6 +366,23 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS59 scheduler ")):
+		d.numeric(line, 46, scheduler59Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS59 logging ")):
+		counters, ok := d.numeric(line, 47, logging59Format, 7)
+		if ok {
+			d.logging59 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS59 agent ")):
+		counters, ok := d.numeric(line, 48, agent59Format, 8)
+		if ok {
+			d.agent59 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS59 carrier ")):
+		counters, ok := d.numeric(line, 49, carrier59Format, 8)
+		if ok {
+			d.carrier59 = counters
+		}
 	case bytes.HasPrefix(line, []byte("TSS58 pressure ")):
 		counters, ok := d.numeric(line, 39, pressure58Format, 8)
 		if ok {

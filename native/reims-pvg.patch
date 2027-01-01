@@ -1,7 +1,6 @@
 --- a/crates/reims-vgpu-observe/src/sink.rs
 +++ b/crates/reims-vgpu-observe/src/sink.rs
-@@ -109,21 +109,24 @@
- static DRAW_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+@@ -110,5 +110,8 @@
 
  fn test_path(kind: &str) -> String {
 -    format!("/tmp/reims-vgpu-{kind}-test-{}.log", std::process::id())
@@ -11,25 +10,21 @@
 +        .into_owned()
  }
 
- pub fn fail_log_path() -> &'static str {
-     #[cfg(any(test, feature = "testing"))]
+@@ -117,5 +120,5 @@
      return FAIL_PATH.get_or_init(|| test_path("fail"));
      #[cfg(not(any(test, feature = "testing")))]
 -    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
-+    FAIL_PATH.get_or_init(|| "tss58-reims-pvg-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss59-reims-pvg-fail.log".to_string())
  }
 
- pub fn draw_log_path() -> &'static str {
-     #[cfg(any(test, feature = "testing"))]
+@@ -124,5 +127,5 @@
      return DRAW_PATH.get_or_init(|| test_path("draw"));
      #[cfg(not(any(test, feature = "testing")))]
 -    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
-+    DRAW_PATH.get_or_init(|| "tss58-reims-pvg-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss59-reims-pvg-draw.log".to_string())
  }
 
- /// Test-harness support: point the always-on sinks at per-process files so a
-@@ -584,8 +587,51 @@
-     diagnose();
+@@ -585,6 +588,49 @@
  }
 
 +// Only aggregate failure categories may cross the VMApple log boundary.
@@ -79,11 +74,9 @@
 +    }
      emit(Sink::Fail, msg.as_ref());
      if enabled() {
-         emit(Sink::Draw, msg.as_ref());
 --- a/crates/reims-vgpu/src/device/mod.rs
 +++ b/crates/reims-vgpu/src/device/mod.rs
-@@ -344,6 +344,34 @@
-     }
+@@ -345,4 +345,32 @@
  }
 
 +/// Read-only state for the VMApple supervisor. No addresses, pixels or identifiers.
@@ -116,6 +109,11 @@
 +
  pub fn device_destroy(id: u64) -> bool {
      DEVICES.lock().remove(&id).is_some()
+@@ -653,4 +681,5 @@
+     }
+     crate::runtime::drain::note_drain_exit(busy_end_us, false);
++    crate::runtime::work::report();
+     true
  }
 --- a/crates/reims-vgpu/src/lib.rs
 +++ b/crates/reims-vgpu/src/lib.rs
@@ -684,16 +682,13 @@
 +}
 --- a/crates/reims-vgpu/src/runtime/drain/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/drain/mod.rs
-@@ -29,6 +29,7 @@
- use reims_vgpu_core::query::{self, QueryKind, RequestWords};
+@@ -30,4 +30,5 @@
 
  pub(crate) mod census;
 +mod display_trace;
  pub use census::*;
 
- // The Vulkan rail's completion-stamp publication, named rather than
-@@ -2156,15 +2157,43 @@
- ) {
+@@ -2157,6 +2158,34 @@
      use reims_vgpu_core::identity::StampSlot;
 
 +    crate::runtime::frame_trace::packet(
@@ -728,17 +723,14 @@
 +    }
      let built = crate::runtime::ingress::device_packet(
          state,
-         host,
-         fifo,
+@@ -2165,5 +2194,5 @@
          session,
          StampSlot(stamp_slot_index(completion_slot)),
 -        &packet,
 +        fence.as_ref().unwrap_or(&packet),
          crate::runtime::ingress::PacketReads {
              submission: arrived.submission.as_ref(),
-             repointed: arrived.repointed,
-@@ -2766,6 +2795,12 @@
-     // on a path that is silent after its first sighting.
+@@ -2767,4 +2796,10 @@
      detail: impl FnOnce() -> String,
  ) {
 +    crate::runtime::frame_trace::refusal(
@@ -749,8 +741,19 @@
 +    );
      note_store_route("packet_unadmitted");
      note_store_route(reason);
-     // Latched under the *refusal's* own slug rather than under
-@@ -4880,6 +4915,7 @@
+@@ -2891,4 +2926,5 @@
+         return Arrival::Nothing;
+     }
++    let _time = crate::runtime::work::DECODE.start();
+     let capacity = ring.capacity();
+     let Some(available) = published_byte_count(head, tail, capacity) else {
+@@ -4679,4 +4715,5 @@
+     mapping: u32,
+ ) -> ChildPacketDisposition {
++    let _time = crate::runtime::work::PRESENT.start();
+     if mapping == 0 {
+         return ChildPacketDisposition::Complete;
+@@ -4880,5 +4917,6 @@
              // `max_rgb` was a second full 8 MiB walk of the frame, under the
              // device lock, for a value this call already returns.
 -            let (rgb_nz, max_rgb, px0) = crate::observe::bgra_rgb_stats(&state.present.frame_bgra);
@@ -758,17 +761,13 @@
 +            crate::runtime::frame_trace::present(state, mapping, w, h);
              let verdict = present_content_verdict(&state.present.frame_bgra, max_rgb);
              if verdict == PresentContentVerdict::Unsampled {
-                 // Not a decline: an engine resident carried the frame to the
-@@ -4953,6 +4989,7 @@
-     // +0x188 retain (also when geometry held the paint): display
+@@ -4954,4 +4992,5 @@
      // shared-page present bit + conditional display IRQ.
      signal_display_present_complete(state, host);
 +    display_trace::snapshot(state, host, "present");
      ChildPacketDisposition::Complete
  }
-
-@@ -5960,7 +5997,12 @@
-     retained: Option<crate::runtime::exec::RetainedInputs<'_>>,
+@@ -5961,5 +6000,10 @@
  ) -> ChildPacketDisposition {
      note_packet_domain_definition(state, channel_id, packet.opcode);
 -    note_packet_class(reims_vgpu_protocol::packets::Channel::Child, packet.opcode);
@@ -780,9 +779,7 @@
 +    }
      note_lifetime_task_definition(state, reims_vgpu_protocol::packets::Channel::Child, packet);
      match packet.opcode {
-         CHILD_OP_DEFINE_TASK2 => {
-@@ -6009,9 +6051,11 @@
-         }
+@@ -6010,7 +6054,9 @@
          CHILD_OP_SETUP_SHARED_STATE => {
              apply_setup_shared_state(state, host, &packet.payload, Some(channel_id));
 +            display_trace::snapshot(state, host, "register");
@@ -792,9 +789,7 @@
 +            display_trace::snapshot(state, host, "ack");
              // The connectionChange-ack (process_online opcode 2) is believed to
              // echo the shared-descriptor `+0x200` token back to the host in its
-             // payload. We consume the ack (online_acked)
-@@ -6073,6 +6117,15 @@
-                 }
+@@ -6074,4 +6120,13 @@
              };
              let mapping = decoded.target;
 +            crate::runtime::frame_trace::transaction(
@@ -808,9 +803,7 @@
 +            );
              note_display_txn_payload(state, channel_id, packet, &decoded);
              // Per-present decode census (~30k/session under animation); the
-             // present rate lives in the present_proxy summary, so gate the
-@@ -6137,6 +6190,10 @@
-                 UnimplementedCommand::DisplaySleepState,
+@@ -6138,4 +6193,8 @@
                  packet,
              );
 +        }
@@ -819,9 +812,7 @@
 +            display_trace::snapshot(state, host, "identity");
          }
          CHILD_OP_DISPLAY_SET_PROPERTIES => {
-             note_unimplemented(
-@@ -6868,12 +6925,20 @@
-             let mapping_id = ld32(&e[MAPPER_REQUEST_MAPPING_ID..]);
+@@ -6869,5 +6928,7 @@
              // Capture was taken at producer write for published entry (idx+1).
              let cap = match state.mapper_capture {
 -                Some(c) if c.producer == idx + 1 => state.mapper_capture.take(),
@@ -830,7 +821,7 @@
 +                }),
                  _ => None,
              };
-             match rtype {
+@@ -6875,4 +6936,10 @@
                  MAPPER_REQUEST_MAP => {
                      let _ = state.map_surface(mapping_id);
 +                    if cap.is_none() {
@@ -841,17 +832,13 @@
 +                    }
                      if let Some(c) = cap {
                          if c.request_type == MAPPER_REQUEST_MAP {
-                             let _ = crate::runtime::mapper::apply_capture(state, &c, mapping_id);
-@@ -6886,6 +6951,7 @@
-                             state.mapper_capture = Some(c);
+@@ -6887,4 +6954,5 @@
                          }
                      }
 +                    crate::runtime::capture_trace::surface(state, "resolved", mapping_id, 0, 0);
                  }
                  MAPPER_REQUEST_UNMAP => {
-                     // Deferred-writeback: DROP, never write — same recycled-page
-@@ -6919,6 +6985,16 @@
-                         payload: Vec::new(),
+@@ -6920,4 +6988,14 @@
                      });
                  }
 +            }
@@ -866,36 +853,30 @@
 +                );
              }
              consumer = idx.wrapping_add(1);
-         }
-@@ -7220,12 +7296,14 @@
-         .read_gpa(gpa + DISPLAY_SHARED_ENABLE_MASK, &mut mask_le)
+@@ -7221,4 +7299,5 @@
          .is_err()
      {
 +        display_trace::subscription("signal", None);
          return false;
      }
-     let mask = ld32(&mask_le);
-     // Every signal path passes through here, so this is where the guest's own
+@@ -7227,4 +7306,5 @@
      // statement of what it wants is observable without stopping the world.
      crate::runtime::drain::census::note_display_enable_mask(mask);
 +    display_trace::subscription("mask", Some(mask));
      mask & event_mask != 0
  }
-
-@@ -7382,11 +7460,13 @@
-         // The guest published this page's address itself; a read of it the host
+@@ -7383,4 +7463,5 @@
          // cannot perform is not a reason to start signalling classes nobody
          // asked for. Counted as not-enabled, which is what it is from here.
 +        display_trace::subscription("refresh", None);
          note_vbl(VBL_NOT_ENABLED, now_ms);
          return;
-     }
+@@ -7388,4 +7469,5 @@
      let mask = ld32(&mask_le);
      crate::runtime::drain::census::note_display_enable_mask(mask);
 +    display_trace::subscription("mask", Some(mask));
 
      let vbl = mask & DISPLAY_VBL_EVENT_MASK != 0;
-     let transaction = mask & DISPLAY_PRESENT_EVENT_MASK != 0;
 --- a/crates/reims-vgpu/src/runtime/draw/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/draw/mod.rs
 @@ -90,6 +90,7 @@
@@ -3197,16 +3178,15 @@
          _ => {}
 --- a/crates/reims-vgpu/src/runtime/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/mod.rs
-@@ -36,6 +36,9 @@
- #[allow(clippy::result_large_err, clippy::large_enum_variant)]
+@@ -37,4 +37,8 @@
  pub mod compute_session;
  pub mod decode;
 +/// ARM64 capture diagnostics.
 +pub mod capture_trace;
 +pub(crate) mod frame_trace;
++pub(crate) mod work;
  pub mod drain;
  /// The always-on log sink every decline and census writes to
- /// (`/tmp/reims-vgpu-fail.log`); `line()` is the `REIMS_VGPU_DRAW_LOG=1`-gated tier.
 --- a/crates/reims-vgpu/src/runtime/objects/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/objects/mod.rs
 @@ -3585,6 +3585,7 @@
@@ -3241,8 +3221,13 @@
          // produced the entries above, so a later reader can repeat that walk —
 --- a/crates/reims-vgpu/src/runtime/scanout/mod.rs
 +++ b/crates/reims-vgpu/src/runtime/scanout/mod.rs
-@@ -388,6 +388,16 @@
-              dst_stride={dst_stride} tight={src_stride} geom={width}x{height}"
+@@ -242,5 +242,4 @@
+     // unchanged, leaving the prior `frame_bgra` retain intact (keep-prior).
+     let mut buf = std::mem::take(&mut state.present.capture_scratch);
+-    buf.clear();
+     buf.resize(need, 0);
+     // Prefer host render-cache when encode/clear wrote it (Linux discrete GPU
+@@ -389,4 +388,14 @@
          ));
          return false;
 +    }
@@ -3257,4 +3242,267 @@
 +        return true;
      }
      for y in 0..height as usize {
-         let so = y * src_stride;
+--- a/crates/reims-vgpu/src/runtime/scanout/vulkan.rs
++++ b/crates/reims-vgpu/src/runtime/scanout/vulkan.rs
+@@ -77,10 +77,11 @@
+     let need = buf.len();
+     let identity = surface_identity(state, mapping_id, width, height);
+-    let Some(bgra) = engine::read_resident_bgra(&identity, need) else {
++    let Some(bgra) = engine::read_resident_bgra_reuse(&identity, need, buf) else {
+         return false;
+     };
+     debug_assert_eq!(bgra.len(), need);
+-    // Move (not copy) the readback in; the untouched scratch returns to the pool.
+-    state.present.capture_scratch = std::mem::replace(buf, bgra);
++    // Only the scratch buffer can be consumed here. The retained frame
++    // stays available until the caller publishes a successful capture.
++    *buf = bgra;
+     true
+ }
+--- /dev/null
++++ b/crates/reims-vgpu/src/runtime/work.rs
+@@ -0,0 +1,71 @@
++//! Inclusive elapsed times. Readback can contain submit, fence and map,
++//! and present can contain readback. Never sum the columns as CPU time.
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::Instant;
++
++pub(crate) struct Meter {
++    count: AtomicU64,
++    ns: AtomicU64,
++    peak: AtomicU64,
++}
++
++impl Meter {
++    const fn new() -> Self {
++        Self {
++            count: AtomicU64::new(0),
++            ns: AtomicU64::new(0),
++            peak: AtomicU64::new(0),
++        }
++    }
++    pub(crate) fn start(&'static self) -> Option<Span> {
++        super::capture_trace::enabled().then(|| Span(self, Instant::now()))
++    }
++    fn us(&self) -> u64 {
++        self.ns.load(Relaxed) / 1000
++    }
++}
++pub(crate) struct Span(&'static Meter, Instant);
++impl Drop for Span {
++    fn drop(&mut self) {
++        let ns = self.1.elapsed().as_nanos() as u64;
++        self.0.count.fetch_add(1, Relaxed);
++        self.0.ns.fetch_add(ns, Relaxed);
++        self.0.peak.fetch_max(ns, Relaxed);
++    }
++}
++pub(crate) static DECODE: Meter = Meter::new();
++pub(crate) static SUBMIT: Meter = Meter::new();
++pub(crate) static FENCE: Meter = Meter::new();
++pub(crate) static MAP: Meter = Meter::new();
++pub(crate) static READBACK: Meter = Meter::new();
++pub(crate) static PRESENT: Meter = Meter::new();
++static REUSED: AtomicU64 = AtomicU64::new(0);
++static DRAINS: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn reuse() {
++    REUSED.fetch_add(1, Relaxed);
++}
++pub(crate) fn report() {
++    if !super::capture_trace::enabled() {
++        return;
++    }
++    let n = DRAINS.fetch_add(1, Relaxed) + 1;
++    if n.is_power_of_two() || n % 1024 == 0 {
++        crate::observe::off(format!(
++            "tss59_cost drains={n} packets={} decode_us={} submits={} submit_us={} fences={} fence_us={} max_fence_us={} map_us={} readbacks={} readback_us={} reused={} present_us={} max_present_us={} inclusive=1",
++            DECODE.count.load(Relaxed),
++            DECODE.us(),
++            SUBMIT.count.load(Relaxed),
++            SUBMIT.us(),
++            FENCE.count.load(Relaxed),
++            FENCE.us(),
++            FENCE.peak.load(Relaxed) / 1000,
++            MAP.us(),
++            READBACK.count.load(Relaxed),
++            READBACK.us(),
++            REUSED.load(Relaxed),
++            PRESENT.us(),
++            PRESENT.peak.load(Relaxed) / 1000
++        ));
++    }
++}
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/mod.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/mod.rs
+@@ -2918,4 +2918,12 @@
+ /// no resident yet), not failures worth a fail-log line.
+ pub fn read_resident_bgra(identity: &TargetIdentity, need: usize) -> Option<Vec<u8>> {
++    read_resident_bgra_reuse(identity, need, &mut Vec::new())
++}
++
++pub(crate) fn read_resident_bgra_reuse(
++    identity: &TargetIdentity,
++    need: usize,
++    scratch: &mut Vec<u8>,
++) -> Option<Vec<u8>> {
+     {
+         let guard = lock_engine();
+@@ -2925,5 +2933,5 @@
+         }
+     }
+-    let mut px = match read_target_inner(identity) {
++    let mut px = match read_target_reuse(identity, scratch) {
+         // `into_bgra8` is a no-op for a resident already in scanout order, which
+         // is every one this rail sees on a boot measured so far. A native frame
+@@ -3058,4 +3066,5 @@
+     rb_size: u64,
+     ops: ReadbackOps,
++    scratch: &mut Vec<u8>,
+ ) -> Result<Vec<u8>, DrawError> {
+     match copy_image_level0_to_host_delivered(
+@@ -3072,4 +3081,5 @@
+         ops,
+         ReadbackDelivery::Copy,
++        scratch,
+     )? {
+         ReadbackResult::Copied(bytes) => Ok(bytes),
+@@ -3103,4 +3113,5 @@
+     ops: ReadbackOps,
+     delivery: ReadbackDelivery,
++    scratch: &mut Vec<u8>,
+ ) -> Result<ReadbackResult, DrawError> {
+     let submit_started = std::time::Instant::now();
+@@ -3339,5 +3350,5 @@
+             .fail_once(0);
+             pools::return_readback_lease(lease.token);
+-            pools::read_back_slot(ctx, &readback, rb_size, ops.map, ops.invalidate)
++            pools::read_back_slot_reuse(ctx, &readback, rb_size, ops.map, ops.invalidate, scratch)
+                 .map(ReadbackResult::Copied)
+         }
+@@ -3353,5 +3364,5 @@
+             }
+         },
+-        None => pools::read_back_slot(ctx, &readback, rb_size, ops.map, ops.invalidate)
++        None => pools::read_back_slot_reuse(ctx, &readback, rb_size, ops.map, ops.invalidate, scratch)
+             .map(ReadbackResult::Copied),
+     };
+@@ -3577,4 +3588,5 @@
+             target_readback_ops(),
+             ReadbackDelivery::Lease,
++            &mut Vec::new(),
+         )?;
+         pools.registry_note_access(identity, read_access);
+@@ -5522,4 +5534,12 @@
+
+ fn read_target_inner(identity: &TargetIdentity) -> Result<TargetReadback, DrawError> {
++    read_target_reuse(identity, &mut Vec::new())
++}
++
++fn read_target_reuse(
++    identity: &TargetIdentity,
++    scratch: &mut Vec<u8>,
++) -> Result<TargetReadback, DrawError> {
++    let _time = crate::runtime::work::READBACK.start();
+     let mut guard = lock_engine();
+     let EngineState {
+@@ -5539,4 +5559,13 @@
+     let read_access = pools::ResidentAccess::transfer_read(snap.guest_backing.is_some());
+     unsafe {
++        // A failed conversion or short read must leave the caller's
++        // scratch untouched. Only exact, scanout-compatible reads can
++        // transfer ownership at the end of the successful map.
++        let mut fallback = Vec::new();
++        let scratch = if layout.is_four_byte_color() && rb_size == scratch.len() as u64 {
++            scratch
++        } else {
++            &mut fallback
++        };
+         let out = copy_image_level0_to_host(
+             ctx,
+@@ -5551,4 +5580,5 @@
+             rb_size,
+             target_readback_ops(),
++            scratch,
+         )?;
+         pools.registry_note_access(identity, read_access);
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/context.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/context.rs
+@@ -1692,4 +1692,5 @@
+         fence: vk::Fence,
+     ) -> Result<(), vk::Result> {
++    let _time = crate::runtime::work::SUBMIT.start();
+         let timeline = self
+             .stamp_completion
+@@ -1710,4 +1711,5 @@
+         fence: vk::Fence,
+     ) -> Result<(), vk::Result> {
++    let _time = crate::runtime::work::SUBMIT.start();
+         let timeline = self
+             .stamp_completion
+@@ -1768,4 +1770,5 @@
+         fence: vk::Fence,
+     ) -> Result<(), vk::Result> {
++    let _time = crate::runtime::work::SUBMIT.start();
+         if let Some(owner) = self.queue_owner.as_ref() {
+             return owner.submit_sync_ordered(
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/pools/mod.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/pools/mod.rs
+@@ -3985,4 +3985,16 @@
+     invalidate_op: VkOp,
+ ) -> Result<Vec<u8>, DrawError> {
++    read_back_slot_reuse(ctx, slot, len, map_op, invalidate_op, &mut Vec::new())
++}
++
++pub(super) unsafe fn read_back_slot_reuse(
++    ctx: &DeviceContext,
++    slot: &BufferSlot,
++    len: u64,
++    map_op: VkOp,
++    invalidate_op: VkOp,
++    scratch: &mut Vec<u8>,
++) -> Result<Vec<u8>, DrawError> {
++    let _time = crate::runtime::work::MAP.start();
+     if !slot_span_fits(len, slot.size) {
+         return Err(DrawError::DrawExecution(
+@@ -4012,5 +4024,15 @@
+         return Err(e);
+     }
+-    let out = super::exec_compute::copy_mapped_output(ptr, len as usize);
++    // The span and visibility checks above also apply to reused storage.
++    // Never hand the caller a view into a slot that Vulkan will recycle.
++    let out = if scratch.capacity() >= len as usize {
++        crate::runtime::work::reuse();
++        let mut bytes = std::mem::take(scratch);
++        bytes.clear();
++        bytes.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
++        bytes
++    } else {
++        super::exec_compute::copy_mapped_output(ptr, len as usize)
++    };
+     release(ctx);
+     Ok(out)
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/pools/submission_and_buffers.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/pools/submission_and_buffers.rs
+@@ -1465,6 +1465,8 @@
+         }
+         let fence = self.slots[index].fence;
+-        ctx.device
+-            .wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS)
++        let wait = crate::runtime::work::FENCE.start();
++        let result = ctx.device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS);
++        drop(wait);
++        result
+             .map_err(|e| {
+                 // The wait that every macos-11 freeze lands in. Until now the
+@@ -2151,6 +2153,8 @@
+             ));
+         }
+-        ctx.device
+-            .wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS)
++        let wait = crate::runtime::work::FENCE.start();
++        let result = ctx.device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS);
++        drop(wait);
++        result
+             .map_err(|e| Self::wait_error(counters, e, DeviceLostOp::PoolsWaitFencesEntry))
+     }

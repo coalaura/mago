@@ -66,6 +66,7 @@ const KNOWN_IMAGES: &[&str] = &[
     "OSInstaller",
     "restored_external",
     "recoveryosd",
+    "recoveryos_agent",
     "mobileactivationd",
     "activationfired",
     "MobileActivation",
@@ -422,6 +423,11 @@ impl UserspaceTrace {
         }
         self.session.resume_irq(self.current_space, frame);
         self.schedule.resume(self.current_space, instructions);
+    }
+
+    pub(super) fn kernel_switch(&mut self, token: u64) {
+        self.schedule.switched_kernel();
+        self.session.switched_kernel(token);
     }
 
     pub(super) fn user_irq(&mut self, frame: &Frame) {
@@ -849,7 +855,8 @@ impl UserspaceTrace {
         let space = AddressSpace {
             id: self.spaces_seen,
             pid: None,
-            startup_image: startup_image_hint(ram, mmu, frame.x[31]),
+            startup_image: startup_image_hint(ram, mmu, frame.x[31])
+                .or_else(|| self.session.agent_hint(ram, mmu, frame.x[31])),
         };
         self.session.entry(space, frame, ram, mmu);
         self.startup.entry(space);
@@ -876,6 +883,7 @@ impl UserspaceTrace {
                 name,
                 "launchd"
                     | "recoveryosd"
+                    | "recoveryos_agent"
                     | "configd"
                     | "mDNSResponder"
                     | "networkd"

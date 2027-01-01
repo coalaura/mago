@@ -12,6 +12,10 @@ import (
 	"strings"
 )
 
+// These are overlapping wall-time measurements. Keep the last complete
+// sample without forwarding unrelated text from the device trace.
+const costFormat = "tss59_cost drains=%d packets=%d decode_us=%d submits=%d submit_us=%d fences=%d fence_us=%d max_fence_us=%d map_us=%d readbacks=%d readback_us=%d reused=%d present_us=%d max_present_us=%d inclusive=%d"
+
 // These are renderer observations. A graphics task is not a guest PID,
 // and equal pixel counts alone cannot identify the contents of a frame.
 type displayActivity struct {
@@ -67,7 +71,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss58-reims-pvg-fail.log"
+	return "tss59-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -282,7 +286,7 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "tss54_start", "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
+	case "tss59_cost", "tss54_start", "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
 		"tss52_start", "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
 		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
@@ -355,8 +359,35 @@ func summarizeReims(dir string) string {
 	return reimsReport(file)
 }
 
+func parseCost(line string) string {
+	var (
+		values [15]uint64
+		args   [15]any
+	)
+
+	for i := range values {
+		args[i] = &values[i]
+	}
+
+	n, err := fmt.Sscanf(strings.TrimPrefix(line, "OFF "), costFormat, args[:]...)
+	if err != nil || n != len(values) || values[14] != 1 {
+		return ""
+	}
+
+	for i := range values {
+		args[i] = values[i]
+	}
+
+	return fmt.Sprintf(costFormat, args[:]...)
+}
+
 func reimsReport(reader io.Reader) string {
-	var activity displayActivity
+	var (
+		activity     displayActivity
+		cost         string
+		firstLarge   int
+		firstLargeMS uint64
+	)
 
 	counts := make(map[string]int)
 	lines := 0
@@ -369,7 +400,27 @@ func reimsReport(reader io.Reader) string {
 		line := scanner.Text()
 
 		event := reimsEvent(line)
+		before := activity.samples
 		activity.observe(event, line)
+
+		if event == "tss59_cost" {
+			sample := parseCost(line)
+			if sample != "" {
+				cost = sample
+			}
+		}
+
+		// In the TSS58 capture cursor-only frames had at most 333 lit
+		// pixels. This is a pixel-count milestone, not proof of a window.
+		if firstLarge == 0 && activity.samples > before && activity.high > 1024 {
+			firstLarge = activity.samples
+
+			_, stamp, ok := strings.Cut(line, " t=")
+			if ok {
+				raw, _, _ := strings.Cut(stamp, " ")
+				firstLargeMS, _ = strconv.ParseUint(raw, 10, 64)
+			}
+		}
 
 		if event != "" {
 			counts["event="+event]++
@@ -382,8 +433,16 @@ func reimsReport(reader io.Reader) string {
 
 	fmt.Fprintf(&output, "VMApple | Reims records=%d read_error=%t\n", lines, scanner.Err() != nil)
 
+	if cost != "" {
+		fmt.Fprintf(&output, "VMApple | %s\n", cost)
+	}
+
+	if firstLarge != 0 {
+		fmt.Fprintf(&output, "VMApple | TSS59 first_over_1024 sample=%d reims_ms=%d\n", firstLarge, firstLargeMS)
+	}
+
 	if activity.presented {
-		fmt.Fprintf(&output, "VMApple | TSS58 display tasks_after_first=%d maps_after_first=%d pixel_counts=%d min_nonblack=%d max_nonblack=%d\n", activity.tasks, activity.maps, activity.samples, activity.low, activity.high)
+		fmt.Fprintf(&output, "VMApple | TSS59 display tasks_after_first=%d maps_after_first=%d pixel_counts=%d min_nonblack=%d max_nonblack=%d\n", activity.tasks, activity.maps, activity.samples, activity.low, activity.high)
 	}
 
 	keys := make([]string, 0, len(counts))

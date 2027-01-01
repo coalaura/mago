@@ -72,6 +72,7 @@ impl Call {
 #[derive(Default)]
 pub(super) struct Session {
     pressure: pressure::Pressure,
+    agent_image: Option<usize>,
     boot: boot::Boot,
     check: check::Check,
     names: BTreeMap<Vec<u8>, usize>,
@@ -245,6 +246,9 @@ impl Session {
 
     pub(super) fn entry(&mut self, s: AddressSpace, f: &Frame, ram: &GuestMemory, live: &Mmu) {
         let image = s.startup_hint();
+        if image == "recoveryos_agent" {
+            self.agent_started(s.id);
+        }
         let kind = class(image);
         match kind {
             "daemon" => self.daemon += 1,
@@ -291,6 +295,19 @@ impl Session {
         }
     }
 
+    // A launchd job may have an executable basename that differs from
+    // its service name. Match only a previously seen, exact path token.
+    pub(super) fn agent_hint(
+        &self,
+        ram: &GuestMemory,
+        live: &Mmu,
+        sp: u64,
+    ) -> Option<&'static str> {
+        let id = self.agent_image?;
+        let path = startup_path(ram, live, sp)?;
+        (self.names.get(&path) == Some(&id)).then_some("recoveryos_agent")
+    }
+
     pub(super) fn request(
         &mut self,
         s: AddressSpace,
@@ -318,6 +335,13 @@ impl Session {
         } else {
             (self.jobs.get(&s.id).copied().unwrap_or(0), "inherited")
         };
+        if s.startup_hint() == "xpcproxy" && id != 0 && self.job_label(job) == "recoveryos_agent" {
+            self.agent_image = Some(id);
+            eprintln!(
+                "VMApple | tss59_agent_launch seq={seq} job={job} executable={id} at={}",
+                self.now
+            );
+        }
         self.launch_event(s, f, ram, &m, target, path.as_deref(), job, seq);
         eprintln!(
             "VMApple | tss55_job seq={seq} space={} caller={} target={target} executable={id} job={job} label={label} at={}",
@@ -415,6 +439,9 @@ impl Session {
         let name = s.startup_hint();
         if n == SYS_EXIT {
             let code = f.x[0] as u8;
+            if name == "recoveryos_agent" {
+                self.agent_exit(code);
+            }
             self.check_exit(s, f.x[0] as i32);
             self.leaving(s, Some(code));
             self.exits += u64::from(code != 0);
@@ -448,14 +475,17 @@ impl Session {
             "dup"
         } else if let Some(op) = operation(n) {
             op
-        } else if check::monitor(name) {
+        } else if check::monitor(name) || name == "recoveryos_agent" {
             // Preserve a blocked selector without its argument registers.
             "other"
         } else {
             return;
         };
         let security = matches!(name, "security" | "securityd");
-        let target = boot::focus_image(name) || check::monitor(name);
+        // Observe send-only 118 across all tasks, even without an image
+        // label. Never resolve a service from a cross-task port number.
+        let candidate = n == -47 && f.x[1] & 3 == 1 && f.x[3] as u32 != 0 && (f.x[4] >> 32) == 118;
+        let target = candidate || boot::focus_image(name) || check::monitor(name);
         let tracked = matches!(
             op,
             "read"
