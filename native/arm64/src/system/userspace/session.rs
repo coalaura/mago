@@ -3,6 +3,7 @@
 use super::*;
 mod boot;
 mod check;
+mod pressure;
 
 const LIMIT: usize = 512;
 type Key = (u64, u64);
@@ -16,6 +17,7 @@ struct Descriptor {
 
 #[derive(Clone, Copy)]
 struct Call {
+    probe: pressure::Probe,
     seq: u64,
     start: u64,
     space: AddressSpace,
@@ -69,6 +71,7 @@ impl Call {
 // across processes. Restricted system labels are handled separately in boot.
 #[derive(Default)]
 pub(super) struct Session {
+    pressure: pressure::Pressure,
     boot: boot::Boot,
     check: check::Check,
     names: BTreeMap<Vec<u8>, usize>,
@@ -325,6 +328,7 @@ impl Session {
     }
 
     pub(super) fn retire(&mut self, s: AddressSpace, reason: &str) {
+        self.drop_probes(s.id);
         self.check.active.remove(&s.id);
         if reason != "exit" {
             self.leaving(s, None);
@@ -430,8 +434,15 @@ impl Session {
         let key = (s.id, f.tpidrro_el0);
         // Another SVC on this thread invalidates a missed return, including
         // signal delivery and restarted syscalls. Do not invent a wait.
-        if !self.pending.is_empty() && self.pending.remove(&key).is_some() {
+        if !self.pending.is_empty()
+            && let Some(missed) = self.pending.remove(&key)
+        {
+            self.pressure.forget(missed.seq);
             self.lost += 1;
+        }
+        // Platform fast traps do not participate in this IPC chain.
+        if n == i32::MIN {
+            return;
         }
         let op = if matches!(n, 92 | 406) && matches!(f.x[1] as i32, 0 | 67) {
             "dup"
@@ -494,7 +505,8 @@ impl Session {
         };
         let fd = match op {
             "pipe" | "socket" | "socketpair" | "kqueue" | "open" | "mach_msg2" | "wait4"
-            | "poll" | "select" | "kevent_id" | "fork" | "makefd" | "other" => -1,
+            | "poll" | "select" | "kevent_id" | "fork" | "makefd" => -1,
+            "other" if !matches!(n, 95 | 408) => -1,
             _ => f.x[0] as i32,
         };
         let desc = self.fds.get(&(s.id, fd)).copied().unwrap_or_default();
@@ -506,7 +518,7 @@ impl Session {
         let mut mach = (0, 0, 0);
         if n == -47 {
             // Mach port names are local to the task. Do not compare port
-            // numbers across processes or dereference a message pointer.
+            // numbers across processes. Only pressure reads receive headers.
             if f.x[1] & 1 != 0 {
                 mach.0 = f.x[3] as u32;
                 mach.2 = (f.x[4] >> 32) as u32;
@@ -559,6 +571,7 @@ impl Session {
             _ => 0,
         };
         let mut c = Call {
+            probe: Default::default(),
             file_class: None,
             seq: self.seq,
             start: self.now,
@@ -589,6 +602,7 @@ impl Session {
                 .then(std::time::Instant::now),
         };
         c.file_class = self.check_path(&c, ram, live, f);
+        self.start_probe(&mut c, ram, live, f);
         self.begin(&c);
         if logged {
             if network {
@@ -742,6 +756,7 @@ impl Session {
                 object = fresh.object;
             }
         }
+        self.end_probe(&c, ram, live, rc, error);
         self.check_return(&c, rc, error);
         self.dependency(&c, ram, live, rc, error, out_fd);
         if c.logged {
@@ -764,6 +779,7 @@ impl Session {
             self.net_calls, self.net_sockets, self.net_ioctl, self.net_errors
         );
         self.report_boot(finish);
+        self.report_pressure(finish);
         let mut pending = 0;
         let mut reads = 0;
         let mut sockets = 0;

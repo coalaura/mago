@@ -16,7 +16,7 @@
      return FAIL_PATH.get_or_init(|| test_path("fail"));
      #[cfg(not(any(test, feature = "testing")))]
 -    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
-+    FAIL_PATH.get_or_init(|| "tss57-reims-pvg-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss58-reims-pvg-fail.log".to_string())
  }
 
  pub fn draw_log_path() -> &'static str {
@@ -24,7 +24,7 @@
      return DRAW_PATH.get_or_init(|| test_path("draw"));
      #[cfg(not(any(test, feature = "testing")))]
 -    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
-+    DRAW_PATH.get_or_init(|| "tss57-reims-pvg-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss58-reims-pvg-draw.log".to_string())
  }
 
  /// Test-harness support: point the always-on sinks at per-process files so a
@@ -753,7 +753,8 @@
 @@ -4880,6 +4915,7 @@
              // `max_rgb` was a second full 8 MiB walk of the frame, under the
              // device lock, for a value this call already returns.
-             let (rgb_nz, max_rgb, px0) = crate::observe::bgra_rgb_stats(&state.present.frame_bgra);
+-            let (rgb_nz, max_rgb, px0) = crate::observe::bgra_rgb_stats(&state.present.frame_bgra);
++            let (_, _, rgb_nz, max_rgb, px0) = crate::observe::bgra_present_stats(&state.present.frame_bgra);
 +            crate::runtime::frame_trace::present(state, mapping, w, h);
              let verdict = present_content_verdict(&state.present.frame_bgra, max_rgb);
              if verdict == PresentContentVerdict::Unsampled {
@@ -3238,3 +3239,22 @@
          m.device_desc = device_desc;
          // Latched with the list rather than near it: this records the walk that
          // produced the entries above, so a later reader can repeat that walk —
+--- a/crates/reims-vgpu/src/runtime/scanout/mod.rs
++++ b/crates/reims-vgpu/src/runtime/scanout/mod.rs
+@@ -388,6 +388,16 @@
+              dst_stride={dst_stride} tight={src_stride} geom={width}x{height}"
+         ));
+         return false;
++    }
++    // A tight BGRA scanout is a single contiguous transfer. Padded
++    // destinations still require row copies to preserve their margins.
++    if dst_stride as usize == src_stride {
++        let n = src_stride * height as usize;
++        if dst.len() < n {
++            return false;
++        }
++        dst[..n].copy_from_slice(&src[..n]);
++        return true;
+     }
+     for y in 0..height as usize {
+         let so = y * src_stride;

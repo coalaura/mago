@@ -184,6 +184,19 @@ impl Bus {
     }
 
     pub fn report_net(&self) {
+        if let Some(d) = &self.functions[1].disk {
+            eprintln!(
+                "VMApple | TSS58 rootio reads={} writes={} syncs={} read_us={} write_us={} sync_us={} peak_us={} over10ms={}",
+                d.reads,
+                d.writes,
+                d.flushes + d.barriers,
+                d.service_us[0],
+                d.service_us[1],
+                d.service_us[2],
+                d.peak_us,
+                d.slow
+            );
+        }
         for f in self.functions.iter().skip(3) {
             if let Some(input) = &f.input {
                 eprintln!(

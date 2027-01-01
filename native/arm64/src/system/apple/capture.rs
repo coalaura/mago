@@ -197,6 +197,13 @@ pub(super) struct Capture {
     attempt: usize,
     video: Option<Video>,
     efi: Option<Video>,
+    preview_dirty: bool,
+    heartbeat: Instant,
+    identical: u64,
+    skipped: u64,
+    conversions: u64,
+    compare_us: u64,
+    convert_us: u64,
     presented: Option<(Video, Vec<u8>)>,
     pages: Vec<u64>,
     pe_marker: Option<u64>,
@@ -221,6 +228,13 @@ impl Capture {
             video: None,
             efi: None,
             presented: None,
+            preview_dirty: true,
+            heartbeat: Instant::now(),
+            identical: 0,
+            skipped: 0,
+            conversions: 0,
+            compare_us: 0,
+            convert_us: 0,
             pages: Vec::new(),
             pe_marker: None,
             next_refresh: Instant::now(),
@@ -341,7 +355,18 @@ impl Capture {
         if self.presented.as_ref().map(|(v, _)| *v) != Some(video) {
             self.next = Instant::now();
             eprintln!("VMApple | framebuffer source=PVG {width}x{height}");
+        } else if self.watch && !self.preview_dirty {
+            // The scanout has already been consumed. Compare the full frame,
+            // including cursor motion, only if this can save a conversion.
+            let start = Instant::now();
+            let same = self.presented.as_ref().is_some_and(|(_, old)| *old == bgra);
+            self.compare_us += start.elapsed().as_micros() as u64;
+            if same {
+                self.identical += 1;
+                return bgra;
+            }
         }
+        self.preview_dirty = true;
         // The VM thread alone owns both buffers. Recycle the previous front
         // buffer only after a complete paint replaced it.
         self.presented
@@ -534,7 +559,25 @@ impl Capture {
         let save = !self.failed
             && !self.dir.as_os_str().is_empty()
             && (final_frame || (self.count < MAX_SAMPLES * 2 && now >= self.next));
-        let show = self.watch && !final_frame && now >= self.next_preview;
+        let due = self.watch && !final_frame && now >= self.next_preview;
+        let show = due && (self.presented.is_none() || self.preview_dirty || now >= self.heartbeat);
+        if due {
+            self.next_preview =
+                now + Duration::from_millis(if self.input.is_some() { 80 } else { 200 });
+            self.skipped += u64::from(!show);
+        }
+        if final_frame || (due && (self.skipped + self.offered).is_multiple_of(256)) {
+            eprintln!(
+                "VMApple | TSS58 preview identical={} skipped={} conversions={} compare_us={} convert_us={} offered={} dropped={}",
+                self.identical,
+                self.skipped,
+                self.conversions,
+                self.compare_us,
+                self.convert_us,
+                self.offered,
+                self.dropped
+            );
+        }
         if !save && !show {
             return;
         }
@@ -547,15 +590,14 @@ impl Capture {
                     SAMPLE_INTERVAL
                 };
         }
-        if show {
-            self.next_preview =
-                now + Duration::from_millis(if self.input.is_some() { 80 } else { 200 });
-        }
         let rgb = if let Some((_, bgra)) = &self.presented {
+            let start = Instant::now();
             let mut rgb = Vec::with_capacity(video.width * video.height * 3);
             for p in bgra.chunks_exact(4) {
                 rgb.extend_from_slice(&[p[2], p[1], p[0]]);
             }
+            self.conversions += 1;
+            self.convert_us += start.elapsed().as_micros() as u64;
             rgb
         } else {
             match video.image(ram, if self.efi.is_some() { &[] } else { &self.pages }) {
@@ -586,7 +628,10 @@ impl Capture {
                 }
                 self.offered += 1;
                 match sender.try_send((video, rgb, self.offered)) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        self.preview_dirty = false;
+                        self.heartbeat = now + Duration::from_secs(2);
+                    }
                     Err(std::sync::mpsc::TrySendError::Full(_)) => self.dropped += 1,
                     Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                         self.watch = false;
@@ -948,6 +993,35 @@ mod tests {
         assert!(Video::parse(board, &args).is_none());
         args[72..80].fill(255);
         assert!(Video::parse(board, &args).is_none());
+    }
+
+    #[test]
+    fn preview_preserves_motion_and_retries_full_queue() {
+        let ram = GuestMemory::allocate(16384);
+        let mut c = Capture::new(PathBuf::new(), 1);
+        c.watch = true;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        c.preview = Some(tx);
+        let first = vec![1, 2, 3, 255, 0, 0, 0, 255];
+        let moved = vec![0, 0, 0, 255, 1, 2, 3, 255];
+        let tick = |c: &mut Capture| {
+            c.next_preview = Instant::now();
+            c.sample(&ram, false);
+        };
+        c.present(2, 1, first.clone());
+        tick(&mut c);
+        assert_eq!(c.present(2, 1, first.clone()), first);
+        tick(&mut c);
+        assert_eq!((c.identical, c.skipped, c.conversions), (1, 1, 1));
+        c.present(2, 1, moved);
+        tick(&mut c);
+        assert_eq!(c.dropped, 1);
+        assert_eq!(rx.try_recv().unwrap().1, [3, 2, 1, 0, 0, 0]);
+        tick(&mut c);
+        assert_eq!(rx.try_recv().unwrap().1, [0, 0, 0, 3, 2, 1]);
+        c.heartbeat = Instant::now();
+        tick(&mut c);
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

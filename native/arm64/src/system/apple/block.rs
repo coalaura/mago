@@ -92,6 +92,9 @@ pub(super) struct Disk {
     pub reads: u64,
     pub writes: u64,
     pub written_bytes: u64,
+    pub service_us: [u64; 3],
+    pub peak_us: u64,
+    pub slow: u64,
     pub flushes: u64,
     pub barriers: u64,
     pub unsupported: u64,
@@ -130,6 +133,9 @@ impl Disk {
             reads: 0,
             writes: 0,
             written_bytes: 0,
+            service_us: [0; 3],
+            peak_us: 0,
+            slow: 0,
             flushes: 0,
             barriers: 0,
             unsupported: 0,
@@ -216,6 +222,7 @@ impl Disk {
         let (status, data) = reply.split_last_mut().unwrap();
         let no_data = payload.is_empty() && data.is_empty();
 
+        let start = std::time::Instant::now();
         match op {
             READ | WRITE => *status = self.transfer(op, sector, payload, data)?,
             FLUSH if no_data => {
@@ -251,6 +258,18 @@ impl Disk {
             }
         }
 
+        let group = match op {
+            READ => Some(0),
+            WRITE => Some(1),
+            FLUSH | APPLE_BARRIER if no_data => Some(2),
+            _ => None,
+        };
+        if let Some(i) = group {
+            let us = start.elapsed().as_micros() as u64;
+            self.service_us[i] += us;
+            self.peak_us = self.peak_us.max(us);
+            self.slow += u64::from(us >= 10_000);
+        }
         chain.write(dma, &reply)
     }
 

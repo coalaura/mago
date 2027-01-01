@@ -420,7 +420,12 @@ impl UserspaceTrace {
         if !self.pending.is_empty() {
             self.observe_return(frame, ram, mmu);
         }
+        self.session.resume_irq(self.current_space, frame);
         self.schedule.resume(self.current_space, instructions);
+    }
+
+    pub(super) fn user_irq(&mut self, frame: &Frame) {
+        self.session.record_irq(self.current_space, frame);
     }
 
     pub fn record_dit_write(&mut self, pc: u64, value: u64) {

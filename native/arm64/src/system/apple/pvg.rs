@@ -482,6 +482,10 @@ struct Output {
     wake_only: u64,
     late: u64,
     max_late_us: u64,
+    poll_us: u64,
+    drain_us: u64,
+    copy_us: u64,
+    peak_drain_us: u64,
     service_us: u64,
     max_service_us: u64,
     burst: u64,
@@ -700,15 +704,21 @@ impl Display {
                 self.next_report = now + Duration::from_secs(30);
                 self.report_display();
             }
+            let poll = Instant::now();
             ensure!(
                 unsafe { reims_vgpu_qemu_device_poll(self.id) } == 0,
                 "PVG poll failed"
             );
+            self.out.poll_us += poll.elapsed().as_micros() as u64;
         }
+        let drain = Instant::now();
         ensure!(
             unsafe { reims_vgpu_qemu_device_drain(self.id) } == 0,
             "PVG drain failed"
         );
+        let us = drain.elapsed().as_micros() as u64;
+        self.out.drain_us += us;
+        self.out.peak_drain_us = self.out.peak_drain_us.max(us);
         self.drains += 1;
         if self.fifo.pending {
             let mut head = 0;
@@ -810,6 +820,7 @@ impl Display {
         o.height = h;
         o.copies += 1;
         o.no_viewer += u64::from(video.is_none());
+        let copy = Instant::now();
         o.back.resize((w * h * 4) as usize, 0);
         let rc = unsafe {
             reims_vgpu_qemu_scanout_copy(
@@ -822,6 +833,7 @@ impl Display {
                 a.a3 as u32,
             )
         };
+        o.copy_us += copy.elapsed().as_micros() as u64;
         if rc == 0 {
             self.scans += 1;
             if let Some(video) = video {
@@ -835,6 +847,10 @@ impl Display {
     }
     fn report_display(&self) {
         let o = &self.out;
+        eprintln!(
+            "VMApple | TSS58 graphics poll_us={} drain_us={} copy_us={} peak_drain_us={} drains={} copies={}",
+            o.poll_us, o.drain_us, o.copy_us, o.peak_drain_us, self.drains, o.copies
+        );
         let hz = 1_000_000_000 / self.period.as_nanos();
         eprintln!(
             "VMApple | TSS57 pacing ticks={} wakes={} wake_only={} late={} max_late_us={} service_us={} max_service_us={} burst={}",

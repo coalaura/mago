@@ -451,7 +451,11 @@ impl Vp {
     }
 
     fn exception(&mut self, irq: bool, esr: u64, pc: u64) {
+        let user_irq = irq && self.user();
         if let Some(trace) = &mut self.userspace_trace {
+            if user_irq {
+                trace.user_irq(&self.frame);
+            }
             trace.schedule.trap(self.instructions, irq);
         }
         let offset = if self.user() {

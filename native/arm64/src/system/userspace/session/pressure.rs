@@ -1,0 +1,668 @@
+//! Observe latency on the keychain and logging paths. All times are host
+//! elapsed time. Outstanding calls are not kernel queue lengths. Message IDs
+//! identify candidate protocols, not globally unique service names.
+use super::*;
+use std::{cell::Cell, time::Instant};
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Probe {
+    buffer: Option<(u64, u32)>,
+    send_timeout: Option<u32>,
+    client_hint: Option<u64>,
+    create: bool,
+    during_request: Option<(u32, u64)>,
+}
+
+struct ServerRequest {
+    id: u32,
+    start: Instant,
+    client: Option<u64>,
+    thread: usize,
+    seq: u64,
+    log_calls: u64,
+    log_ms: u128,
+}
+
+#[derive(Default)]
+pub(super) struct Pressure {
+    send: u64,
+    sent: u64,
+    timeouts: u64,
+    send_slow: u64,
+    max_send_ms: u128,
+    received: u64,
+    bad_headers: u64,
+    requests: u64,
+    attempts: u64,
+    replies: u64,
+    writes: u64,
+    bytes: u64,
+    errors: u64,
+    slow: u64,
+    max_write_ms: u128,
+    syncs: u64,
+    reads: u64,
+    gaps: BTreeMap<Key, (&'static str, Instant)>,
+    resumed: u64,
+    max_gap_ms: u128,
+    // Keyed by securityd's own task and the send-once right it received.
+    servers: BTreeMap<(u64, u32), ServerRequest>,
+    stages: BTreeMap<u64, (&'static str, Instant)>,
+    last: Cell<Option<(Instant, u64, u64, u64, u64)>>,
+    done: u64,
+    done_create: u64,
+    key_open: u64,
+    key_create: u64,
+    missing: u64,
+    eof: u64,
+}
+
+fn request(id: u32) -> bool {
+    matches!(id, 1089 | 1099 | 1102)
+}
+
+fn sampled(n: u64) -> bool {
+    n <= 24 || n.is_power_of_two()
+}
+
+fn word(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+// Read the first vector only. The optional second vector is auxiliary data.
+// Do not guess the returned header position for stack/linear receives.
+fn receive_buffer(f: &Frame, ram: &GuestMemory, live: &Mmu) -> Option<(u64, u32)> {
+    let flags = f.x[1];
+    if flags & 2 == 0 || flags & (3 << 60) != 0 {
+        return None;
+    }
+    let mut addr = f.x[0];
+    let mut size = f.x[6] as u32;
+    if flags & (1 << 32) != 0 {
+        if !(1..=2).contains(&size) {
+            return None;
+        }
+        let mut v = [0; 24];
+        read_ram(ram, &diagnostic_mmu(live), addr, &mut v)?;
+        addr = u64::from_le_bytes(v[8..16].try_into().unwrap());
+        if addr == 0 {
+            addr = u64::from_le_bytes(v[..8].try_into().unwrap());
+        }
+        size = word(&v, 20);
+    }
+    (addr != 0 && size >= 24 && addr.checked_add(size as u64)? <= 1 << 48).then_some((addr, size))
+}
+
+fn header(buf: Option<(u64, u32)>, ram: &GuestMemory, live: &Mmu) -> Option<(u32, u32, u32)> {
+    let (ptr, cap) = buf?;
+    let mut b = [0; 24];
+    read_ram(ram, &diagnostic_mmu(live), ptr, &mut b)?;
+    (24..=cap)
+        .contains(&word(&b, 4))
+        .then(|| (word(&b, 20), word(&b, 8), word(&b, 12)))
+}
+
+fn log_send(c: &Call) -> bool {
+    c.mach.2 == 118 && c.mach.0 != 0 && c.mach.1 == 0 && check::monitor(c.space.startup_hint())
+}
+
+impl Pressure {
+    pub(super) fn forget(&mut self, seq: u64) {
+        self.stages.remove(&seq);
+    }
+}
+
+impl Session {
+    pub(super) fn drop_probes(&mut self, space: u64) {
+        let p = &mut self.pressure;
+        p.gaps.retain(|(id, _), _| *id != space);
+        p.servers.retain(|(id, _), _| *id != space);
+        p.stages.retain(|seq, _| {
+            self.pending
+                .values()
+                .any(|c| c.seq == *seq && c.space.id != space)
+        });
+    }
+
+    // EL0 IRQ entry and the next ERET to the same TLS identity bracket
+    // observed gaps. An IRQ alone cannot establish XNU runnable state.
+    pub(in super::super) fn record_irq(&mut self, s: AddressSpace, f: &Frame) {
+        let p = &mut self.pressure;
+        if f.tpidrro_el0 != 0 && check::monitor(s.startup_hint()) && p.gaps.len() < LIMIT {
+            p.gaps
+                .insert((s.id, f.tpidrro_el0), (s.startup_hint(), Instant::now()));
+        }
+    }
+
+    pub(in super::super) fn resume_irq(&mut self, s: AddressSpace, f: &Frame) {
+        let p = &mut self.pressure;
+        if !p.gaps.is_empty()
+            && let Some((image, t)) = p.gaps.remove(&(s.id, f.tpidrro_el0))
+        {
+            let ms = t.elapsed().as_millis();
+            p.resumed += 1;
+            if ms >= 1000 && ms > p.max_gap_ms {
+                eprintln!(
+                    "VMApple | tss58_irq_return image={image} space={} ms={ms} at={}",
+                    s.id, self.now
+                );
+            }
+            p.max_gap_ms = p.max_gap_ms.max(ms);
+        }
+    }
+
+    pub(super) fn start_probe(&mut self, c: &mut Call, ram: &GuestMemory, m: &Mmu, f: &Frame) {
+        let image = c.space.startup_hint();
+        if c.file_class.is_some() && c.op == "open" {
+            let flags = if matches!(c.selector, 463 | 464) {
+                f.x[2]
+            } else {
+                f.x[1]
+            };
+            c.probe.create = flags & 0x200 != 0;
+        }
+        if c.op != "mach_msg2" || !check::monitor(image) {
+            return;
+        }
+        let p = &mut self.pressure;
+        let (port, recv, id) = c.mach;
+        if recv != 0 && matches!(image, "securityd" | "security" | "syslogd") {
+            c.probe.buffer = receive_buffer(f, ram, m);
+        }
+        if log_send(c) {
+            p.send += 1;
+            c.probe.send_timeout = (f.x[1] & 16 != 0).then_some(f.x[7] as u32);
+            // Identify overlap on the same thread, without guessing if a
+            // different worker thread logged on behalf of this request.
+            if image == "securityd" && c.thread != 0 {
+                let mut active = p
+                    .servers
+                    .iter()
+                    .filter(|((space, _), r)| *space == c.space.id && r.thread == c.thread);
+                if let Some(((_, right), r)) = active.next()
+                    && active.next().is_none()
+                {
+                    c.probe.during_request = Some((*right, r.seq));
+                }
+            }
+            if sampled(p.send)
+                || image == "securityd" && p.send <= 256
+                || c.probe.during_request.is_some()
+            {
+                eprintln!(
+                    "VMApple | tss58_send seq={} image={image} space={} thread={} port={port} id={id} timeout_ms={:?} request_seq={:?} at={}",
+                    c.seq,
+                    c.space.id,
+                    c.thread,
+                    c.probe.send_timeout,
+                    c.probe.during_request.map(|v| v.1),
+                    self.now
+                );
+            }
+        }
+        if image == "securityd"
+            && request(id.wrapping_sub(100))
+            && p.servers
+                .get(&(c.space.id, port))
+                .is_some_and(|r| r.id + 100 == id)
+            && let Some(r) = p.servers.remove(&(c.space.id, port))
+        {
+            let hint = r.client;
+            p.attempts += 1;
+            c.probe.client_hint = hint;
+            if let Some(seq) = hint
+                && let Some(stage) = p.stages.get_mut(&seq)
+            {
+                *stage = ("reply_attempt", Instant::now());
+            }
+            if hint.is_some() || sampled(p.attempts) {
+                eprintln!(
+                    "VMApple | tss58_reply seq={} space={} thread={} id={id} port={port} client_hint={hint:?} request_seq={} server_ms={} log_calls={} log_ms={} at={}",
+                    c.seq,
+                    c.space.id,
+                    c.thread,
+                    r.seq,
+                    r.start.elapsed().as_millis(),
+                    r.log_calls,
+                    r.log_ms,
+                    self.now
+                );
+            }
+        }
+    }
+
+    fn observe_header(&mut self, c: &Call, ram: &GuestMemory, m: &Mmu) {
+        let image = c.space.startup_hint();
+        let p = &mut self.pressure;
+        let Some((id, remote, local)) = header(c.probe.buffer, ram, m) else {
+            p.bad_headers += 1;
+            return;
+        };
+        let mut hint = None;
+        match image {
+            "syslogd" if id == 118 => {
+                p.received += 1;
+                if !sampled(p.received) {
+                    return;
+                }
+            }
+            "securityd" if request(id) => {
+                p.requests += 1;
+                // Correlation with a client is a hint, even for one matching call.
+                // Never compare the numeric names in different tasks.
+                let mut candidates = self.pending.values().filter(|x| {
+                    x.space.startup_hint() == "security" && x.mach.2 == id && x.mach.1 != 0
+                });
+                if let Some(client) = candidates.next()
+                    && candidates.next().is_none()
+                    && p.stages.len() < LIMIT
+                {
+                    hint = Some(client.seq);
+                    p.stages
+                        .insert(client.seq, ("request_seen", Instant::now()));
+                }
+                if remote != 0 && p.servers.len() < LIMIT {
+                    p.servers.insert(
+                        (c.space.id, remote),
+                        ServerRequest {
+                            id,
+                            start: Instant::now(),
+                            client: hint,
+                            thread: c.thread,
+                            seq: c.seq,
+                            log_calls: 0,
+                            log_ms: 0,
+                        },
+                    );
+                }
+                if hint.is_none() && !sampled(p.requests) {
+                    return;
+                }
+            }
+            "security" if request(c.mach.2) && id == c.mach.2 + 100 && c.mach.1 == local => {
+                p.replies += 1;
+            }
+            _ => return,
+        }
+        eprintln!(
+            "VMApple | tss58_receive seq={} image={image} space={} thread={} id={id} local={local} reply_port={remote} client_hint={hint:?} call_ms={} at={}",
+            c.seq,
+            c.space.id,
+            c.thread,
+            c.age_ms(),
+            self.now
+        );
+    }
+
+    pub(super) fn end_probe(&mut self, c: &Call, ram: &GuestMemory, m: &Mmu, rc: i32, error: u32) {
+        let image = c.space.startup_hint();
+        if image == "recoveryosd"
+            && c.op == "read"
+            && c.length == 1
+            && error == 0
+            && rc == 0
+            && self.endpoint_name(c.endpoint) == "systemkeychaincheck.socket"
+        {
+            self.pressure.eof += 1;
+            eprintln!(
+                "VMApple | tss58_check_eof seq={} endpoint={} ms={} at={}",
+                c.seq,
+                c.endpoint,
+                c.age_ms(),
+                self.now
+            );
+        }
+        if !check::monitor(image) {
+            return;
+        }
+        if c.mach.1 != 0 && error == 0 && matches!(image, "securityd" | "security" | "syslogd") {
+            self.observe_header(c, ram, m);
+        }
+        let p = &mut self.pressure;
+        let ms = c.age_ms();
+        if let Some(class) = c.file_class {
+            if class == "system_keychain" && error == 2 {
+                p.missing += 1;
+            }
+            if error == 0 {
+                if class == "done" {
+                    p.done += 1;
+                    p.done_create += u64::from(c.probe.create);
+                }
+                if class == "system_keychain" && c.op == "open" {
+                    p.key_open += 1;
+                    p.key_create += u64::from(c.probe.create);
+                }
+            }
+            if matches!(class, "done" | "system_keychain") && self.check.file_events <= 128 {
+                eprintln!(
+                    "VMApple | tss58_file seq={} image={image} class={class} op={} create_flag={} error={error} at={}",
+                    c.seq, c.op, c.probe.create, self.now
+                );
+            }
+        }
+        if image == "security" && request(c.mach.2) {
+            let stage = p.stages.remove(&c.seq);
+            eprintln!(
+                "VMApple | tss58_client seq={} id={} port={} error={error} call_ms={ms} last_hint={} since_ms={} at={}",
+                c.seq,
+                c.mach.2,
+                c.mach.0,
+                stage.map_or("none", |s| s.0),
+                stage.map_or(0, |s| s.1.elapsed().as_millis()),
+                self.now
+            );
+        }
+        if let Some(seq) = c.probe.client_hint
+            && let Some(stage) = p.stages.get_mut(&seq)
+        {
+            *stage = (
+                if error == 0 || error & 0xffffc000 == 0x10004000 {
+                    "send_completed"
+                } else {
+                    "send_error"
+                },
+                Instant::now(),
+            );
+        }
+        if log_send(c) {
+            if let Some((port, seq)) = c.probe.during_request
+                && let Some(r) = p.servers.get_mut(&(c.space.id, port))
+                && r.seq == seq
+            {
+                r.log_calls += 1;
+                r.log_ms += ms;
+            }
+            p.sent += u64::from(error == 0);
+            p.timeouts += u64::from(error == 0x10000004);
+            p.send_slow += u64::from(ms >= 1000);
+            p.max_send_ms = p.max_send_ms.max(ms);
+            if sampled(p.send)
+                || (ms >= 1000 || error != 0) && p.send <= 512
+                || c.probe.during_request.is_some()
+            {
+                eprintln!(
+                    "VMApple | tss58_send_result seq={} image={image} space={} thread={} port={} id=118 ms={ms} error={error} timeout_ms={:?} at={}",
+                    c.seq, c.space.id, c.thread, c.mach.0, c.probe.send_timeout, self.now
+                );
+            }
+        }
+        if image == "syslogd" {
+            p.reads += u64::from(matches!(c.op, "read" | "readv") && error == 0);
+            let sync = matches!(c.selector, 95 | 408);
+            if sync || matches!(c.op, "write" | "writev") {
+                if sync {
+                    p.syncs += 1;
+                } else {
+                    p.writes += 1;
+                    if error == 0 {
+                        p.bytes += rc.max(0) as u64;
+                    }
+                }
+                p.errors += u64::from(error != 0);
+                p.max_write_ms = p.max_write_ms.max(ms);
+                p.slow += u64::from(ms >= 1000);
+                if sampled(p.writes + p.syncs)
+                    || (ms >= 1000 || error != 0) && p.writes + p.syncs <= 512
+                {
+                    eprintln!(
+                        "VMApple | tss58_syslog_io seq={} thread={} selector={} fd={} rc={rc} error={error} ms={ms} at={}",
+                        c.seq, c.thread, c.selector, c.fd, self.now
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn report_pressure(&self, finish: bool) {
+        let p = &self.pressure;
+        let mut oldest = 0;
+        let mut count = 0;
+        for c in self.pending.values() {
+            if log_send(c) {
+                count += 1;
+                oldest = oldest.max(c.age_ms());
+                if count <= 8 || finish {
+                    eprintln!(
+                        "VMApple | tss58_blocked_send seq={} image={} thread={} port={} request_seq={:?} timeout_ms={:?} elapsed_ms={}",
+                        c.seq,
+                        c.space.startup_hint(),
+                        c.thread,
+                        c.mach.0,
+                        c.probe.during_request.map(|v| v.1),
+                        c.probe.send_timeout,
+                        c.age_ms()
+                    );
+                }
+            }
+            if c.space.startup_hint() == "security" && request(c.mach.2) {
+                let stage = p.stages.get(&c.seq);
+                eprintln!(
+                    "VMApple | tss58_wait seq={} id={} call_ms={} last_hint={} since_ms={}",
+                    c.seq,
+                    c.mach.2,
+                    c.age_ms(),
+                    stage.map_or("none", |s| s.0),
+                    stage.map_or(0, |s| s.1.elapsed().as_millis())
+                );
+            }
+        }
+        let now = Instant::now();
+        if let Some((t, s, r, w, b)) = p
+            .last
+            .replace(Some((now, p.sent, p.received, p.writes, p.bytes)))
+        {
+            eprintln!(
+                "VMApple | tss58_interval ms={} sent118={} received118={} writes={} bytes={} at={}",
+                now.duration_since(t).as_millis(),
+                p.sent - s,
+                p.received - r,
+                p.writes - w,
+                p.bytes - b,
+                self.now
+            );
+        }
+        if finish || !p.gaps.is_empty() {
+            for ((space, _), (image, t)) in &p.gaps {
+                if finish || t.elapsed().as_secs() > 1 {
+                    eprintln!(
+                        "VMApple | tss58_irq_pending image={image} space={space} ms={}",
+                        t.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "VMApple | TSS58 pressure send118={} sent={} pending={count} oldest_ms={oldest} slow={} timeouts={} max_ms={} syslog_recv118={}",
+            p.send, p.sent, p.send_slow, p.timeouts, p.max_send_ms, p.received
+        );
+        eprintln!(
+            "VMApple | TSS58 syslog reads={} writes={} bytes={} syncs={} errors={} slow={} peak_ms={}",
+            p.reads, p.writes, p.bytes, p.syncs, p.errors, p.slow, p.max_write_ms
+        );
+        eprintln!(
+            "VMApple | TSS58 dispatch irq_pending={} irq_returns={} longest_ms={} requests={} attempts={} replies={} unreadable={}",
+            p.gaps.len(),
+            p.resumed,
+            p.max_gap_ms,
+            p.requests,
+            p.attempts,
+            p.replies,
+            p.bad_headers
+        );
+        eprintln!(
+            "VMApple | TSS58 lifecycle key_enoent={} key_open={} key_creat={} done_ok={} done_creat={} socket_eof={}",
+            p.missing, p.key_open, p.key_create, p.done, p.done_create, p.eof
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::BASE;
+    fn task(id: u64, name: &'static str) -> AddressSpace {
+        AddressSpace {
+            id,
+            pid: Some(id as u32),
+            startup_image: Some(name),
+        }
+    }
+    fn msg(data: &GuestMemory, id: u32, local: u32, remote: u32) {
+        let mut bytes = [0u8; 24];
+        bytes[4..8].copy_from_slice(&24u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&remote.to_le_bytes());
+        bytes[12..16].copy_from_slice(&local.to_le_bytes());
+        bytes[20..24].copy_from_slice(&id.to_le_bytes());
+        data.write_at(128, &bytes).unwrap();
+    }
+    fn mach(id: u32, send: u32, recv: u32) -> Frame {
+        let mut f = Frame::default();
+        f.x[0] = BASE + 128;
+        f.x[1] = u64::from(send != 0) + 2 * u64::from(recv != 0);
+        f.x[3] = send as u64;
+        f.x[4] = (id as u64) << 32;
+        f.x[5] = (recv as u64) << 32;
+        f.x[6] = 24;
+        f
+    }
+    fn end(t: &mut Session, s: AddressSpace, mut f: Frame, r: &GuestMemory, rc: u64) {
+        f.pc += 4;
+        f.x[0] = rc;
+        t.returned(s, &f, r, &Mmu::default());
+    }
+
+    #[test]
+    fn only_successful_checked_receives_and_distinct_send_timeouts() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let server = task(1, "syslogd");
+        msg(&r, 118, 500, 0);
+        for (size, rc) in [(23, 0), (24, 0x10004003), (24, 0)] {
+            let mut f = mach(0, 0, 500);
+            f.x[6] = size;
+            t.call(server, &f, &r, &m, -47);
+            end(&mut t, server, f, &r, rc);
+        }
+        let mut f = mach(0, 0, 500);
+        f.x[0] = BASE + 256;
+        f.x[1] |= 1 << 32;
+        f.x[6] = 1;
+        r.write_at(264, &(BASE + 128).to_le_bytes()).unwrap();
+        r.write_at(276, &24u32.to_le_bytes()).unwrap();
+        t.call(server, &f, &r, &m, -47);
+        end(&mut t, server, f, &r, 0);
+        assert_eq!((t.pressure.received, t.pressure.bad_headers), (2, 1));
+        let client = task(2, "securityd");
+        let f = mach(118, 42, 0);
+        t.call(client, &f, &r, &m, -47);
+        t.report_pressure(false);
+        end(&mut t, client, f, &r, 0x10000004);
+        assert_eq!((t.pressure.timeouts, t.pressure.sent), (1, 0));
+        t.report_pressure(true);
+    }
+
+    #[test]
+    fn task_local_reply_right_and_matching_client_header() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let server = task(1, "securityd");
+        let client = task(2, "security");
+        let a = mach(1102, 4867, 1811);
+        t.call(client, &a, &r, &m, -47);
+        let b = mach(0, 0, 666);
+        t.call(server, &b, &r, &m, -47);
+        msg(&r, 1102, 666, 5379);
+        end(&mut t, server, b, &r, 0);
+        let mut unrelated = mach(118, 6663, 0);
+        unrelated.tpidrro_el0 = 1;
+        t.call(server, &unrelated, &r, &m, -47);
+        end(&mut t, server, unrelated, &r, 0);
+        assert_eq!(t.pressure.servers[&(1, 5379)].log_calls, 0);
+        let nested = mach(118, 6663, 0);
+        t.call(server, &nested, &r, &m, -47);
+        t.report_pressure(false);
+        end(&mut t, server, nested, &r, 0);
+        assert_eq!(t.pressure.servers[&(1, 5379)].log_calls, 1);
+        for id in [3, 1] {
+            let sender = task(id, "securityd");
+            let reply = mach(1202, 5379, 0);
+            t.call(sender, &reply, &r, &m, -47);
+            end(&mut t, sender, reply, &r, 0);
+            assert_eq!(t.pressure.attempts, u64::from(id == 1));
+        }
+        assert_eq!(t.pressure.stages[&1].0, "send_completed");
+        msg(&r, 1202, 1811, 0);
+        end(&mut t, client, a, &r, 0);
+        assert_eq!(t.pressure.replies, 1);
+        assert!(t.pressure.stages.is_empty());
+    }
+    #[test]
+    fn syslog_counts_only_successful_bytes() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let server = task(5, "syslogd");
+        let mut t = Session::default();
+        for (n, result, error) in [(397, 13, 0), (121, 5, 1), (408, 0, 0)] {
+            let mut f = Frame::default();
+            f.x[0] = 4;
+            t.call(server, &f, &r, &m, n);
+            f.nzcv[2] = error;
+            end(&mut t, server, f, &r, result);
+        }
+        let p = &t.pressure;
+        assert_eq!((p.writes, p.bytes, p.errors, p.syncs), (2, 13, 1, 1));
+    }
+
+    #[test]
+    fn irq_requires_same_thread_and_space() {
+        let mut t = Session::default();
+        let mut f = Frame::default();
+        f.tpidrro_el0 = 1;
+        let s = task(1, "securityd");
+        t.record_irq(s, &f);
+        t.resume_irq(task(2, "security"), &f);
+        f.tpidrro_el0 = 2;
+        t.resume_irq(s, &f);
+        assert_eq!(t.pressure.resumed, 0);
+        f.tpidrro_el0 = 1;
+        t.resume_irq(s, &f);
+        assert_eq!(t.pressure.resumed, 1);
+    }
+    #[test]
+    fn marker_and_socket_eof_are_separate() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let s = task(1, "systemkeychain");
+        let mut f = Frame::default();
+        r.write_at(0, b"/var/run/systemkeychaincheck.done\0")
+            .unwrap();
+        f.x[0] = BASE;
+        f.x[1] = 0x201;
+        t.call(s, &f, &r, &m, 5);
+        end(&mut t, s, f, &r, 4);
+        assert_eq!((t.pressure.done_create, t.pressure.eof), (1, 0));
+        let d = task(2, "recoveryosd");
+        t.names
+            .insert(b"/var/run/systemkeychaincheck.socket".to_vec(), 7);
+        t.fds.insert(
+            (2, 3),
+            Descriptor {
+                object: 42,
+                kind: "unix",
+                endpoint: 7,
+            },
+        );
+        for count in [0, 1] {
+            let mut f = Frame::default();
+            f.x[0] = 3;
+            f.x[2] = count;
+            t.call(d, &f, &r, &m, 3);
+            end(&mut t, d, f, &r, 0);
+            assert_eq!(t.pressure.eof, count);
+        }
+    }
+}

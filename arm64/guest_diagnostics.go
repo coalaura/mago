@@ -9,6 +9,13 @@ import (
 )
 
 const (
+	pressure58Format        = "TSS58 pressure send118=%d sent=%d pending=%d oldest_ms=%d slow=%d timeouts=%d max_ms=%d syslog_recv118=%d"
+	syslog58Format          = "TSS58 syslog reads=%d writes=%d bytes=%d syncs=%d errors=%d slow=%d peak_ms=%d"
+	dispatch58Format        = "TSS58 dispatch irq_pending=%d irq_returns=%d longest_ms=%d requests=%d attempts=%d replies=%d unreadable=%d"
+	lifecycle58Format       = "TSS58 lifecycle key_enoent=%d key_open=%d key_creat=%d done_ok=%d done_creat=%d socket_eof=%d"
+	rootio58Format          = "TSS58 rootio reads=%d writes=%d syncs=%d read_us=%d write_us=%d sync_us=%d peak_us=%d over10ms=%d"
+	graphics58Format        = "TSS58 graphics poll_us=%d drain_us=%d copy_us=%d peak_drain_us=%d drains=%d copies=%d"
+	preview58Format         = "TSS58 preview identical=%d skipped=%d conversions=%d compare_us=%d convert_us=%d offered=%d dropped=%d"
 	schedule57Format        = "TSS57 schedule post=%d ms=%d user=%d window=%d network=%d helpers=%d switches=%d exec=%d"
 	timers57Format          = "TSS57 timers post=%d physical=%d virtual=%d phys_ack=%d virt_ack=%d phys_eoi=%d virt_eoi=%d irqs=%d"
 	interrupt57Format       = "TSS57 interrupt post=%d gfx_ack=%d gfx_eoi=%d surface_ack=%d surface_eoi=%d other_ack=%d other_eoi=%d untracked=%d"
@@ -53,6 +60,7 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	pressure58, lifecycle58                              [8]uint64
 	schedule57, keychain57, logger57                     [8]uint64
 	socket56, security56                                 [8]uint64
 	nic, rings, ipc, sessions                            [8]uint64
@@ -63,7 +71,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [39]string
+	snapshots                                           [46]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -170,6 +178,18 @@ func (b *bootEvidence) checkpoints(w io.Writer) {
 		}
 
 		fmt.Fprintf(w, "VMApple | VirtIO network stage=%s (sampled)\n", stage)
+	}
+
+	if d.snapshots[39] != "" {
+		// Different sampling sets. Their difference is not a queue length.
+		fmt.Fprintf(w, "VMApple | logging send118_pending=%d send_timeouts=%d syslog_receives=%d\n",
+			d.pressure58[2], d.pressure58[5], d.pressure58[7])
+	}
+
+	if d.snapshots[42] != "" {
+		// A successful O_CREAT can open a pre-existing file.
+		fmt.Fprintf(w, "VMApple | keychain evidence validation=%t creation_request=%t list_request=%t marker_access=%t check_eof=%t\n",
+			d.keychain57[0] > 0, d.keychain57[2] > 0, d.keychain57[1] > 0, d.lifecycle58[3] > 0, d.lifecycle58[5] > 0)
 	}
 
 	if d.snapshots[32] != "" && d.schedule57[0] == 1 {
@@ -329,6 +349,26 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS58 pressure ")):
+		counters, ok := d.numeric(line, 39, pressure58Format, 8)
+		if ok {
+			d.pressure58 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS58 syslog ")):
+		d.numeric(line, 40, syslog58Format, 7)
+	case bytes.HasPrefix(line, []byte("TSS58 dispatch ")):
+		d.numeric(line, 41, dispatch58Format, 7)
+	case bytes.HasPrefix(line, []byte("TSS58 lifecycle ")):
+		counters, ok := d.numeric(line, 42, lifecycle58Format, 6)
+		if ok {
+			d.lifecycle58 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS58 rootio ")):
+		d.numeric(line, 43, rootio58Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS58 graphics ")):
+		d.numeric(line, 44, graphics58Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS58 preview ")):
+		d.numeric(line, 45, preview58Format, 7)
 	case bytes.HasPrefix(line, []byte("TSS57 schedule ")):
 		counters, ok := d.numeric(line, 32, schedule57Format, 8)
 		if ok {

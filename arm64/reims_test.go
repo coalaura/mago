@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss57-reims-pvg-fail.log" {
+	if name != "tss58-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -477,6 +477,51 @@ func TestScheduleAndKeychainReport(t *testing.T) {
 	b.diagnostics.report(&out)
 
 	if strings.Contains(out.String(), "TSS57") || strings.Contains(out.String(), "after PVG") || strings.Contains(out.String(), "keychain stage") {
+		t.Fatal(out.String())
+	}
+}
+
+func TestPressureReport(t *testing.T) {
+	var (
+		b   bootEvidence
+		out strings.Builder
+	)
+
+	rows := []string{
+		"TSS58 pressure send118=1 sent=1 pending=1 oldest_ms=1 slow=1 timeouts=1 max_ms=1 syslog_recv118=1",
+		"TSS58 syslog reads=1 writes=1 bytes=1 syncs=1 errors=1 slow=1 peak_ms=1",
+		"TSS58 dispatch irq_pending=1 irq_returns=1 longest_ms=1 requests=1 attempts=1 replies=1 unreadable=1",
+		"TSS58 lifecycle key_enoent=1 key_open=1 key_creat=1 done_ok=1 done_creat=1 socket_eof=1",
+		"TSS58 rootio reads=1 writes=1 syncs=1 read_us=1 write_us=1 sync_us=1 peak_us=1 over10ms=1",
+		"TSS58 graphics poll_us=1 drain_us=1 copy_us=1 peak_drain_us=1 drains=1 copies=1",
+		"TSS58 preview identical=1 skipped=1 conversions=1 compare_us=1 convert_us=1 offered=1 dropped=1",
+	}
+
+	for _, row := range rows {
+		b.observe([]byte("VMApple | " + row + " PRIVATE"))
+	}
+
+	b.observe([]byte("VMApple | TSS58 pressure send118=22 sent=PRIVATE"))
+	b.observe([]byte("VMApple | tss58_receive PRIVATE"))
+	b.diagnostics.report(&out)
+	b.checkpoints(&out)
+
+	for _, row := range rows {
+		if !strings.Contains(out.String(), row+"\n") || strings.Contains(out.String(), "PRIVATE") {
+			t.Fatal(row, out.String())
+		}
+	}
+
+	if !strings.Contains(out.String(), "marker_access=true check_eof=true") || !strings.Contains(out.String(), "send118_pending=1 send_timeouts=1 syslog_receives=1") {
+		t.Fatal(out.String())
+	}
+
+	b.observe([]byte("VMApple | boot attempt=2"))
+	out.Reset()
+	b.checkpoints(&out)
+	b.diagnostics.report(&out)
+
+	if strings.Contains(out.String(), "TSS58") || strings.Contains(out.String(), "marker_access=") || strings.Contains(out.String(), "send118_pending=") {
 		t.Fatal(out.String())
 	}
 }

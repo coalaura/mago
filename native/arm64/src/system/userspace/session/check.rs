@@ -15,7 +15,7 @@ pub(super) struct Check {
     closes: u64,
     events: [u64; 5],
     launches: u64,
-    file_events: u64,
+    pub(super) file_events: u64,
     pub(super) active: BTreeMap<u64, std::time::Instant>,
 }
 
@@ -125,7 +125,13 @@ impl Session {
     ) -> Option<&'static str> {
         if !matches!(
             c.space.startup_hint(),
-            "security" | "securityd" | "systemkeychain" | "logger"
+            "security"
+                | "securityd"
+                | "systemkeychain"
+                | "logger"
+                | "security-checksystem"
+                | "sh"
+                | "bash"
         ) {
             return None;
         }

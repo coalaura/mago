@@ -408,7 +408,7 @@ fn rights(ram: &GuestMemory, m: &Mmu, header: u64) -> Option<Vec<i32>> {
 }
 
 impl Session {
-    fn endpoint_name(&self, id: usize) -> &str {
+    pub(super) fn endpoint_name(&self, id: usize) -> &str {
         if id == 0 {
             return "unknown";
         }
@@ -621,10 +621,17 @@ impl Session {
             if image == "security" {
                 cli += 1;
             }
+            // Preserve all final waits. Between snapshots prioritize sends,
+            // the check script and its parent over idle receive loops.
             if focus
                 || check::helper(image)
                 || (monitored || c.op == "wait4" || c.op == "accept")
-                    && (finish || n < 12 && c.age_ms() >= 1000)
+                    && (finish
+                        || n < 8
+                            && c.age_ms() >= 1000
+                            && (c.mach.0 != 0
+                                || matches!(c.op, "write" | "writev")
+                                || matches!(c.selector, 95 | 408)))
             {
                 n += 1;
                 let target = if c.op == "wait4" { c.meta[0] as i32 } else { 0 };
