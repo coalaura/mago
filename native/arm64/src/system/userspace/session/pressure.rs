@@ -135,6 +135,7 @@ impl Pressure {
 
 impl Session {
     pub(in super::super) fn switched_kernel(&mut self, token: u64) {
+        self.progress.dispatch(token);
         let p = &mut self.pressure;
         if let Some((_, _, n)) = p.in_kernel.get_mut(&token) {
             *n += 1;
@@ -167,6 +168,7 @@ impl Session {
     // EL0 IRQ entry and the next ERET to the same TLS identity bracket
     // observed gaps. An IRQ alone cannot establish XNU runnable state.
     pub(in super::super) fn record_irq(&mut self, s: AddressSpace, f: &Frame) {
+        self.progress.irq(s, f);
         let p = &mut self.pressure;
         if f.tpidrro_el0 != 0 && check::monitor(s.startup_hint()) && p.gaps.len() < LIMIT {
             p.gaps
@@ -175,6 +177,7 @@ impl Session {
     }
 
     pub(in super::super) fn resume_irq(&mut self, s: AddressSpace, f: &Frame) {
+        self.progress.resume(s, f);
         let p = &mut self.pressure;
         if !p.gaps.is_empty()
             && let Some((image, t)) = p.gaps.remove(&(s.id, f.tpidrro_el0))
@@ -219,14 +222,15 @@ impl Session {
         c.probe.send_only = f.x[1] & 3 == 1;
         if image == "WindowServer"
             && recv != 0
-            && p.agent_calls > p.agent_returns
-            && self
-                .pending
-                .values()
-                .any(|q| q.space.startup_hint() == "recoveryos_agent" && q.mach.0 != 0)
+            && (self.progress.watching()
+                || p.agent_calls > p.agent_returns
+                    && self
+                        .pending
+                        .values()
+                        .any(|q| q.space.startup_hint() == "recoveryos_agent" && q.mach.0 != 0))
         {
             c.probe.buffer = receive_buffer(f, ram, m);
-            // Capture only when a client is pending. Recheck it on return.
+            // The receive can already be waiting when the chooser sends.
             c.probe.watch_window = true;
         }
         if recv != 0 && matches!(image, "securityd" | "security" | "syslogd") {
@@ -409,6 +413,7 @@ impl Session {
             && let Some((id, _, _)) = header(c.probe.buffer, ram, m)
             && id != 0
         {
+            self.progress.window(id, c.seq, &self.pending, self.now);
             let mut candidates = self.pending.values().filter(|q| {
                 q.space.startup_hint() == "recoveryos_agent" && q.mach.0 != 0 && q.mach.2 == id
             });
@@ -915,5 +920,64 @@ mod tests {
             end(&mut t, d, f, &r, 0);
             assert_eq!(t.pressure.eof, count);
         }
+    }
+
+    #[test]
+    fn chooser_survives_label_exhaustion_and_tracks_main_across_tls_changes() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        t.threads.extend((0..LIMIT).map(|i| ((1, i as u64), i + 1)));
+        let s = task(5, "Language Chooser");
+        let mut f = mach(118, 4355, 0);
+        f.tpidr_el1 = 99;
+        t.progress.entry(s, &f, 0);
+        f.tpidrro_el0 = 123;
+        t.resume_irq(s, &f);
+        t.call(s, &f, &r, &m, -47);
+        assert!(t.pending[&(5, 123)].thread > LIMIT);
+        t.switched_kernel(99);
+        assert_eq!(t.progress.dispatches, 1);
+        let mut worker = mach(118, 4355, 0);
+        worker.tpidr_el1 = 100;
+        worker.tpidrro_el0 = 123;
+        end(&mut t, s, worker, &r, 0);
+        assert_eq!(t.pending.len(), 1);
+        end(&mut t, s, f, &r, 0);
+        assert!(t.pending.is_empty());
+        let mut worker = mach(118, 4355, 0);
+        worker.tpidr_el1 = 100;
+        worker.tpidrro_el0 = 456;
+        t.resume_irq(s, &worker);
+        t.call(s, &worker, &r, &m, -47);
+        assert_eq!(t.progress.main_calls, 1);
+        t.retire(s, "exit");
+        assert!(!t.progress.watching());
+    }
+
+    #[test]
+    fn chooser_window_hint_requires_a_unique_overlapping_send() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let client = task(5, "Language Chooser");
+        let server = task(6, "WindowServer");
+        let mut send = mach(810, 77, 12);
+        send.tpidr_el1 = 99;
+        t.progress.entry(client, &send, 0);
+        let recv = mach(0, 0, 10);
+        t.call(server, &recv, &r, &m, -47);
+        t.call(client, &send, &r, &m, -47);
+        msg(&r, 810, 10, 4);
+        end(&mut t, server, recv, &r, 0);
+        assert_eq!(t.progress.candidates, 1);
+        let mut other = mach(810, 12, 0);
+        other.tpidrro_el0 = 2;
+        other.tpidr_el1 = 100;
+        t.call(client, &other, &r, &m, -47);
+        let recv = mach(0, 0, 10);
+        t.call(server, &recv, &r, &m, -47);
+        end(&mut t, server, recv, &r, 0);
+        assert_eq!(t.progress.candidates, 1);
     }
 }

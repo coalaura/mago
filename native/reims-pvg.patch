@@ -14,14 +14,14 @@
      return FAIL_PATH.get_or_init(|| test_path("fail"));
      #[cfg(not(any(test, feature = "testing")))]
 -    FAIL_PATH.get_or_init(|| "/tmp/reims-vgpu-fail.log".to_string())
-+    FAIL_PATH.get_or_init(|| "tss59-reims-pvg-fail.log".to_string())
++    FAIL_PATH.get_or_init(|| "tss60-reims-pvg-fail.log".to_string())
  }
 
 @@ -124,5 +127,5 @@
      return DRAW_PATH.get_or_init(|| test_path("draw"));
      #[cfg(not(any(test, feature = "testing")))]
 -    DRAW_PATH.get_or_init(|| "/tmp/reims-vgpu-draw.log".to_string())
-+    DRAW_PATH.get_or_init(|| "tss59-reims-pvg-draw.log".to_string())
++    DRAW_PATH.get_or_init(|| "tss60-reims-pvg-draw.log".to_string())
  }
 
 @@ -585,6 +588,49 @@
@@ -244,7 +244,7 @@
 
 --- /dev/null
 +++ b/crates/reims-vgpu/src/runtime/capture_trace.rs
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,344 @@
 +//! Local diagnostics for the ARM64 recovery probe. These functions never
 +//! supply registers, alter mapper validation or select a render path.
 +use crate::protocol::iosurface_pages::{guest_kernel_va, MAPPER_REQUEST_MAP, MAPPER_REQUEST_UNMAP};
@@ -503,6 +503,9 @@
 +    if !enabled() {
 +        return;
 +    }
++    if event == "map" {
++        MAPS.fetch_add(1, Ordering::Relaxed);
++    }
 +    static EVENTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 +    let group = match event {
 +        "map" => 0,
@@ -520,6 +523,70 @@
 +            m.owner_task_hint,m.mapped,m.map_generation,m.width,m.height,m.format,m.page_entries.len(),m.content_generation,state.present.present_epoch));
 +    } else {
 +        crate::observe::off(format!("tss54_surface event={event} occurrence={n} mid={id} task={task} ref={reference} absent=true"));
++    }
++}
++
++// Atomic totals let the VP sample renderer progress at IPC boundaries.
++// No locks, guest pointers or inference of a window owner from a GPU task.
++static MAPS: AtomicU64 = AtomicU64::new(0);
++static DRAWS: AtomicU64 = AtomicU64::new(0);
++static PRESENTS: AtomicU64 = AtomicU64::new(0);
++static LAST_MID: AtomicU64 = AtomicU64::new(0);
++static PIPE20_OK: AtomicU64 = AtomicU64::new(0);
++static PIPE20_FAILED: AtomicU64 = AtomicU64::new(0);
++static FETCH_OK: AtomicU64 = AtomicU64::new(0);
++static FETCH_FAILED: AtomicU64 = AtomicU64::new(0);
++
++pub fn progress() -> [u64; 8] {
++    [
++        &MAPS,
++        &DRAWS,
++        &PRESENTS,
++        &LAST_MID,
++        &PIPE20_OK,
++        &PIPE20_FAILED,
++        &FETCH_OK,
++        &FETCH_FAILED,
++    ]
++    .map(|v| v.load(Ordering::Relaxed))
++}
++
++pub(crate) fn presented(mid: u32) {
++    LAST_MID.store(mid.into(), Ordering::Relaxed);
++    PRESENTS.fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn fetch(pipe: u32, mask: u8, ok: bool) {
++    let count = if ok { &FETCH_OK } else { &FETCH_FAILED };
++    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
++    if n <= 16 || n.is_power_of_two() {
++        crate::observe::off(format!(
++            "tss60_fetch pipe={pipe} inputs={mask} ok={ok} count={n}"
++        ));
++    }
++}
++
++pub(crate) fn draw_result(task: u32, pipe: u32, mid: u32, reason: &str) {
++    let ok = reason == "executed";
++    let draws = if ok {
++        DRAWS.fetch_add(1, Ordering::Relaxed) + 1
++    } else {
++        DRAWS.load(Ordering::Relaxed)
++    };
++    let n = if pipe == 20 {
++        let count = if ok { &PIPE20_OK } else { &PIPE20_FAILED };
++        count.fetch_add(1, Ordering::Relaxed) + 1
++    } else if ok {
++        draws
++    } else {
++        return;
++    };
++    if n <= 16 || n.is_power_of_two() || n % 512 == 0 {
++        let maps = MAPS.load(Ordering::Relaxed);
++        let presents = PRESENTS.load(Ordering::Relaxed);
++        crate::observe::off(format!(
++            "tss60_draw task={task} pipe={pipe} mid={mid} result={reason} count={n} maps={maps} draws={draws} presents={presents}"
++        ));
 +    }
 +}
 --- /dev/null
@@ -1524,7 +1591,27 @@
 +}
 --- a/crates/reims-vgpu/src/runtime/draw/vulkan.rs
 +++ b/crates/reims-vgpu/src/runtime/draw/vulkan.rs
-@@ -852,6 +852,105 @@
+@@ -206,6 +206,19 @@
+         // happened. Deriving the outcome from the one value that knows makes
+         // that class of drift unrepresentable.
+         engine_outcome = EngineDrawOutcome::of(&engine);
++        if crate::runtime::capture_trace::enabled() {
++            let reason = match &engine {
++                Err(e) => crate::observe::Decline::slug(e),
++                Ok(M2vDrawSpan::None) => "no_geometry",
++                Ok(_) => "executed",
++            };
++            crate::runtime::capture_trace::draw_result(
++                req.task_id,
++                req.pipeline_ref,
++                req.colors.first().map_or(0, |c| c.mapping_id),
++                reason,
++            );
++        }
+         match engine {
+             Ok(M2vDrawSpan::Pixels { bytes, bgra }) => {
+                 draw_rgba = Some(bytes);
+@@ -852,6 +865,105 @@
      ),
  }
 
@@ -1630,7 +1717,7 @@
  /// Producer identity + generation for CPU-sourced sampled bytes, so that equal
  /// identity implies equal bytes under the same coherence model the producing
  /// cache already relies on.
-@@ -1242,7 +1341,13 @@
+@@ -1242,7 +1354,13 @@
 
      if let Some(mid) = surface {
          // Ensure backing pages exist for this surface id.
@@ -1645,7 +1732,7 @@
          // A ref-texture serialized record is the exact Metal texture view over the
          // IOSurface bytes. Materialize it only when it differs from (or cannot
          // be inferred from) the base mapping. Exact base views keep the fast
-@@ -6639,7 +6744,34 @@
+@@ -6639,7 +6757,34 @@
          // Without one this attachment is keyed on `(gva, width, height)` alone
          // and two guest allocations reusing that address at that geometry share
          // one GPU image — the wrong-content class `74748d2` closed for color0.
@@ -1681,7 +1768,7 @@
              TargetIdentity::Gva {
                  gva: c.target_gva,
                  width: c.width,
-@@ -6746,13 +6878,15 @@
+@@ -6746,13 +6891,15 @@
              reims_vgpu_protocol::pass_action::LoadAction::Clear => false,
              reims_vgpu_protocol::pass_action::LoadAction::Load => true,
              reims_vgpu_protocol::pass_action::LoadAction::DontCare => {
@@ -1702,7 +1789,7 @@
          {
              // Reported only where it still costs the guest: a DontCare whose
              // resident cannot answer for the attachment is the one that still
-@@ -6926,6 +7060,7 @@
+@@ -6926,6 +7073,7 @@
      req: &mut DrawEncodeRequest,
      writeback_guest: bool,
  ) -> Result<M2vDrawSpan, DrawError> {
@@ -1710,7 +1797,55 @@
      // Only the final record of a portability render-pass chain reads back CPU
      // pixels; used by the resident-chain rail below (harmless on other paths).
      let _ = &writeback_guest;
-@@ -7705,14 +7840,24 @@
+@@ -7512,29 +7660,25 @@
+             frag_unbound_textures_to_neutralize(&uses)
+         };
+
+-        // Framebuffer fetch (`air.render_target` INPUT param `dest_N` →
+-        // reflection `ColorInput` at binding 96+N): the engine supports the
+-        // attachment-0 fetch as a Vulkan subpass input. `dest_N>0` (fetching a
+-        // secondary MRT attachment) has no engine path yet — fail visibly, never
+-        // execute a shader whose destination read would be unbound.
+-        let frag_color_input = {
+-            use metal2vulkan::reflect::ResourceKind;
+-            let mut fetch0 = false;
+-            for rb in &f_shader.reflection.bindings {
+-                if rb.kind == ResourceKind::ColorInput {
+-                    if rb.metal_index == 0 {
+-                        fetch0 = true;
+-                    } else {
+-                        return Err(DrawError::DrawPreparation(
+-                            DrawPreparationDecline::ColorInputMrtUnsupported {
+-                                destination_index: rb.metal_index,
+-                            },
+-                        ));
+-                    }
+-                }
++        // A ColorInput keeps its Metal slot through reflection, the descriptor
++        // band and InputAttachmentIndex. The engine checks materialized targets.
++        let mut color_inputs = 0u8;
++        for rb in &f_shader.reflection.bindings {
++            if rb.kind != metal2vulkan::reflect::ResourceKind::ColorInput {
++                continue;
+             }
+-            fetch0
+-        };
++            let slot = rb.metal_index;
++            if slot >= u8::BITS
++                || !req.colors.get(slot as usize).is_some_and(|c| c.slot as u32 == slot)
++            {
++                return Err(DrawError::DrawPreparation(
++                    DrawPreparationDecline::ColorInputMrtUnsupported {
++                        destination_index: slot,
++                    },
++                ));
++            }
++            color_inputs |= 1 << slot;
++        }
+         crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::Sampled);
+         // The four `sampled_phase` spans below divide this phase's `sampled_us`,
+         // the same way `bind_phase` divides `binds_us`. Counted here rather than
+@@ -7705,14 +7849,24 @@
                          let _s = crate::runtime::sampled_phase::Span::open(
                              crate::runtime::sampled_phase::Part::ResolveSource,
                          );
@@ -1737,7 +1872,25 @@
                              let detail = sample_miss_detail(state, host, req.task_id, texture_ref);
                              return Err(DrawError::DrawPreparation(
                                  DrawPreparationDecline::TextureResolveMissing {
-@@ -9510,6 +9655,7 @@
+@@ -8699,7 +8853,7 @@
+                 crate::backend::vulkan::engine::reason::DrawReason::MultisampleResolveShapeUnsupported {
+                     color_targets: req.colors.len() as u32,
+                     depth: req.depth_attach.is_some(),
+-                    color_input: false,
++                    color_input: color_inputs != 0,
+                 },
+             ));
+         }
+@@ -8816,7 +8970,7 @@
+         resources.vertex_attributes = attrs;
+         resources.storage_buffers = storage;
+         resources.sampled_images = images;
+-        resources.color_input = frag_color_input;
++        resources.color_inputs = color_inputs;
+         resources.continues_render_pass = req.continues_render_pass;
+         resources.render_pass_continues = req.render_pass_continues;
+         resources.samplers = samplers;
+@@ -9510,6 +9664,7 @@
          // residents) instead of dropping the shader's secondary outputs. Gated
          // on a resident primary; an `Ok(empty)` is the guest's own single-RT
          // draw and is byte-identical to the classic path.
@@ -1745,7 +1898,7 @@
          if let Some(primary_id) = resources.target_identity.clone() {
              let secs = build_secondary_targets(
                  state,
-@@ -9521,6 +9667,21 @@
+@@ -9521,6 +9676,21 @@
                  w,
                  h,
              );
@@ -1767,7 +1920,7 @@
              // Second half of the census: `built` vs `refused` separates "the
              // guest issued an MRT draw and we render every attachment" from
              // "it issued one and an attachment could not be built", which the
-@@ -9547,13 +9708,74 @@
+@@ -9547,13 +9717,77 @@
                      },
                  )
              })?;
@@ -1792,6 +1945,9 @@
          crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::Engine);
 -        let out = crate::backend::vulkan::engine::execute_draw_request(state, &resources)?;
 +        let outcome = crate::backend::vulkan::engine::execute_draw_request(state, &resources);
++        if color_inputs & !1 != 0 && crate::runtime::capture_trace::enabled() {
++            crate::runtime::capture_trace::fetch(req.pipeline_ref, color_inputs, outcome.is_ok());
++        }
 +        if let Some(c) = local {
 +            super::type9::trace(
 +                "engine",
@@ -1901,7 +2057,7 @@
 +}
 --- /dev/null
 +++ b/crates/reims-vgpu/src/runtime/frame_trace.rs
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,538 @@
 +//! Capture-only probes. Nothing observed here selects a rendering path.
 +use super::capture_trace::enabled;
 +use crate::model::DeviceState;
@@ -2245,6 +2401,7 @@
 +    if !enabled() {
 +        return;
 +    }
++    super::capture_trace::presented(mid);
 +    let seq = PRESENTS.load(Relaxed);
 +    if seq > 0 && (seq <= 16 || selected(seq)) {
 +        pixels(
@@ -3261,7 +3418,7 @@
  }
 --- /dev/null
 +++ b/crates/reims-vgpu/src/runtime/work.rs
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,86 @@
 +//! Inclusive elapsed times. Readback can contain submit, fence and map,
 +//! and present can contain readback. Never sum the columns as CPU time.
 +use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -3303,11 +3460,21 @@
 +pub(crate) static MAP: Meter = Meter::new();
 +pub(crate) static READBACK: Meter = Meter::new();
 +pub(crate) static PRESENT: Meter = Meter::new();
++static WIDE_REUSED: AtomicU64 = AtomicU64::new(0);
++static WIDE_FALLBACK: AtomicU64 = AtomicU64::new(0);
 +static REUSED: AtomicU64 = AtomicU64::new(0);
 +static DRAINS: AtomicU64 = AtomicU64::new(0);
 +
 +pub(crate) fn reuse() {
 +    REUSED.fetch_add(1, Relaxed);
++}
++pub(crate) fn rgba16f(reused: bool) {
++    if reused {
++        reuse();
++        WIDE_REUSED.fetch_add(1, Relaxed);
++    } else {
++        WIDE_FALLBACK.fetch_add(1, Relaxed);
++    }
 +}
 +pub(crate) fn report() {
 +    if !super::capture_trace::enabled() {
@@ -3315,6 +3482,11 @@
 +    }
 +    let n = DRAINS.fetch_add(1, Relaxed) + 1;
 +    if n.is_power_of_two() || n % 1024 == 0 {
++        crate::observe::off(format!(
++            "tss60_rgba16f reused={} fallback={}",
++            WIDE_REUSED.load(Relaxed),
++            WIDE_FALLBACK.load(Relaxed)
++        ));
 +        crate::observe::off(format!(
 +            "tss59_cost drains={n} packets={} decode_us={} submits={} submit_us={} fences={} fence_us={} max_fence_us={} map_us={} readbacks={} readback_us={} reused={} present_us={} max_present_us={} inclusive=1",
 +            DECODE.count.load(Relaxed),
@@ -3393,10 +3565,61 @@
 +            &mut Vec::new(),
          )?;
          pools.registry_note_access(identity, read_access);
-@@ -5522,4 +5534,12 @@
+@@ -5522,4 +5534,63 @@
 
  fn read_target_inner(identity: &TargetIdentity) -> Result<TargetReadback, DrawError> {
 +    read_target_reuse(identity, &mut Vec::new())
++}
++
++// The GPU writes eight bytes per pixel. Only the converted frame fits the
++// four-byte scanout buffer. Consume it after a complete conversion.
++fn reuse_rgba16f(src: &[u8], pixels: u64, scratch: &mut Vec<u8>) -> Option<Vec<u8>> {
++    use crate::protocol::pixel_format::{narrow_texel_to_rgba8, RGBA16F_BPP, RGBA8_BPP};
++
++    let count = u32::try_from(pixels).ok()?;
++    if count == 0
++        || src.len() as u64 != pixels * u64::from(RGBA16F_BPP)
++        || scratch.len() as u64 != pixels * u64::from(RGBA8_BPP)
++    {
++        return None;
++    }
++    narrow_texel_to_rgba8(TexelLayout::Rgba16Float, src, count, scratch)
++        .then(|| std::mem::take(scratch))
++}
++
++#[cfg(test)]
++mod scanout_reuse_tests {
++    use super::*;
++
++    #[test]
++    fn converts_into_the_supplied_allocation_in_rgba_order() {
++        let src = [0, 60, 0, 0, 0, 0, 0, 60, 0, 0, 0, 60, 0, 60, 0, 0];
++        let mut scratch = vec![17; 8];
++        let ptr = scratch.as_ptr();
++        let pixels = reuse_rgba16f(&src, 2, &mut scratch).unwrap();
++        assert_eq!(pixels.as_ptr(), ptr);
++        assert!(scratch.is_empty());
++        assert_eq!(pixels, [255, 0, 0, 255, 0, 255, 255, 0]);
++    }
++
++    #[test]
++    fn rejected_sizes_preserve_scratch() {
++        for (src, pixels, dst) in [
++            (7, 1, 4),
++            (9, 1, 4),
++            (8, 1, 3),
++            (8, 1, 5),
++            (8, 1, 0),
++            (0, 0, 0),
++            (8, u64::MAX, 4),
++        ] {
++            let mut scratch = vec![17; dst];
++            let ptr = scratch.as_ptr();
++            assert!(reuse_rgba16f(&vec![0; src], pixels, &mut scratch).is_none());
++            assert_eq!(scratch.as_ptr(), ptr);
++            assert_eq!(scratch, vec![17; dst]);
++        }
++    }
 +}
 +
 +fn read_target_reuse(
@@ -3406,26 +3629,40 @@
 +    let _time = crate::runtime::work::READBACK.start();
      let mut guard = lock_engine();
      let EngineState {
-@@ -5539,4 +5559,13 @@
+@@ -5539,4 +5610,13 @@
      let read_access = pools::ResidentAccess::transfer_read(snap.guest_backing.is_some());
      unsafe {
 +        // A failed conversion or short read must leave the caller's
 +        // scratch untouched. Only exact, scanout-compatible reads can
 +        // transfer ownership at the end of the successful map.
 +        let mut fallback = Vec::new();
-+        let scratch = if layout.is_four_byte_color() && rb_size == scratch.len() as u64 {
-+            scratch
++        let raw = if layout.is_four_byte_color() && rb_size == scratch.len() as u64 {
++            &mut *scratch
 +        } else {
 +            &mut fallback
 +        };
          let out = copy_image_level0_to_host(
              ctx,
-@@ -5551,4 +5580,5 @@
+@@ -5551,7 +5631,19 @@
              rb_size,
              target_readback_ops(),
-+            scratch,
++            raw,
          )?;
          pools.registry_note_access(identity, read_access);
+         counters.note_target_read(rb_size, TargetReadDelivery::Host);
++        if layout == TexelLayout::Rgba16Float && !scratch.is_empty() {
++            let converted = reuse_rgba16f(&out, pixels, scratch);
++            crate::runtime::work::rgba16f(converted.is_some());
++            if let Some(pixels) = converted {
++                crate::runtime::drain::note_store_route("target_read_narrowed");
++                return Ok(TargetReadback {
++                    pixels,
++                    texel: ReadbackTexel::Rgba8,
++                });
++            }
++        }
+         // A wide resident is quantized here rather than refused; see
+         // `narrow_readback_to_rgba8` for why that direction is the safe one.
 --- a/crates/reims-vgpu/src/backend/vulkan/engine/context.rs
 +++ b/crates/reims-vgpu/src/backend/vulkan/engine/context.rs
 @@ -1692,4 +1692,5 @@
@@ -3506,3 +3743,535 @@
 +        result
              .map_err(|e| Self::wait_error(counters, e, DeviceLostOp::PoolsWaitFencesEntry))
      }
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/caches.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/caches.rs
+@@ -546,11 +546,9 @@
+     /// pass); the depth attachment is always appended AFTER color + secondaries
+     /// so slot 0 stays the primary color (the zero-copy readback assumes this).
+     pub depth: Option<DepthAttachKey>,
+-    /// Attachment 0 is ALSO referenced as a subpass input (framebuffer fetch).
+-    /// Both references use GENERAL layout and the subpass carries a BY_REGION
+-    /// self-dependency — the Vulkan feedback-loop form MoltenVK lowers to Metal
+-    /// programmable blending. `false` keeps the pass byte-identical.
+-    pub color_input: bool,
++    /// Bit N identifies a subpass input at the same color attachment index.
++    /// This mask participates in pass, pipeline and framebuffer compatibility.
++    pub color_inputs: u8,
+     /// Bit N says colour attachment N is also sampled through
+     /// `VK_EXT_attachment_feedback_loop_layout`. The decoded render pass has at
+     /// most eight colour attachments, so the wire-derived attachment table is
+@@ -573,13 +571,17 @@
+             secondary: [SecondaryAttachKey::default(); MAX_SECONDARY_ATTACH],
+             secondary_count: 0,
+             depth: None,
+-            color_input: false,
++            color_inputs: 0,
+             feedback_colors: 0,
+             sample_count: 1,
+             multisample_resolve: false,
+         }
+     }
+
++    pub(crate) fn fetches(self, index: usize) -> bool {
++        index < u8::BITS as usize && self.color_inputs & (1 << index) != 0
++    }
++
+     pub(crate) fn color_feedback(self, index: usize) -> bool {
+         index < u8::BITS as usize && self.feedback_colors & (1u8 << index) != 0
+     }
+@@ -646,7 +648,7 @@
+     pub(crate) fn color_layout(self, index: usize) -> vk::ImageLayout {
+         if self.color_feedback(index) {
+             color_feedback_layout()
+-        } else if index == 0 && (self.color_input || self.host_accessible_color0) {
++        } else if self.fetches(index) || (index == 0 && self.host_accessible_color0) {
+             vk::ImageLayout::GENERAL
+         } else {
+             // The same layout the pass exits at, so an ordinary pass performs no
+@@ -772,7 +774,7 @@
+             secondary,
+             secondary_count,
+             depth,
+-            color_input,
++            color_inputs,
+             feedback_colors,
+             sample_count,
+             multisample_resolve,
+@@ -793,7 +795,7 @@
+         if host_accessible_color0 != them.host_accessible_color0 {
+             return Some(PassCompatField::HostAccessibleColor0);
+         }
+-        if color_input != them.color_input {
++        if color_inputs != them.color_inputs {
+             return Some(PassCompatField::ColorInput);
+         }
+         if feedback_colors != them.feedback_colors {
+@@ -2132,7 +2134,7 @@
+         // second spelling here would make that skip a missing transition the
+         // first time somebody changed one of them.
+         let color0_final = key.color_final_layout(0);
+-        let (load_op, initial) = key.color0_load.ops(color0_final);
++        let (load_op, initial) = key.color0_load.ops(key.color_layout(0));
+         // Slot 0 (primary) and the secondary attachments (slot 1..) now exit the
+         // same way, at [`color0_pass_exit_layout`], and for the same reason: a
+         // consumer's barrier is what establishes the dependency, so leaving the
+@@ -2166,7 +2168,7 @@
+             let attachment_index = i + 1;
+             let final_layout = key.color_final_layout(attachment_index);
+             let (sload, sinitial) = if sec.load {
+-                (vk::AttachmentLoadOp::LOAD, final_layout)
++                (vk::AttachmentLoadOp::LOAD, key.color_layout(attachment_index))
+             } else {
+                 (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+             };
+@@ -2255,17 +2257,24 @@
+                 .attachment(index)
+                 .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+         });
+-        let input_ref = [vk::AttachmentReference::default()
+-            .attachment(0)
+-            .layout(key.color_layout(0))];
++        // SPIR-V InputAttachmentIndex is positional. A fetch of only slot
++        // one must leave an unused entry at zero, even when depth follows.
++        let mut input_ref = [vk::AttachmentReference::default()
++            .attachment(vk::ATTACHMENT_UNUSED); 1 + MAX_SECONDARY_ATTACH];
++        let input_count = (u8::BITS - key.color_inputs.leading_zeros()) as usize;
++        for i in 0..input_count {
++            if key.fetches(i) {
++                input_ref[i] = color_ref[i];
++            }
++        }
+         let mut subpass_desc = vk::SubpassDescription::default()
+             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+             .color_attachments(&color_ref);
+         if !resolve_ref.is_empty() {
+             subpass_desc = subpass_desc.resolve_attachments(&resolve_ref);
+         }
+-        if key.color_input {
+-            subpass_desc = subpass_desc.input_attachments(&input_ref);
++        if key.color_inputs != 0 {
++            subpass_desc = subpass_desc.input_attachments(&input_ref[..input_count]);
+         }
+         if let Some(depth_ref) = &depth_ref {
+             subpass_desc = subpass_desc.depth_stencil_attachment(depth_ref);
+@@ -2284,12 +2293,12 @@
+             .dependency_flags(vk::DependencyFlags::BY_REGION);
+         let mut deps: Vec<vk::SubpassDependency> = external_dependencies(
+             key.depth.is_some(),
+-            key.color_input,
++            key.color_inputs != 0,
+             key.host_accessible_color0,
+             pass_exit_scope_narrow(),
+         )
+         .to_vec();
+-        if key.color_input {
++        if key.color_inputs != 0 {
+             deps.push(fetch_dep);
+         }
+         deps.push(color_feedback_self_dependency(key.color_layout(0)));
+@@ -3198,7 +3207,7 @@
+         assert_ne!(clear.compatibility(), different_format.compatibility());
+
+         let mut different_subpass = load;
+-        different_subpass.color_input = true;
++        different_subpass.color_inputs = 1;
+         assert_ne!(clear.compatibility(), different_subpass.compatibility());
+
+         let mut different_depth = load;
+@@ -3273,7 +3282,7 @@
+             ),
+             (
+                 "color input",
+-                |k| k.color_input = true,
++                |k| k.color_inputs = 1,
+                 Some(PassCompatField::ColorInput),
+             ),
+             // Feedback is a property of the draw, and it makes two passes
+@@ -3335,7 +3344,7 @@
+         assert_ne!(plain.compatibility(), transported.compatibility());
+
+         let mut input = transported;
+-        input.color_input = true;
++        input.color_inputs = 1;
+         assert_ne!(
+             plain.framebuffer_compatibility(),
+             input.framebuffer_compatibility()
+@@ -4251,7 +4260,7 @@
+         key.host_accessible_color0 = true;
+         for color_input in [false, true] {
+             for feedback in [false, true] {
+-                key.color_input = color_input;
++                key.color_inputs = u8::from(color_input);
+                 key.feedback_colors = u8::from(feedback);
+                 assert_eq!(
+                     key.color_layout(0),
+@@ -4283,7 +4292,7 @@
+     #[test]
+     fn feedback_attachment_layout_is_derived_consistently_from_the_mask() {
+         let mut key = PassKey::single(Color0Load::Preserve, vk::Format::R8G8B8A8_UNORM);
+-        key.color_input = true;
++        key.color_inputs = 1;
+         key.feedback_colors = (1 << 0) | (1 << 3);
+
+         for index in 0..=MAX_SECONDARY_ATTACH {
+@@ -4365,12 +4374,12 @@
+     fn pass_dependency_count(key: PassKey) -> usize {
+         external_dependencies(
+             key.depth.is_some(),
+-            key.color_input,
++            key.color_inputs != 0,
+             key.host_accessible_color0,
+             pass_exit_scope_narrow(),
+         )
+         .len()
+-            + usize::from(key.color_input)
++            + usize::from(key.color_inputs != 0)
+             + 1
+     }
+
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/desc_arena.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/desc_arena.rs
+@@ -153,6 +153,9 @@
+     unsafe fn create_block(device: &ash::Device) -> Result<vk::DescriptorPool, DrawError> {
+         let pool_sizes = [
+             vk::DescriptorPoolSize::default()
++                .ty(vk::DescriptorType::INPUT_ATTACHMENT)
++                .descriptor_count(DESC_BLOCK_PER_TYPE),
++            vk::DescriptorPoolSize::default()
+                 .ty(vk::DescriptorType::STORAGE_BUFFER)
+                 .descriptor_count(DESC_BLOCK_PER_TYPE),
+             vk::DescriptorPoolSize::default()
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/exec.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/exec.rs
+@@ -1420,6 +1420,14 @@
+ }
+
+ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
++    let count = 1 + req.secondary_targets.len();
++    if (u8::BITS - req.color_inputs.leading_zeros()) as usize > count {
++        return Err(DrawError::DrawPreparation(
++            super::DrawPreparationDecline::ColorInputMrtUnsupported {
++                destination_index: u8::BITS - 1 - req.color_inputs.leading_zeros(),
++            },
++        ));
++    }
+     if req.width == 0 || req.height == 0 {
+         return Err(DrawError::DrawValidation(
+             DrawValidationDecline::ZeroTargetGeometry {
+@@ -2971,9 +2979,12 @@
+             count: 1,
+         });
+     }
+-    if req.color_input {
++    for i in 0..u8::BITS {
++        if req.color_inputs & (1 << i) == 0 {
++            continue;
++        }
+         layout_bindings.push(BindingSig {
+-            binding: super::types::COLOR_INPUT_BINDING,
++            binding: super::types::COLOR_INPUT_BINDING + i,
+             ty: vk::DescriptorType::INPUT_ATTACHMENT.as_raw() as u32,
+             stages: vk::ShaderStageFlags::FRAGMENT.as_raw(),
+             count: 1,
+@@ -3078,7 +3089,7 @@
+         };
+     }
+     pass_key.secondary_count = req.secondary_targets.len() as u8;
+-    pass_key.color_input = req.color_input;
++    pass_key.color_inputs = req.color_inputs;
+     for resource in &req.sampled_images {
+         if let Some(index) =
+             feedback_color_index(req, resource, ctx.features.attachment_feedback_loop_layout)
+@@ -3150,12 +3161,12 @@
+                 },
+             ));
+         }
+-        if !req.secondary_targets.is_empty() || req.color_input {
++        if !req.secondary_targets.is_empty() || req.color_inputs != 0 {
+             return Err(DrawError::Unsupported(
+                 super::reason::DrawReason::MultisampleResolveShapeUnsupported {
+                     color_targets: 1u32.saturating_add(req.secondary_targets.len() as u32),
+                     depth: req.depth.is_some(),
+-                    color_input: req.color_input,
++                    color_input: req.color_inputs != 0,
+                 },
+             ));
+         }
+@@ -3620,7 +3631,7 @@
+     // slot's cached framebuffer was built against. One predicate, because the
+     // two answers it feeds have to agree: which pass the slot is ensured under,
+     // and whether the draw builds (and later disposes) a framebuffer of its own.
+-    let ordinary_ad_hoc_framebuffer = is_mrt || req.depth.is_some() || req.color_input;
++    let ordinary_ad_hoc_framebuffer = is_mrt || req.depth.is_some() || req.color_inputs != 0;
+     let ad_hoc_framebuffer = ordinary_ad_hoc_framebuffer || req.multisample_resolve;
+     let (primary_pass, primary_pass_compatibility) = if ad_hoc_framebuffer {
+         let mut color_only = PassKey::single(pass_key.color0_load, pass_key.color0_format);
+@@ -3659,6 +3670,7 @@
+     let mut target_guest_backed = false;
+     let mut target_loads_guest_backing = false;
+     let mut target_guest_footprint: Option<crate::runtime::guest_ram::GuestPageFootprint> = None;
++    let mut input_views = Vec::new();
+     let (target_image, mut target_fb, target_access, target_view) =
+         if let Some(identity) = &req.target_identity {
+             let gen = identity.generation();
+@@ -3723,6 +3735,9 @@
+                     req.height,
+                     counters,
+                 )?;
++                if req.color_inputs != 0 {
++                    input_views = views;
++                }
+                 if let Some(d) = depth_attachment.as_ref() {
+                     transient_depth = Some((d.owned, fb));
+                 }
+@@ -3759,6 +3774,9 @@
+                     req.height,
+                     counters,
+                 )?;
++                if req.color_inputs != 0 {
++                    input_views = views;
++                }
+                 if let Some(d) = depth_attachment.as_ref() {
+                     transient_depth = Some((d.owned, fb));
+                 }
+@@ -4284,7 +4302,6 @@
+     // Framebuffer fetch: the input attachment IS the color target's view;
+     // derive the same layout as the subpass reference. A draw that also
+     // samples the target upgrades both from GENERAL to the feedback layout.
+-    let color_input_layout = pass_key.color_layout(0);
+     // This draw's bindings, as this device's own list rather than as Vulkan's
+     // write structures.
+     //
+@@ -4307,7 +4324,8 @@
+         storage_binds,
+         &sampled,
+         &sampler_handles,
+-        req.color_input.then_some((target_view, color_input_layout)),
++        &input_views,
++        &pass_key,
+     );
+     if let Some(dset) = dset {
+         // An allocated set is fresh out of the pool and carries nothing, so
+@@ -4364,19 +4382,23 @@
+     };
+     let target_feedback = pass_key.color_feedback(0);
+     let target_pass_layout = pass_key.color_layout(0);
+-    let target_dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
++    let mut target_dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+         | if target_feedback {
+             vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
+         } else {
+             vk::PipelineStageFlags::empty()
+         };
+-    let target_dst_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
++    let mut target_dst_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+         | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+         | if target_feedback {
+             vk::AccessFlags::SHADER_READ
+         } else {
+             vk::AccessFlags::empty()
+         };
++    if pass_key.fetches(0) {
++        target_dst_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER;
++        target_dst_access |= vk::AccessFlags::INPUT_ATTACHMENT_READ;
++    }
+     let target_dependency = if target_feedback {
+         vk::DependencyFlags::FEEDBACK_LOOP_EXT
+     } else {
+@@ -5011,19 +5033,23 @@
+         if feedback && req.continues_render_pass && pools.open_pass_echoes(&echo) {
+             continue;
+         }
+-        let dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
++        let mut dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+             | if feedback {
+                 vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
+             } else {
+                 vk::PipelineStageFlags::empty()
+             };
+-        let dst_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
++        let mut dst_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+             | if feedback {
+                 vk::AccessFlags::SHADER_READ
+             } else {
+                 vk::AccessFlags::empty()
+             };
++        if pass_key.fetches(attachment_index) {
++            dst_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER;
++            dst_access |= vk::AccessFlags::INPUT_ATTACHMENT_READ;
++        }
+         unsafe { outside_pass.before_record(PassObstacle::MrtLayout, pools, &ctx.device, cb) };
+         let (src_stage, src_access) = access.source_scope();
+         let barrier = [vk::ImageMemoryBarrier::default()
+@@ -5191,6 +5217,21 @@
+             .cmd_begin_render_pass(cb, &rp_begin, vk::SubpassContents::INLINE);
+         pools.note_pass_opened(echo);
+     }
++    if pass_key.color_inputs != 0 {
++        // Match the fetch self-dependency when consecutive draws share a pass.
++        let barrier = [vk::MemoryBarrier::default()
++            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
++            .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)];
++        ctx.device.cmd_pipeline_barrier(
++            cb,
++            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
++            vk::PipelineStageFlags::FRAGMENT_SHADER,
++            vk::DependencyFlags::BY_REGION,
++            &barrier,
++            &[],
++            &[],
++        );
++    }
+     if pass_key.feedback_colors != 0 {
+         // Order each feedback draw's reads after the preceding colour writes.
+         // This is deliberately a memory barrier inside the render pass: an
+@@ -6167,7 +6208,8 @@
+     storage_slots: &[(u32, BoundBuffer, u64)],
+     sampled: &[PreparedSampled],
+     sampler_handles: &[(u32, vk::Sampler)],
+-    color_input: Option<(vk::ImageView, vk::ImageLayout)>,
++    input_views: &[vk::ImageView],
++    pass: &PassKey,
+ ) {
+     out.extend(storage_slots.iter().map(|(binding, bound, len)| {
+         super::pools::PushDescriptorBinding::Buffer {
+@@ -6201,9 +6243,13 @@
+             layout: vk::ImageLayout::UNDEFINED,
+         }
+     }));
+-    if let Some((view, layout)) = color_input {
++    for (i, &view) in input_views.iter().enumerate() {
++        if !pass.fetches(i) {
++            continue;
++        }
++        let layout = pass.color_layout(i);
+         out.push(super::pools::PushDescriptorBinding::Image {
+-            binding: super::types::COLOR_INPUT_BINDING,
++            binding: super::types::COLOR_INPUT_BINDING + i as u32,
+             array_element: 0,
+             ty: vk::DescriptorType::INPUT_ATTACHMENT,
+             sampler: vk::Sampler::null(),
+--- a/crates/reims-vgpu/src/backend/vulkan/engine/types.rs
++++ b/crates/reims-vgpu/src/backend/vulkan/engine/types.rs
+@@ -661,13 +661,9 @@
+     /// buffer, byte-identical to the pre-depth 2D path. Set only for a draw that
+     /// bound a non-trivial `MTLDepthStencilState` (see `runtime::draw`).
+     pub depth: Option<DepthState>,
+-    /// Fragment shader reads its destination pixel (Metal framebuffer fetch:
+-    /// an `air.render_target` INPUT param, translated as a `SubpassData` image
+-    /// at [`COLOR_INPUT_BINDING`]). The engine then references attachment 0 as
+-    /// a subpass input (GENERAL layout, BY_REGION self-dependency) and writes
+-    /// an INPUT_ATTACHMENT descriptor pointing at the color target's view.
+-    /// `false` (default) keeps the pass byte-identical to the pre-fetch engine.
+-    pub color_input: bool,
++    /// Bit N requests framebuffer fetch from color attachment N through
++    /// InputAttachmentIndex N and descriptor COLOR_INPUT_BINDING + N.
++    pub color_inputs: u8,
+     /// The preceding engine request belongs to this draw's Metal render
+     /// encoder. Used only when its Vulkan pass is still open and identical.
+     pub continues_render_pass: bool,
+@@ -789,7 +785,7 @@
+ /// This is the *device's* ColorInput band base, not the translator's: the band
+ /// moved up when the texture band was widened to Metal's 128 entries
+ /// (`runtime::spirv_bind::widen_sampled_bands` rewrites `dest_N` from the
+-/// translator's `96+N` to `192+N`). Only `dest_0` is supported. Kept equal to
++/// translator's `96+N` to `192+N`). Slot N uses the base plus N. Kept equal to
+ /// `runtime::spirv_bind::COLOR_INPUT_BINDING_BASE` by a unit test there, because
+ /// the two constants live on opposite sides of the runtime/engine layering.
+ /// Both fragment relocations preserve it.
+@@ -2725,7 +2721,7 @@
+         assert!(draw.target_identity.is_none());
+         assert!(draw.depth.is_none());
+         assert!(!draw.skip_readback);
+-        assert!(!draw.color_input);
++        assert_eq!(draw.color_inputs, 0);
+
+         let compute = ComputeRequest::default();
+         assert_eq!(compute.dispatch, ComputeDispatch::Workgroups([0, 0, 0]));
+--- a/crates/reims-vgpu/tests/vk_engine_parity.rs
++++ b/crates/reims-vgpu/tests/vk_engine_parity.rs
+@@ -4166,7 +4166,7 @@
+     let f = translate_words("render_frag_fetch.air", Stage::Fragment);
+     let (w, h) = (16u32, 16u32);
+     let mut req = engine_req(&v, &f, w, h);
+-    req.color_input = true;
++    req.color_inputs = 1;
+     // Seed (64, 128, 191, 255) → expect ~(191, 127, 64, 255).
+     req.target_rgba8 = Some(std::sync::Arc::new(
+         [64, 128, 191, 255].repeat((w * h) as usize),
+@@ -4349,3 +4349,74 @@
+         "a draw since the stamp clears it — the slot is still there"
+     );
+ }
++
++/// Shift the existing fetch shader's input to slot 1. Its output stays at
++/// location 0, so reading a default or primary descriptor cannot pass.
++#[test]
++fn framebuffer_fetch_secondary_only_preserves_the_input_index() {
++    let _g = engine_test_session();
++    let (v, _) = triangle_spirv();
++    let mut f = translate_words("render_frag_fetch.air", Stage::Fragment);
++    let mut changed = 0;
++    let mut pos = 5;
++    while pos < f.len() {
++        let len = (f[pos] >> 16) as usize;
++        assert!(len > 0);
++        if f[pos] & 0xffff == 71 && len == 4 {
++            match (f[pos + 2], f[pos + 3]) {
++                (33, engine::COLOR_INPUT_BINDING) | (43, 0) => {
++                    f[pos + 3] += 1;
++                    changed += 1;
++                }
++                _ => {}
++            }
++        }
++        pos += len;
++    }
++    assert_eq!(changed, 2);
++    let mut req = engine_req(&v, &f, 16, 16);
++    req.color_inputs = 2;
++    req.target_identity = Some(TargetIdentity::Surface {
++        id: 0x6080,
++        width: 16,
++        height: 16,
++        generation: 1,
++        format: SURFACE_TEST_FORMAT,
++    });
++    let attachment = color_attachment(
++        reims_vgpu::protocol::pixel_format::MTL_FORMAT_RGBA16_FLOAT,
++        [0.25, 0.5, 0.75, 1.0],
++    );
++    req.secondary_targets.push(SecondaryColorTarget {
++        identity: TargetIdentity::Anonymous {
++            slot: (1u64 << 62) | (1 << 8) | 1,
++        },
++        width: 16,
++        height: 16,
++        attachment,
++        load: false,
++        blend: None,
++        color_write_mask: Default::default(),
++    });
++    for load in [false, true] {
++        req.secondary_targets[0].load = load;
++        let Some(px) = draw_or_skip("secondary_fetch", &req) else {
++            return;
++        };
++        assert_eq!(px.len(), 16 * 16 * 4);
++        for p in px.chunks_exact(4) {
++            assert!(
++                near(p[0], 191) && near(p[1], 128) && near(p[2], 64) && near(p[3], 255),
++                "load={load} pixel={p:?}"
++            );
++        }
++    }
++    req.secondary_targets.clear();
++    let err = engine::execute_draw_request(engine_device(), &req)
++        .err()
++        .unwrap();
++    assert!(
++        err.to_string().contains("color_input_mrt_unsupported"),
++        "{err}"
++    );
++}

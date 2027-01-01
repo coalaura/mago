@@ -71,6 +71,7 @@ pub(in crate::system) struct Scheduler {
     scanout: bool,
     switched: Option<Instant>,
     missing: u64,
+    focus: [u64; 2],
     last_summary: Option<(Instant, u64, u64, u64, u64)>,
 }
 
@@ -199,6 +200,7 @@ impl Scheduler {
         self.scanout = true;
         self.switched = Some(Instant::now());
         self.last_summary = None;
+        self.focus = [0; 2];
         eprintln!(
             "VMApple | tss57_handoff instructions={at} pre_el0={} pre_svc={} pre_exec={}",
             self.phase[0].user, self.phase[0].services, self.phase[0].new_exec
@@ -219,10 +221,16 @@ impl Scheduler {
             self.ack_peak_us
         );
         let (mut window, mut network, mut chain) = (0u64, 0u64, 0u64);
+        let mut focus = [0u64; 2];
         for (&id, task) in &self.processes {
             let name = task.space.startup_hint();
             let usage = task.phase[phase];
             let instructions = usage.instructions;
+            if name == "syslogd" {
+                focus[0] += instructions;
+            } else if matches!(name, "Language Chooser" | "LanguageChooser") {
+                focus[1] += instructions;
+            }
             if name == "WindowServer" {
                 window += instructions;
             }
@@ -261,6 +269,17 @@ impl Scheduler {
             .last_summary
             .replace((now, p.user, window, network, chain))
         {
+            let elapsed = now.duration_since(t).as_millis();
+            let user = p.user.saturating_sub(total);
+            let ws_delta = window.saturating_sub(ws);
+            let share = (u128::from(ws_delta) * 10000)
+                .checked_div(u128::from(user))
+                .unwrap_or(0);
+            eprintln!(
+                "VMApple | TSS60 interval post={phase} ms={elapsed} user={user} window={ws_delta} window_bp={share} syslog={} chooser={}",
+                focus[0].saturating_sub(self.focus[0]),
+                focus[1].saturating_sub(self.focus[1])
+            );
             eprintln!(
                 "VMApple | tss57_interval post={phase} ms={} el0={} window={} network={} helpers={} at={at}",
                 now.duration_since(t).as_millis(),
@@ -270,6 +289,7 @@ impl Scheduler {
                 chain - key
             );
         }
+        self.focus = focus;
         let elapsed = self
             .switched
             .map_or(0, |t| now.duration_since(t).as_millis());

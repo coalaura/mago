@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss59-reims-pvg-fail.log" {
+	if name != "tss60-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -533,6 +533,11 @@ func TestRecoveryProbeReport(t *testing.T) {
 	)
 
 	rows := []string{
+		"TSS60 renderer maps=1 draws=1 presents=1 pipe20_ok=1 pipe20_failed=1 mrt_fetch_ok=1 mrt_fetch_failed=1",
+		"TSS60 chooser entries=1 main_calls=1 log118=1 log_returns=1 log_pending=1 waits=1 wait_returns=1 ws_candidates=1",
+		"TSS60 syslog rx=1 rx_returns=1 rx_pending=1 writes=1 write_returns=1 write_pending=1",
+		"TSS60 dispatch threads=1 switches=1 irq_resumes=1 peak_irq_ms=1 outstanding_irq_ms=1 dropped=1",
+		"TSS60 interval post=1 ms=1 user=1 window=1 window_bp=1 syslog=1 chooser=1",
 		"TSS59 scheduler post=1 context_changes=1 deadlines=1 late_1ms=1 max_guest_late_us=1 max_host_ack_us=1",
 		"TSS59 logging tracked=1 switches=1 lost=1 rx_seen=1 rx_idle_ms=1 write_seen=1 write_idle_ms=1",
 		"TSS59 agent entries=1 calls=1 returns=1 errors=1 mach=1 ws_candidates=1 logs=1 exits=1",
@@ -543,6 +548,7 @@ func TestRecoveryProbeReport(t *testing.T) {
 		b.observe([]byte("VMApple | " + row + " PRIVATE"))
 	}
 
+	b.observe([]byte("VMApple | TSS60 chooser entries=99 main_calls=PRIVATE"))
 	b.observe([]byte("VMApple | TSS59 agent entries=99 calls=PRIVATE"))
 	b.diagnostics.report(&out)
 	b.checkpoints(&out)
@@ -562,7 +568,7 @@ func TestRecoveryProbeReport(t *testing.T) {
 	b.checkpoints(&out)
 	b.diagnostics.report(&out)
 
-	if strings.Contains(out.String(), "TSS59") || strings.Contains(out.String(), "agent entered=") {
+	if strings.Contains(out.String(), "TSS60") || strings.Contains(out.String(), "TSS59") || strings.Contains(out.String(), "agent entered=") {
 		t.Fatal(out.String())
 	}
 }
@@ -573,6 +579,23 @@ func TestReimsCostsAndPixelMilestone(t *testing.T) {
 	out := reimsReport(strings.NewReader(input))
 
 	if !strings.Contains(out, cost+"\n") || !strings.Contains(out, "first_over_1024 sample=2 reims_ms=91") || strings.Contains(out, "PRIVATE") {
+		t.Fatal(out)
+	}
+}
+
+func TestReimsRGBA16FLastCompleteSample(t *testing.T) {
+	sample := "tss60_rgba16f reused=29 fallback=2"
+	input := strings.Join([]string{
+		"OFF tss60_rgba16f reused=1 fallback=0 t=1",
+		"OFF " + sample + " PRIVATE t=43",
+		"OFF tss60_rgba16f reused=88",
+		"OFF tss60_rgba16f reused=89 fallback=3PRIVATE",
+		"OFF tss60_rgba16f other=90 fallback=2",
+		"OFF tss60_rgba16f reused=91 fallback=18446744073709551616",
+	}, "\n")
+
+	out := reimsReport(strings.NewReader(input))
+	if !strings.Contains(out, "VMApple | "+sample+"\n") || strings.Contains(out, "PRIVATE") {
 		t.Fatal(out)
 	}
 }

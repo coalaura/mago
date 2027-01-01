@@ -4,6 +4,7 @@ use super::*;
 mod boot;
 mod check;
 mod pressure;
+mod progress;
 
 const LIMIT: usize = 512;
 type Key = (u64, u64);
@@ -18,6 +19,7 @@ struct Descriptor {
 #[derive(Clone, Copy)]
 struct Call {
     probe: pressure::Probe,
+    observation: progress::Observation,
     seq: u64,
     start: u64,
     space: AddressSpace,
@@ -72,6 +74,7 @@ impl Call {
 #[derive(Default)]
 pub(super) struct Session {
     pressure: pressure::Pressure,
+    progress: progress::Progress,
     agent_image: Option<usize>,
     boot: boot::Boot,
     check: check::Check,
@@ -246,6 +249,7 @@ impl Session {
 
     pub(super) fn entry(&mut self, s: AddressSpace, f: &Frame, ram: &GuestMemory, live: &Mmu) {
         let image = s.startup_hint();
+        self.progress.entry(s, f, self.now);
         if image == "recoveryos_agent" {
             self.agent_started(s.id);
         }
@@ -352,6 +356,7 @@ impl Session {
     }
 
     pub(super) fn retire(&mut self, s: AddressSpace, reason: &str) {
+        self.progress.retire(s.id);
         self.drop_probes(s.id);
         self.check.active.remove(&s.id);
         if reason != "exit" {
@@ -475,7 +480,7 @@ impl Session {
             "dup"
         } else if let Some(op) = operation(n) {
             op
-        } else if check::monitor(name) || name == "recoveryos_agent" {
+        } else if check::monitor(name) || progress::chooser(name) || name == "recoveryos_agent" {
             // Preserve a blocked selector without its argument registers.
             "other"
         } else {
@@ -485,7 +490,8 @@ impl Session {
         // Observe send-only 118 across all tasks, even without an image
         // label. Never resolve a service from a cross-task port number.
         let candidate = n == -47 && f.x[1] & 3 == 1 && f.x[3] as u32 != 0 && (f.x[4] >> 32) == 118;
-        let target = candidate || boot::focus_image(name) || check::monitor(name);
+        let target =
+            candidate || boot::focus_image(name) || check::monitor(name) || progress::chooser(name);
         let tracked = matches!(
             op,
             "read"
@@ -602,6 +608,7 @@ impl Session {
         };
         let mut c = Call {
             probe: Default::default(),
+            observation: Default::default(),
             file_class: None,
             seq: self.seq,
             start: self.now,
@@ -632,6 +639,7 @@ impl Session {
                 .then(std::time::Instant::now),
         };
         c.file_class = self.check_path(&c, ram, live, f);
+        self.progress.begin(&mut c, f, self.now);
         self.start_probe(&mut c, ram, live, f);
         self.begin(&c);
         if logged {
@@ -670,7 +678,7 @@ impl Session {
         let Some(c) = self.pending.get(&key) else {
             return;
         };
-        if c.pc != f.pc || c.sp != f.x[31] {
+        if c.pc != f.pc || c.sp != f.x[31] || !c.observation.matches(f) {
             return;
         }
         let c = self.pending.remove(&key).unwrap();
@@ -786,6 +794,7 @@ impl Session {
                 object = fresh.object;
             }
         }
+        self.progress.returned(&c, self.now, rc, error);
         self.end_probe(&c, ram, live, rc, error);
         self.check_return(&c, rc, error);
         self.dependency(&c, ram, live, rc, error, out_fd);
@@ -810,6 +819,7 @@ impl Session {
         );
         self.report_boot(finish);
         self.report_pressure(finish);
+        self.progress.report(&self.pending, self.now, finish);
         let mut pending = 0;
         let mut reads = 0;
         let mut sockets = 0;

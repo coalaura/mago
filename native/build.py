@@ -105,6 +105,7 @@ def prepare():
         ("storage.patch", SOURCE),
         ("arm64.patch", SOURCE),
         ("pvg.patch", SOURCE),
+        ("pvg-metal.patch", BUILD / "pvg-metal"),
         ("reims-pvg.patch", BUILD / "pvg"),
     )
     for patch, directory in patches:

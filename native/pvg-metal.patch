@@ -1,0 +1,67 @@
+--- a/src/passes/stage_output/mod.rs
++++ b/src/passes/stage_output/mod.rs
+@@ -27,6 +27,27 @@
+         .unwrap_or(false)
+ }
+
++// Keep arithmetic in the AIR type. Export half colors through a float
++// interface so a device need not support 16-bit stage inputs and outputs.
++fn wide_color_type(ctx: &mut Ctx, ty: Word) -> Option<Word> {
++    let def = type_def_of(ctx, ty)?;
++    let (scalar, lanes) = match (def.class.opcode, def.operands.as_slice()) {
++        (Op::TypeVector, [Operand::IdRef(elem), Operand::LiteralBit32(n)]) => (*elem, Some(*n)),
++        (Op::TypeFloat, _) => (ty, None),
++        _ => return None,
++    };
++    let def = type_def_of(ctx, scalar)?;
++    if def.class.opcode != Op::TypeFloat
++        || !matches!(def.operands.first(), Some(Operand::LiteralBit32(16)))
++    {
++        return None;
++    }
++    Some(match lanes {
++        Some(n) => ctx.ty_vecf(n),
++        None => ctx.ty_float(),
++    })
++}
++
+ fn fragment_output_type(
+     ctx: &mut Ctx,
+     frag: Option<&FragMeta>,
+@@ -34,6 +55,9 @@
+     ty: Word,
+     defs: &HashMap<Word, Instruction>,
+ ) -> Word {
++    if let Some(wide) = wide_color_type(ctx, ty) {
++        return wide;
++    }
+     let interface_ty = user_location_output_type(ctx, ty);
+     if interface_ty != ty {
+         return interface_ty;
+@@ -151,6 +175,16 @@
+     if src_ty == dst_ty {
+         return value;
+     }
++    if wide_color_type(ctx, src_ty) == Some(dst_ty) {
++        let converted = ctx.module.fresh_id();
++        stores.push(Instruction::new(
++            Op::FConvert,
++            Some(dst_ty),
++            Some(converted),
++            vec![Operand::IdRef(value)],
++        ));
++        return converted;
++    }
+     if let (Some((src_bits, _)), Some((dst_bits, dst_signed))) = (
+         int_component_shape_live(ctx, src_ty),
+         int_component_shape_live(ctx, dst_ty),
+@@ -757,7 +791,8 @@
+                         let output_ty = match kind {
+                             // `SampleMask` is `uint[1]` in SPIR-V; Metal returns the scalar mask.
+                             OutKind::SampleMask => ctx.ty_array(uint_ty, 1),
+-                            _ => fragment_output_type(ctx, frag, mi, *mty, defs),
++                            OutKind::Location(_) => fragment_output_type(ctx, frag, mi, *mty, defs),
++                            _ => user_location_output_type(ctx, *mty),
+                         };
+                         let var = make_output_var(ctx, output_ty);
+                         match kind {

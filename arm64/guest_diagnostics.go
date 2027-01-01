@@ -9,6 +9,11 @@ import (
 )
 
 const (
+	renderer60Format        = "TSS60 renderer maps=%d draws=%d presents=%d pipe20_ok=%d pipe20_failed=%d mrt_fetch_ok=%d mrt_fetch_failed=%d"
+	chooser60Format         = "TSS60 chooser entries=%d main_calls=%d log118=%d log_returns=%d log_pending=%d waits=%d wait_returns=%d ws_candidates=%d"
+	syslog60Format          = "TSS60 syslog rx=%d rx_returns=%d rx_pending=%d writes=%d write_returns=%d write_pending=%d"
+	dispatch60Format        = "TSS60 dispatch threads=%d switches=%d irq_resumes=%d peak_irq_ms=%d outstanding_irq_ms=%d dropped=%d"
+	interval60Format        = "TSS60 interval post=%d ms=%d user=%d window=%d window_bp=%d syslog=%d chooser=%d"
 	scheduler59Format       = "TSS59 scheduler post=%d context_changes=%d deadlines=%d late_1ms=%d max_guest_late_us=%d max_host_ack_us=%d"
 	logging59Format         = "TSS59 logging tracked=%d switches=%d lost=%d rx_seen=%d rx_idle_ms=%d write_seen=%d write_idle_ms=%d"
 	agent59Format           = "TSS59 agent entries=%d calls=%d returns=%d errors=%d mach=%d ws_candidates=%d logs=%d exits=%d"
@@ -76,7 +81,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [50]string
+	snapshots                                           [55]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -366,6 +371,16 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS60 renderer ")):
+		d.numeric(line, 50, renderer60Format, 7)
+	case bytes.HasPrefix(line, []byte("TSS60 chooser ")):
+		d.numeric(line, 51, chooser60Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS60 syslog ")):
+		d.numeric(line, 52, syslog60Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS60 dispatch ")):
+		d.numeric(line, 53, dispatch60Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS60 interval ")):
+		d.numeric(line, 54, interval60Format, 7)
 	case bytes.HasPrefix(line, []byte("TSS59 scheduler ")):
 		d.numeric(line, 46, scheduler59Format, 6)
 	case bytes.HasPrefix(line, []byte("TSS59 logging ")):

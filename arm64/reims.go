@@ -16,6 +16,8 @@ import (
 // sample without forwarding unrelated text from the device trace.
 const costFormat = "tss59_cost drains=%d packets=%d decode_us=%d submits=%d submit_us=%d fences=%d fence_us=%d max_fence_us=%d map_us=%d readbacks=%d readback_us=%d reused=%d present_us=%d max_present_us=%d inclusive=%d"
 
+const rgba16FFormat = "tss60_rgba16f reused=%d fallback=%d"
+
 // These are renderer observations. A graphics task is not a guest PID,
 // and equal pixel counts alone cannot identify the contents of a frame.
 type displayActivity struct {
@@ -71,7 +73,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss59-reims-pvg-fail.log"
+	return "tss60-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {
@@ -286,7 +288,7 @@ func reimsEvent(line string) string {
 	event, _, _ := strings.Cut(line, " ")
 
 	switch event {
-	case "tss59_cost", "tss54_start", "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
+	case "tss60_fetch", "tss60_draw", "tss60_rgba16f", "tss59_cost", "tss54_start", "tss53_start", "tss53_compositor", "tss53_draw", "tss53_packet", "tss53_rejected",
 		"tss52_start", "tss51_start", "tss51_candidate", "tss51_identity", "tss51_kva", "tss50_start", "tss50_publish", "tss50_request", "tss50_complete", "tss50_ring", "tss50_drained",
 		"linux_m2v_draw", "draw_encode_fail", "draw_load_pipeline", "linear_sample_miss",
 		"render_unimplemented", "render_draw", "linux_clear_store", "draw_fail_clear_fallback",
@@ -381,10 +383,32 @@ func parseCost(line string) string {
 	return fmt.Sprintf(costFormat, args[:]...)
 }
 
+func parseRGBA16F(line string) string {
+	line = strings.TrimPrefix(line, "OFF ")
+
+	var (
+		reused   uint64
+		fallback uint64
+	)
+
+	_, err := fmt.Sscanf(line, rgba16FFormat, &reused, &fallback)
+	if err != nil {
+		return ""
+	}
+
+	sample := fmt.Sprintf(rgba16FFormat, reused, fallback)
+	if line != sample && !strings.HasPrefix(line, sample+" ") {
+		return ""
+	}
+
+	return sample
+}
+
 func reimsReport(reader io.Reader) string {
 	var (
 		activity     displayActivity
 		cost         string
+		wide         string
 		firstLarge   int
 		firstLargeMS uint64
 	)
@@ -403,7 +427,13 @@ func reimsReport(reader io.Reader) string {
 		before := activity.samples
 		activity.observe(event, line)
 
-		if event == "tss59_cost" {
+		switch event {
+		case "tss60_rgba16f":
+			sample := parseRGBA16F(line)
+			if sample != "" {
+				wide = sample
+			}
+		case "tss59_cost":
 			sample := parseCost(line)
 			if sample != "" {
 				cost = sample
@@ -435,6 +465,10 @@ func reimsReport(reader io.Reader) string {
 
 	if cost != "" {
 		fmt.Fprintf(&output, "VMApple | %s\n", cost)
+	}
+
+	if wide != "" {
+		fmt.Fprintf(&output, "VMApple | %s\n", wide)
 	}
 
 	if firstLarge != 0 {
