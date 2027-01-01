@@ -1,0 +1,312 @@
+//! Single VP execution accounting for verbose boots. ERET starts a userspace
+//! interval, exception entry ends it. No kernel instructions are billed to a
+//! process. An inactive process may be sleeping or blocked, not necessarily
+//! runnable. Host elapsed times include pauses in the emulator.
+use super::*;
+use std::time::Instant;
+
+#[derive(Default, Clone, Copy)]
+struct Usage {
+    instructions: u64,
+    resumes: u64,
+    svc: u64,
+    preemptions: u64,
+}
+
+#[derive(Default)]
+struct Process {
+    space: AddressSpace,
+    phase: [Usage; 2],
+    last: Option<Instant>,
+    max_gap_ms: u64,
+    selector: i32,
+    exited: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Lines {
+    physical: u64,
+    virtual_timer: u64,
+    gfx: u64,
+    surface: u64,
+    other: u64,
+}
+impl Lines {
+    fn count(&mut self, id: u32) {
+        match id {
+            30 => self.physical += 1,
+            27 => self.virtual_timer += 1,
+            49 => self.gfx += 1,
+            48 => self.surface += 1,
+            1020..=1023 => {}
+            _ => self.other += 1,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Phase {
+    entry: u64,
+    user: u64,
+    switches: u64,
+    services: u64,
+    new_exec: u64,
+    previous: u64,
+    high: Lines,
+    ack: Lines,
+    eoi: Lines,
+}
+
+#[derive(Default)]
+pub(in crate::system) struct Scheduler {
+    processes: BTreeMap<u64, Process>,
+    running: Option<(u64, u64)>,
+    phase: [Phase; 2],
+    scanout: bool,
+    switched: Option<Instant>,
+    missing: u64,
+    last_summary: Option<(Instant, u64, u64, u64, u64)>,
+}
+
+fn tracked(image: &str) -> bool {
+    matches!(
+        image,
+        "systemkeychain"
+            | "logger"
+            | "security"
+            | "securityd"
+            | "security-checksystem"
+            | "recoveryosd"
+            | "WindowServer"
+            | "Installer Progress"
+            | "syslogd"
+            | "logd"
+            | "notifyd"
+            | "launchd"
+            | "trustd"
+    ) || matches!(session::class(image), "network" | "ui" | "activation")
+}
+
+impl Scheduler {
+    pub(super) fn resume(&mut self, s: AddressSpace, at: u64) {
+        if s.id == 0 {
+            return;
+        }
+        let i = self.scanout as usize;
+        let phase = &mut self.phase[i];
+        if phase.previous != 0 && phase.previous != s.id {
+            phase.switches += 1;
+        }
+        phase.previous = s.id;
+        self.running = Some((s.id, at));
+        if self.processes.len() >= 1024 && !self.processes.contains_key(&s.id) {
+            self.missing += 1;
+            return;
+        }
+        let p = self.processes.entry(s.id).or_default();
+        p.space = s;
+        p.phase[i].resumes += 1;
+        let now = Instant::now();
+        if let Some(last) = p.last.replace(now) {
+            p.max_gap_ms = p
+                .max_gap_ms
+                .max(now.duration_since(last).as_millis() as u64);
+        }
+    }
+
+    pub(super) fn svc(&mut self, s: AddressSpace, selector: i32) {
+        let i = self.scanout as usize;
+        if let Some(p) = self.processes.get_mut(&s.id) {
+            p.phase[i].svc += 1;
+            p.selector = selector;
+            p.exited |= selector == SYS_EXIT;
+        }
+        self.phase[i].services += 1;
+        self.phase[i].new_exec += u64::from(matches!(
+            selector,
+            SYS_EXECVE | SYS_MAC_EXECVE | SYS_POSIX_SPAWN
+        ));
+    }
+
+    fn account(&mut self, at: u64, irq: bool, finish: bool) {
+        let Some((id, start)) = self.running.take() else {
+            return;
+        };
+        let count = at.saturating_sub(start);
+        let i = self.scanout as usize;
+        self.phase[i].user += count;
+        if let Some(p) = self.processes.get_mut(&id) {
+            p.phase[i].instructions += count;
+            p.phase[i].preemptions += u64::from(irq);
+            p.last = Some(Instant::now());
+        }
+        if !finish {
+            self.running = Some((id, at));
+        }
+    }
+
+    pub(in crate::system) fn trap(&mut self, at: u64, irq: bool) {
+        self.account(at, irq, true);
+        self.phase[self.scanout as usize].entry += u64::from(irq);
+    }
+
+    pub(in crate::system) fn timer(&mut self, id: u32) {
+        self.phase[self.scanout as usize].high.count(id);
+    }
+    pub(in crate::system) fn ack(&mut self, id: u32) {
+        self.phase[self.scanout as usize].ack.count(id);
+    }
+    pub(in crate::system) fn eoi(&mut self, id: u32) {
+        self.phase[self.scanout as usize].eoi.count(id);
+    }
+
+    pub(in crate::system) fn scanout(&mut self, at: u64) {
+        if self.scanout {
+            return;
+        }
+        self.account(at, false, false);
+        self.scanout = true;
+        self.switched = Some(Instant::now());
+        self.last_summary = None;
+        eprintln!(
+            "VMApple | tss57_handoff instructions={at} pre_el0={} pre_svc={} pre_exec={}",
+            self.phase[0].user, self.phase[0].services, self.phase[0].new_exec
+        );
+    }
+
+    pub(in crate::system) fn report(&mut self, at: u64, finish: bool) {
+        self.account(at, false, false);
+        let now = Instant::now();
+        let phase = self.scanout as usize;
+        let p = self.phase[phase];
+        let (mut window, mut network, mut chain) = (0u64, 0u64, 0u64);
+        for (&id, task) in &self.processes {
+            let name = task.space.startup_hint();
+            let usage = task.phase[phase];
+            let instructions = usage.instructions;
+            if name == "WindowServer" {
+                window += instructions;
+            }
+            if session::class(name) == "network" {
+                network += instructions;
+            }
+            if matches!(
+                name,
+                "logger" | "security" | "systemkeychain" | "security-checksystem"
+            ) {
+                chain += instructions;
+            }
+            if !finish && !tracked(name) && !matches!(name, "sh" | "bash") {
+                continue;
+            }
+            if task.exited && !finish {
+                continue;
+            }
+            let age = task
+                .last
+                .map_or(0, |t| now.saturating_duration_since(t).as_millis());
+            eprintln!(
+                "VMApple | tss57_run space={id} pid={} image={name} post={phase} before={} after={} resumes={} svc={} irq={} last_selector={} idle_ms={age} max_gap_ms={} exited={} at={at}",
+                task.space.pid.unwrap_or(0),
+                task.phase[0].instructions,
+                task.phase[1].instructions,
+                usage.resumes,
+                usage.svc,
+                usage.preemptions,
+                task.selector,
+                task.max_gap_ms,
+                task.exited
+            );
+        }
+        if let Some((t, total, ws, net, key)) = self
+            .last_summary
+            .replace((now, p.user, window, network, chain))
+        {
+            eprintln!(
+                "VMApple | tss57_interval post={phase} ms={} el0={} window={} network={} helpers={} at={at}",
+                now.duration_since(t).as_millis(),
+                p.user - total,
+                window - ws,
+                network - net,
+                chain - key
+            );
+        }
+        let elapsed = self
+            .switched
+            .map_or(0, |t| now.duration_since(t).as_millis());
+        eprintln!(
+            "VMApple | TSS57 schedule post={phase} ms={elapsed} user={} window={window} network={network} helpers={chain} switches={} exec={}",
+            p.user, p.switches, p.new_exec
+        );
+        eprintln!(
+            "VMApple | TSS57 timers post={phase} physical={} virtual={} phys_ack={} virt_ack={} phys_eoi={} virt_eoi={} irqs={}",
+            p.high.physical,
+            p.high.virtual_timer,
+            p.ack.physical,
+            p.ack.virtual_timer,
+            p.eoi.physical,
+            p.eoi.virtual_timer,
+            p.entry
+        );
+        eprintln!(
+            "VMApple | TSS57 interrupt post={phase} gfx_ack={} gfx_eoi={} surface_ack={} surface_eoi={} other_ack={} other_eoi={} untracked={}",
+            p.ack.gfx,
+            p.eoi.gfx,
+            p.ack.surface,
+            p.eoi.surface,
+            p.ack.other,
+            p.eoi.other,
+            self.missing
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn splits_at_first_paint_and_excludes_kernel_time() {
+        let mut t = Scheduler::default();
+        let a = AddressSpace {
+            id: 1,
+            pid: Some(157),
+            startup_image: Some("logger"),
+        };
+        let b = AddressSpace {
+            id: 2,
+            pid: Some(97),
+            startup_image: Some("WindowServer"),
+        };
+        t.resume(a, 100);
+        t.scanout(130);
+        t.scanout(135);
+        t.svc(a, 3);
+        t.trap(140, false);
+        t.resume(b, 290);
+        t.trap(320, true);
+        t.trap(350, true);
+        t.resume(a, 410);
+        t.report(420, false);
+        t.trap(430, false);
+        assert_eq!((t.phase[0].user, t.phase[1].user), (30, 60));
+        assert_eq!(t.processes[&1].phase[1].instructions, 30);
+        assert_eq!(t.processes[&2].phase[1].preemptions, 1);
+        assert_eq!(t.phase[1].switches, 1);
+        t.timer(27);
+        t.ack(27);
+        t.eoi(27);
+        t.ack(49);
+        t.ack(1023);
+        let p = t.phase[1];
+        assert_eq!(
+            (
+                p.high.virtual_timer,
+                p.ack.virtual_timer,
+                p.eoi.virtual_timer,
+                p.ack.gfx,
+                p.ack.other
+            ),
+            (1, 1, 1, 1, 0)
+        );
+    }
+}

@@ -451,6 +451,9 @@ impl Vp {
     }
 
     fn exception(&mut self, irq: bool, esr: u64, pc: u64) {
+        if let Some(trace) = &mut self.userspace_trace {
+            trace.schedule.trap(self.instructions, irq);
+        }
         let offset = if self.user() {
             0x400
         } else if self.pstate & 1 != 0 {
@@ -542,6 +545,9 @@ impl Vp {
         for (timer, intid) in self.timers.iter_mut().zip([30, 27]) {
             let high = timer.ctl & 3 == 1 && now >= timer.compare;
             if high != timer.pending {
+                if high && let Some(trace) = &mut self.userspace_trace {
+                    trace.schedule.timer(intid as u32);
+                }
                 self.gic.cpu.set_ppi_irq(intid, high);
             }
             timer.pending = high;
@@ -601,7 +607,13 @@ impl Vp {
             let (disk_boot, pace_tcp) = if let Target::Xnu(dev) = &mut self.boot.target
                 && dev.disk_boot
             {
-                if dev.service_boot(ram, &mut self.cache, &self.gic.dist)? || dev.host_stop {
+                let transition = dev.service_boot(ram, &mut self.cache, &self.gic.dist)?;
+                if let Some(trace) = &mut self.userspace_trace
+                    && dev.has_scanout()
+                {
+                    trace.schedule.scanout(self.instructions);
+                }
+                if transition || dev.host_stop {
                     self.frame.exclusive_size = 0;
                     break;
                 }
@@ -670,7 +682,8 @@ impl Vp {
         mut poll: impl FnMut(),
     ) -> Result<()> {
         let result = self.execute(ram, io, &mut poll);
-        if let Some(trace) = &self.userspace_trace {
+        if let Some(trace) = &mut self.userspace_trace {
+            trace.schedule.report(self.instructions, true);
             trace.finish(&self.frame, self.pstate);
         }
 
@@ -800,7 +813,13 @@ impl Vp {
                         if dev.xnu_userspace && self.entries.is_multiple_of(65536) {
                             dev.observe_video(ram, 0, Some(&self.mmu));
                         }
-                        if dev.service_boot(ram, &mut self.cache, &self.gic.dist)? {
+                        let transition = dev.service_boot(ram, &mut self.cache, &self.gic.dist)?;
+                        if let Some(trace) = &mut self.userspace_trace
+                            && dev.has_scanout()
+                        {
+                            trace.schedule.scanout(self.instructions);
+                        }
+                        if transition {
                             self.frame.exclusive_size = 0;
                             irq_poll = 0;
                         }
@@ -871,7 +890,8 @@ impl Vp {
                     );
                 }
 
-                if let Some(trace) = &self.userspace_trace {
+                if let Some(trace) = &mut self.userspace_trace {
+                    trace.schedule.report(self.instructions, false);
                     trace.progress(&self.frame);
                     if let Target::Xnu(dev) = &self.boot.target {
                         dev.net_report();

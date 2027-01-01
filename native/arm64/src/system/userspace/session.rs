@@ -2,6 +2,7 @@
 //! guest memory or examines I/O payloads, strings in messages or file data.
 use super::*;
 mod boot;
+mod check;
 
 const LIMIT: usize = 512;
 type Key = (u64, u64);
@@ -30,6 +31,7 @@ struct Call {
     endpoint: usize,
     mach: (u32, u32, u32),
     logged: bool,
+    file_class: Option<&'static str>,
     // Register arguments for matching metadata on return. Never log buffers.
     meta: [u64; 3],
     when: Option<std::time::Instant>,
@@ -68,6 +70,7 @@ impl Call {
 #[derive(Default)]
 pub(super) struct Session {
     boot: boot::Boot,
+    check: check::Check,
     names: BTreeMap<Vec<u8>, usize>,
     jobs: BTreeMap<u64, usize>,
     images: BTreeMap<u64, usize>,
@@ -103,7 +106,7 @@ pub(super) struct Session {
     net_sockets: u64,
 }
 
-fn class(name: &str) -> &'static str {
+pub(super) fn class(name: &str) -> &'static str {
     match name {
         "recoveryosd" => "daemon",
         "WindowServer" => "display",
@@ -297,7 +300,8 @@ impl Session {
     ) {
         if seq > 1024
             && !seq.is_power_of_two()
-            && !matches!(target, "security" | "securityd" | "recoveryosd")
+            && !check::helper(target)
+            && !matches!(target, "securityd" | "recoveryosd")
         {
             return;
         }
@@ -321,6 +325,7 @@ impl Session {
     }
 
     pub(super) fn retire(&mut self, s: AddressSpace, reason: &str) {
+        self.check.active.remove(&s.id);
         if reason != "exit" {
             self.leaving(s, None);
             self.rotated += 1;
@@ -406,6 +411,7 @@ impl Session {
         let name = s.startup_hint();
         if n == SYS_EXIT {
             let code = f.x[0] as u8;
+            self.check_exit(s, f.x[0] as i32);
             self.leaving(s, Some(code));
             self.exits += u64::from(code != 0);
             if self.exits <= 512 && code != 0 {
@@ -431,14 +437,14 @@ impl Session {
             "dup"
         } else if let Some(op) = operation(n) {
             op
-        } else if name == "security" {
-            // Retain the selector for a blocked CLI call, never its arguments.
+        } else if check::monitor(name) {
+            // Preserve a blocked selector without its argument registers.
             "other"
         } else {
             return;
         };
         let security = matches!(name, "security" | "securityd");
-        let target = boot::focus_image(name);
+        let target = boot::focus_image(name) || check::monitor(name);
         let tracked = matches!(
             op,
             "read"
@@ -552,7 +558,8 @@ impl Session {
             "ioctl" => f.x[1] as u32 as u64,
             _ => 0,
         };
-        let c = Call {
+        let mut c = Call {
+            file_class: None,
             seq: self.seq,
             start: self.now,
             space: s,
@@ -581,6 +588,7 @@ impl Session {
             when: (target || tracked || boot::socket_op(op) || op == "wait4")
                 .then(std::time::Instant::now),
         };
+        c.file_class = self.check_path(&c, ram, live, f);
         self.begin(&c);
         if logged {
             if network {
@@ -625,6 +633,8 @@ impl Session {
         let rc = f.x[0] as i32;
         let error = if c.op == "mach_msg2" {
             rc as u32
+        } else if c.op == "other" && c.selector < 0 {
+            0
         } else if f.nzcv[2] != 0 {
             f.x[0] as u32
         } else {
@@ -732,6 +742,7 @@ impl Session {
                 object = fresh.object;
             }
         }
+        self.check_return(&c, rc, error);
         self.dependency(&c, ram, live, rc, error, out_fd);
         if c.logged {
             eprintln!(

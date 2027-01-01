@@ -216,6 +216,11 @@ impl Vp {
                     if reg == Reg::ICC_SGI1R_EL1
                         || value < if self.mmu.board.apple { 288 } else { 64 }
                     {
+                        if reg != Reg::ICC_SGI1R_EL1
+                            && let Some(trace) = &mut self.userspace_trace
+                        {
+                            trace.schedule.eoi(value as u32);
+                        }
                         self.gic
                             .dist
                             .write_sysreg(&mut self.gic.cpu, reg, value, |_| {});
@@ -288,8 +293,16 @@ impl Vp {
                 Reg::ICC_PMR_EL1 => self.gic.priority,
                 Reg::ICC_IGRPEN1_EL1 => u64::from(self.gic.enable),
                 Reg::ICC_IGRPEN0_EL1 => u64::from(self.gic.group0),
-                Reg::ICC_IAR0_EL1 => self.gic.dist.ack(&mut self.gic.cpu, false) as u64,
-                Reg::ICC_IAR1_EL1 => self.gic.dist.ack(&mut self.gic.cpu, true) as u64,
+                Reg::ICC_IAR0_EL1 | Reg::ICC_IAR1_EL1 => {
+                    let id = self
+                        .gic
+                        .dist
+                        .ack(&mut self.gic.cpu, reg == Reg::ICC_IAR1_EL1);
+                    if let Some(trace) = &mut self.userspace_trace {
+                        trace.schedule.ack(id as u32);
+                    }
+                    id as u64
+                }
                 Reg::ICC_SRE_EL1 => 1,
                 Reg::ICC_CTLR_EL1 => 0x400,
                 _ => match raw {

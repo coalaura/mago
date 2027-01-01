@@ -1,6 +1,7 @@
 //! Bounded userspace diagnostics for verbose disk boots.
 
 mod images;
+mod schedule;
 mod session;
 mod startup;
 
@@ -218,6 +219,9 @@ const KNOWN_IMAGES: &[&str] = &[
     "fseventsd",
     "analyticsd",
     "security",
+    "systemkeychain",
+    "security-checksystem",
+    "logger",
     "smd",
     "taskgated",
     "amfid",
@@ -324,6 +328,7 @@ impl std::fmt::Display for Detail {
 pub(super) struct UserspaceTrace {
     startup: startup::Startup,
     session: session::Session,
+    pub(super) schedule: schedule::Scheduler,
     roots: BTreeMap<u64, AddressSpace>,
     root_order: VecDeque<u64>,
     spaces_seen: u64,
@@ -415,6 +420,7 @@ impl UserspaceTrace {
         if !self.pending.is_empty() {
             self.observe_return(frame, ram, mmu);
         }
+        self.schedule.resume(self.current_space, instructions);
     }
 
     pub fn record_dit_write(&mut self, pc: u64, value: u64) {
@@ -544,6 +550,7 @@ impl UserspaceTrace {
 
     pub fn record_svc(&mut self, frame: &Frame, ram: &GuestMemory, live: &Mmu) {
         self.svc_calls += 1;
+        self.schedule.svc(self.current_space, frame.x[16] as i32);
         if self.recent_calls.len() == MAX_RECENT_CALLS {
             self.recent_calls.pop_front();
         }

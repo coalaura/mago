@@ -162,7 +162,7 @@ fn first_operand(ram: &GuestMemory, m: &Mmu, argv: u64, security: bool) -> Optio
             return None;
         }
         let value = cstring(ram, m, p)?;
-        if security && matches!(value.as_slice(), b"-v" | b"-q" | b"-l") {
+        if security && matches!(value.as_slice(), b"-v" | b"-q" | b"-l" | b"-R") {
             continue;
         }
         return Some(value);
@@ -210,6 +210,7 @@ impl Session {
         id: usize,
         job: usize,
     ) {
+        self.check_entry(s);
         let name = s.startup_hint();
         if name == "security" {
             self.boot.sec_entries += 1;
@@ -269,12 +270,18 @@ impl Session {
             f.x[1]
         };
         let binary = path.and_then(executable).unwrap_or("other");
-        let label = self.job_label(job);
         let mut action = "none";
         let operand;
         if target == "security" {
             operand = first_operand(ram, m, argv, true);
             action = operand.as_deref().map_or("unavailable", security_command);
+        } else if target == "systemkeychain" {
+            action = match first_operand(ram, m, argv, false).as_deref() {
+                Some(b"-C") => "create",
+                _ => "service_or_other",
+            };
+        } else if target == "security-checksystem" {
+            action = "check_script";
         } else if matches!(target, "sh" | "bash" | "zsh") {
             operand = first_operand(ram, m, argv, false);
             action = match operand.as_deref() {
@@ -285,6 +292,8 @@ impl Session {
         } else if let Some(script) = path.and_then(script) {
             action = script;
         }
+        self.check_launch(seq, target, action);
+        let label = self.job_label(job);
         eprintln!(
             "VMApple | tss56_launch seq={seq} space={} caller_pid={} job={job} service={label} system_image={binary} action={action} at={}",
             s.id,
@@ -594,6 +603,7 @@ impl Session {
     }
 
     pub(super) fn report_boot(&self, finish: bool) {
+        self.report_check();
         let t = &self.boot;
         let mut pending = 0;
         let mut cli = 0;
@@ -603,7 +613,7 @@ impl Session {
             let image = c.space.startup_hint();
             let focus =
                 image == "recoveryosd" && c.op == "read" && c.length == 1 && c.endpoint != 0;
-            let security = matches!(image, "security" | "securityd");
+            let monitored = check::monitor(image);
             if focus {
                 pending += 1;
                 oldest = oldest.max(c.age_ms());
@@ -612,8 +622,8 @@ impl Session {
                 cli += 1;
             }
             if focus
-                || image == "security"
-                || (security || c.op == "wait4" || c.op == "accept")
+                || check::helper(image)
+                || (monitored || c.op == "wait4" || c.op == "accept")
                     && (finish || n < 12 && c.age_ms() >= 1000)
             {
                 n += 1;
@@ -666,7 +676,7 @@ pub(super) fn tracked(d: Descriptor) -> bool {
 }
 
 impl Call {
-    fn age_ms(&self) -> u128 {
+    pub(super) fn age_ms(&self) -> u128 {
         self.when.map_or(0, |t| t.elapsed().as_millis())
     }
 }
@@ -843,6 +853,34 @@ mod tests {
         r.write_plain(128, &20u32).unwrap();
         assert!(rights(&r, &m, BASE).is_none());
         assert!(rights(&r, &m, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn recovery_flag_is_not_the_command() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        r.write_plain(8, &(BASE + 128)).unwrap();
+        r.write_plain(16, &(BASE + 144)).unwrap();
+        r.write_at(128, b"-R\0").unwrap();
+        r.write_at(144, b"show-keychain-info\0").unwrap();
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let mut f = Frame::default();
+        f.x[1] = BASE;
+        t.launch_event(
+            space(142, "bash"),
+            &f,
+            &r,
+            &m,
+            "security",
+            Some(b"/usr/bin/security"),
+            0,
+            1,
+        );
+        assert_eq!(
+            first_operand(&r, &m, BASE, true).unwrap(),
+            b"show-keychain-info"
+        );
+        assert_eq!(first_operand(&r, &m, BASE, false).unwrap(), b"-R");
     }
 
     #[test]

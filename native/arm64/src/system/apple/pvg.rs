@@ -6,9 +6,9 @@ use super::{Board, Cache, Distributor, PAGE, capture::Capture};
 use anyhow::{Result, ensure};
 use guestmem::GuestMemory;
 use pvg::qemu::{abi::*, host_ops::ReimsVgpuHostOps};
+use pvg::runtime::capture_trace;
 use pvg::runtime::drain::{Arrival, Ring, arrival};
 use pvg::runtime::host::{HostAction, HostActionKind, HostMemory, MemError};
-use pvg::runtime::capture_trace;
 use std::ffi::c_void;
 use std::sync::{
     Mutex,
@@ -478,6 +478,13 @@ struct Output {
     width: u64,
     height: u64,
     ticks: u64,
+    wakeups: u64,
+    wake_only: u64,
+    late: u64,
+    max_late_us: u64,
+    service_us: u64,
+    max_service_us: u64,
+    burst: u64,
     early: u64,
     product: u64,
     firmware: u64,
@@ -678,7 +685,13 @@ impl Display {
         if !tick && !wake {
             return Ok(false);
         }
+        let pulses = self.irqs[0] + self.irqs[1];
+        self.out.wakeups += u64::from(wake);
+        self.out.wake_only += u64::from(wake && !tick);
         if tick {
+            let late = now.saturating_duration_since(self.next);
+            self.out.late += u64::from(late >= self.period);
+            self.out.max_late_us = self.out.max_late_us.max(late.as_micros() as u64);
             // Pace display polls only. FIFO doorbells and completion
             // interrupts remain immediate, even with a slow virtual CPU.
             self.next = now + self.period;
@@ -773,6 +786,10 @@ impl Display {
             }
         }
         self.invalidate(cache)?;
+        let us = now.elapsed().as_micros() as u64;
+        self.out.service_us += us;
+        self.out.max_service_us = self.out.max_service_us.max(us);
+        self.out.burst = self.out.burst.max(self.irqs[0] + self.irqs[1] - pulses);
         Ok(irq)
     }
     fn present(&mut self, video: Option<&mut Capture>, a: HostAction) {
@@ -819,6 +836,24 @@ impl Display {
     fn report_display(&self) {
         let o = &self.out;
         let hz = 1_000_000_000 / self.period.as_nanos();
+        eprintln!(
+            "VMApple | TSS57 pacing ticks={} wakes={} wake_only={} late={} max_late_us={} service_us={} max_service_us={} burst={}",
+            o.ticks,
+            o.wakeups,
+            o.wake_only,
+            o.late,
+            o.max_late_us,
+            o.service_us,
+            o.max_service_us,
+            o.burst
+        );
+        eprintln!(
+            "VMApple | tss57_pulses gfx={} surface={} paints={} period_us={}",
+            self.irqs[0],
+            self.irqs[1],
+            self.scans,
+            self.period.as_micros()
+        );
         eprintln!(
             "VMApple | PVG pacing hz={hz} ticks={} doorbells={} fault_reads={} firmware={} early={} product={}",
             o.ticks, o.doorbells, o.fault_reads, o.firmware, o.early, o.product

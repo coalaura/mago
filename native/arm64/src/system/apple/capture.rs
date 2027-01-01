@@ -1,6 +1,7 @@
 //! iBoot owns the installed-boot memory layout. Find the framebuffer through
 //! the boot args at kernel handoff or the first return to userspace.
 
+mod preview;
 use super::Board;
 use crate::system::mmu::{Access, Mmu};
 use anyhow::Result;
@@ -110,10 +111,10 @@ impl Video {
 
 // The window owns at most one queued RGB snapshot. It never references guest
 // RAM. Closing an interactive window requests a supervised shutdown.
-type Preview = std::sync::mpsc::SyncSender<(Video, Vec<u8>)>;
+type Preview = std::sync::mpsc::SyncSender<(Video, Vec<u8>, u64)>;
 
 fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::Result<Preview> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<(Video, Vec<u8>)>(1);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<(Video, Vec<u8>, u64)>(1);
     std::thread::Builder::new()
         .name("boot-video".into())
         .spawn(move || {
@@ -121,15 +122,19 @@ fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::
             use std::sync::mpsc::RecvTimeoutError;
             let run = || -> Result<()> {
                 let (mut width, mut height) = (video.width, video.height);
-                let scale = (1024.0 / width as f64).min(768.0 / height as f64).min(1.0);
+                let (cw, ch) = preview::fit(width, height);
+                // Win32 keeps the last submitted pointer for subsequent WM_PAINT.
+                // Keep its allocation alive until another frame is submitted.
+                let mut pixels = vec![0u32; width * height];
+                let mut audit = preview::Audit::default();
                 let mut window = Window::new(
                     if input.is_some() {
                         "mago | ARM64 | Experimental guest input"
                     } else {
                         "mago | ARM64 | Boot framebuffer (view only)"
                     },
-                    ((width as f64 * scale) as usize).max(1),
-                    ((height as f64 * scale) as usize).max(1),
+                    cw,
+                    ch,
                     WindowOptions {
                         resize: true,
                         scale_mode: ScaleMode::AspectRatioStretch,
@@ -138,12 +143,17 @@ fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::
                 )?;
                 window.set_target_fps(30);
                 eprintln!("VMApple | boot framebuffer window opened {width}x{height}");
-                let mut pixels = vec![0u32; width * height];
                 while window.is_open() {
                     match receiver.recv_timeout(Duration::from_millis(32)) {
-                        Ok((current, rgb)) => {
+                        Ok((current, rgb, seq)) => {
+                            let changed = (width, height) != (current.width, current.height);
                             (width, height) = (current.width, current.height);
-                            pixels.resize(width * height, 0);
+                            let _previous = if changed {
+                                preview::resize(&window, width, height);
+                                Some(std::mem::replace(&mut pixels, vec![0u32; width * height]))
+                            } else {
+                                None
+                            };
                             anyhow::ensure!(
                                 rgb.len() == pixels.len() * 3,
                                 "boot video dimensions changed"
@@ -152,6 +162,7 @@ fn preview(video: Video, input: Option<super::input::PreviewInput>) -> std::io::
                                 *pixel = u32::from_be_bytes([0, color[0], color[1], color[2]]);
                             }
                             window.update_with_buffer(&pixels, width, height)?;
+                            audit.delivered(&window, (width, height), seq, changed, &rgb, &pixels);
                         }
                         Err(RecvTimeoutError::Timeout) => window.update(),
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -180,6 +191,8 @@ pub(super) struct Capture {
     pub input: Option<super::input::PreviewInput>,
     preview: Option<Preview>,
     next_preview: Instant,
+    offered: u64,
+    dropped: u64,
     dir: PathBuf,
     attempt: usize,
     video: Option<Video>,
@@ -221,6 +234,8 @@ impl Capture {
             input: None,
             preview: None,
             next_preview: Instant::now(),
+            offered: 0,
+            dropped: 0,
             next: Instant::now(),
             last: Vec::new(),
             count: 0,
@@ -569,11 +584,21 @@ impl Capture {
                 if save {
                     self.record(video, rgb.clone(), final_frame);
                 }
-                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
-                    sender.try_send((video, rgb))
-                {
-                    self.watch = false;
-                    self.preview = None;
+                self.offered += 1;
+                match sender.try_send((video, rgb, self.offered)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => self.dropped += 1,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        self.watch = false;
+                        self.preview = None;
+                        eprintln!("VMApple | tss57_preview_disconnected seq={}", self.offered);
+                    }
+                }
+                if self.offered.is_multiple_of(128) || self.offered <= 3 {
+                    eprintln!(
+                        "VMApple | tss57_queue offered={} full={}",
+                        self.offered, self.dropped
+                    );
                 }
                 return;
             }

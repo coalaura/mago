@@ -338,6 +338,10 @@ impl Devices {
         self.net_report();
     }
 
+    pub(super) fn has_scanout(&self) -> bool {
+        self.platform.pvg.as_ref().is_some_and(|p| p.scans != 0)
+    }
+
     pub(super) fn net_report(&self) {
         if let Some(bus) = &self.platform.bus {
             bus.report_net();

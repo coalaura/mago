@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss56-reims-pvg-fail.log" {
+	if name != "tss57-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -423,6 +423,60 @@ func TestRecoverySocketAndSecurityReport(t *testing.T) {
 	b.diagnostics.report(&out)
 
 	if strings.Contains(out.String(), "TSS56") || strings.Contains(out.String(), "stage=") {
+		t.Fatal(out.String())
+	}
+}
+
+func TestScheduleAndKeychainReport(t *testing.T) {
+	var (
+		b   bootEvidence
+		out strings.Builder
+	)
+
+	rows := []string{
+		"TSS57 schedule post=1 ms=1900 user=3000 window=2900 network=0 helpers=10 switches=6 exec=0",
+		"TSS57 timers post=1 physical=4 virtual=3 phys_ack=4 virt_ack=3 phys_eoi=4 virt_eoi=3 irqs=12",
+		"TSS57 interrupt post=1 gfx_ack=4 gfx_eoi=4 surface_ack=1 surface_eoi=1 other_ack=0 other_eoi=0 untracked=0",
+		"TSS57 keychain checks=1 lists=0 create_requests=0 missing_status=0 accepts=0 closes=0 waits=1 shell_waits=1",
+		"TSS57 logger entries=1 exits=0 pending=1",
+		"TSS57 pacing ticks=10 wakes=20 wake_only=14 late=0 max_late_us=30 service_us=120 max_service_us=90 burst=2",
+		"TSS57 preview submitted=17 checked=2 mismatch=0 visible=2 dark=0 width=1024 height=576",
+	}
+
+	for _, row := range rows {
+		b.observe([]byte("VMApple | " + row + " PRIVATE"))
+	}
+
+	b.observe([]byte("VMApple | TSS57 schedule post=0 ms=PRIVATE"))
+	b.observe([]byte("VMApple | tss57_helper seq=1 action=PRIVATE"))
+	b.diagnostics.report(&out)
+
+	for _, row := range rows {
+		if !strings.Contains(out.String(), row+"\n") || strings.Contains(out.String(), "PRIVATE") {
+			t.Fatal(row, out.String())
+		}
+	}
+
+	check := func(row, stage string) {
+		t.Helper()
+		b.observe([]byte("VMApple | " + row))
+		out.Reset()
+		b.checkpoints(&out)
+
+		if !strings.Contains(out.String(), "stage="+stage+" ") || !strings.Contains(out.String(), "network_execution=false helper_execution=true") {
+			t.Fatal(out.String())
+		}
+	}
+
+	check("TSS56 socket connects=1 byte_reads=1 pending=1 received=0 eof=0 accepts=0 writes=0 oldest_ms=30000", "script_wait_and_logger_pending")
+	check("TSS57 logger entries=1 exits=1 pending=0", "script_wait_observed")
+	check("TSS56 socket connects=1 byte_reads=1 pending=0 received=0 eof=1 accepts=0 writes=0 oldest_ms=0", "socket_eof_observed")
+	b.observe([]byte("VMApple | boot attempt=2"))
+	out.Reset()
+	b.checkpoints(&out)
+	b.diagnostics.report(&out)
+
+	if strings.Contains(out.String(), "TSS57") || strings.Contains(out.String(), "after PVG") || strings.Contains(out.String(), "keychain stage") {
 		t.Fatal(out.String())
 	}
 }

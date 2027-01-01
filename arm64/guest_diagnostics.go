@@ -9,6 +9,13 @@ import (
 )
 
 const (
+	schedule57Format        = "TSS57 schedule post=%d ms=%d user=%d window=%d network=%d helpers=%d switches=%d exec=%d"
+	timers57Format          = "TSS57 timers post=%d physical=%d virtual=%d phys_ack=%d virt_ack=%d phys_eoi=%d virt_eoi=%d irqs=%d"
+	interrupt57Format       = "TSS57 interrupt post=%d gfx_ack=%d gfx_eoi=%d surface_ack=%d surface_eoi=%d other_ack=%d other_eoi=%d untracked=%d"
+	keychain57Format        = "TSS57 keychain checks=%d lists=%d create_requests=%d missing_status=%d accepts=%d closes=%d waits=%d shell_waits=%d"
+	logger57Format          = "TSS57 logger entries=%d exits=%d pending=%d"
+	pacing57Format          = "TSS57 pacing ticks=%d wakes=%d wake_only=%d late=%d max_late_us=%d service_us=%d max_service_us=%d burst=%d"
+	preview57Format         = "TSS57 preview submitted=%d checked=%d mismatch=%d visible=%d dark=%d width=%d height=%d"
 	socket56Format          = "TSS56 socket connects=%d byte_reads=%d pending=%d received=%d eof=%d accepts=%d writes=%d oldest_ms=%d"
 	security56Format        = "TSS56 security entries=%d exits=%d nonzero=%d calls=%d daemon_calls=%d errors=%d pending=%d"
 	interface56Format       = "TSS56 interface media=%d unsupported=%d en_media=%d en_unsupported=%d en_flags=%d en_up=%d en_active=%d"
@@ -46,6 +53,7 @@ const (
 // Snapshot counters from one disk boot. Accept only known fields. In
 // particular, never forward filenames, process arguments or socket data.
 type guestDiagnostics struct {
+	schedule57, keychain57, logger57                     [8]uint64
 	socket56, security56                                 [8]uint64
 	nic, rings, ipc, sessions                            [8]uint64
 	online, boundary, retained                           bool
@@ -55,7 +63,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [32]string
+	snapshots                                           [39]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -162,6 +170,35 @@ func (b *bootEvidence) checkpoints(w io.Writer) {
 		}
 
 		fmt.Fprintf(w, "VMApple | VirtIO network stage=%s (sampled)\n", stage)
+	}
+
+	if d.snapshots[32] != "" && d.schedule57[0] == 1 {
+		// EL0 instruction counts measure observed execution, not run queue state.
+		fmt.Fprintf(w, "VMApple | after PVG user_execution=%t window_execution=%t network_execution=%t helper_execution=%t exec_requests=%d\n",
+			d.schedule57[2] > 0, d.schedule57[3] > 0, d.schedule57[4] > 0, d.schedule57[5] > 0, d.schedule57[7])
+	}
+
+	if d.snapshots[35] != "" {
+		stage := "no_validation_observed"
+
+		switch {
+		case d.socket56[2] > 0 && d.keychain57[6] > 0 && d.logger57[2] > 0:
+			stage = "script_wait_and_logger_pending"
+		case d.socket56[2] > 0 && d.keychain57[6] > 0:
+			stage = "script_wait_observed"
+		case d.socket56[2] > 0:
+			stage = "socket_pending"
+		case d.socket56[4] > 0:
+			stage = "socket_eof_observed"
+		case d.keychain57[1] > 0:
+			stage = "list_requested"
+		case d.keychain57[2] > 0:
+			stage = "creation_requested"
+		case d.keychain57[0] > 0:
+			stage = "validation_requested"
+		}
+
+		fmt.Fprintf(w, "VMApple | system keychain stage=%s (observed calls only)\n", stage)
 	}
 
 	if d.snapshots[27] != "" {
@@ -292,6 +329,29 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS57 schedule ")):
+		counters, ok := d.numeric(line, 32, schedule57Format, 8)
+		if ok {
+			d.schedule57 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS57 timers ")):
+		d.numeric(line, 33, timers57Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS57 interrupt ")):
+		d.numeric(line, 34, interrupt57Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS57 keychain ")):
+		counters, ok := d.numeric(line, 35, keychain57Format, 8)
+		if ok {
+			d.keychain57 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS57 logger ")):
+		counters, ok := d.numeric(line, 36, logger57Format, 3)
+		if ok {
+			d.logger57 = counters
+		}
+	case bytes.HasPrefix(line, []byte("TSS57 pacing ")):
+		d.numeric(line, 37, pacing57Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS57 preview ")):
+		d.numeric(line, 38, preview57Format, 7)
 	case bytes.HasPrefix(line, []byte("TSS56 socket ")):
 		counters, ok := d.numeric(line, 27, socket56Format, 8)
 		if ok {
