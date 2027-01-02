@@ -706,9 +706,10 @@ impl Vp {
         mut poll: impl FnMut(),
     ) -> Result<()> {
         let result = self.execute(ram, io, &mut poll);
+        let guest_ticks = self.ticks();
         if let Some(trace) = &mut self.userspace_trace {
             if let Target::Xnu(dev) = &self.boot.target {
-                trace.schedule.display(dev.display_totals());
+                trace.schedule.display(dev.display_totals(), guest_ticks);
             }
             trace.schedule.report(self.instructions, true);
             trace.finish(&self.frame, self.pstate);
@@ -918,11 +919,12 @@ impl Vp {
                     );
                 }
 
+                let guest_ticks = self.ticks();
                 if let Some(trace) = &mut self.userspace_trace {
                     trace.schedule.report(self.instructions, false);
                     trace.progress(&self.frame);
                     if let Target::Xnu(dev) = &self.boot.target {
-                        trace.schedule.display(dev.display_totals());
+                        trace.schedule.display(dev.display_totals(), guest_ticks);
                         dev.net_report();
                     }
                 }

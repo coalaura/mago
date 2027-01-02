@@ -66,6 +66,7 @@ const KNOWN_IMAGES: &[&str] = &[
     "OSInstaller",
     "restored_external",
     "recoveryosd",
+    "recoveryos_lockout_service",
     "recoveryos_agent",
     "mobileactivationd",
     "activationfired",
@@ -739,6 +740,7 @@ impl UserspaceTrace {
 
     pub fn progress(&self, frame: &Frame) {
         if !self.roots.is_empty() {
+            self.startup.milestones();
             self.session.report(false);
             eprintln!(
                 "VMApple | EL0 tracked_spaces={} seen={} last_space={} startup_hint={} SVC80={} DIT_imm_writes={} SB={} exit_requests={} abort_requests={} inet_socket_requests={} connect_requests={} inet_connects={} unix_connects={} connect_ok={} connect_errors={} spawn_requests={} nonzero_exit_requests={}",
@@ -766,6 +768,7 @@ impl UserspaceTrace {
     pub fn finish(&self, frame: &Frame, pstate: u64) {
         self.progress(frame);
         self.startup.finish();
+        self.startup.milestones();
         self.session.report(true);
         eprintln!(
             "VMApple | provisioning calls activation443={} errors={} policy443={} errors={}",

@@ -461,6 +461,17 @@ impl Fifo {
     }
 }
 
+// Independent of poll/VBL timing. Zero preserves full-rate host capture.
+fn presentation_hz(value: &str) -> Result<u32> {
+    let hz = if value.is_empty() {
+        0
+    } else {
+        value.parse::<u32>()?
+    };
+    ensure!(hz <= 120, "MAGO_PVG_PRESENT_HZ must be 0..120");
+    Ok(hz)
+}
+
 fn refresh_period(hz: u32) -> Result<Duration> {
     let hz = if hz == 0 { 60 } else { hz };
     ensure!((5..=120).contains(&hz), "PVG refresh rate out of range");
@@ -496,6 +507,7 @@ struct Output {
 
 pub(super) struct Display {
     out: Output,
+    present_hz: u32,
     period: Duration,
     next_report: Instant,
     fifo: Fifo,
@@ -522,6 +534,8 @@ impl Display {
         if std::env::var_os("MAGO_ARM64_CAPTURE").is_some_and(|p| !p.is_empty()) {
             capture_trace::enable();
         }
+        let present_hz =
+            presentation_hz(&std::env::var("MAGO_PVG_PRESENT_HZ").unwrap_or_default())?;
         let hz = std::env::var("MAGO_ARM64_PVG_HZ").unwrap_or_default();
         let period = refresh_period(if hz.is_empty() { 0 } else { hz.parse()? })?;
         let mem = Box::new(Memory {
@@ -569,7 +583,8 @@ impl Display {
             "PVG device creation failed"
         );
         eprintln!("VMApple | PVG Reims ABI={abi_version} backend=Vulkan guest_page_shift=14");
-        Ok(Self {
+        let display = Self {
+            present_hz,
             period,
             next_report: Instant::now() + Duration::from_secs(30),
             out: Output::default(),
@@ -583,7 +598,12 @@ impl Display {
             irqs: [0; 2],
             failed: 0,
             drains: 0,
-        })
+        };
+        ensure!(
+            pvg::mago_budget(display.id, present_hz),
+            "PVG presentation setup failed"
+        );
+        Ok(display)
     }
     fn invalidate(&mut self, cache: &mut Cache) -> Result<()> {
         ensure!(
@@ -891,6 +911,11 @@ impl Display {
             o.height
         );
         if let Some(d) = pvg::mago_display(self.id) {
+            let [deferred, replaced, flushed, fallback, pending] = d.budget;
+            eprintln!(
+                "VMApple | TSS62 budget hz={} deferred={deferred} replaced={replaced} flushed={flushed} fallback={fallback} pending={pending} epochs={} painted={}",
+                self.present_hz, d.epochs, self.scans
+            );
             eprintln!(
                 "VMApple | PVG state online={} channels={} mappings={} epochs={} boundary={} retained={} unpainted={} held={}",
                 d.online,
@@ -1036,6 +1061,16 @@ pub fn check_pvg() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn presentation_budget_is_opt_in() {
+        for (value, expected) in [("", 0), ("0", 0), ("5", 5), ("120", 120)] {
+            assert_eq!(presentation_hz(value).unwrap(), expected);
+        }
+        for value in ["121", "-1", "bad"] {
+            assert!(presentation_hz(value).is_err());
+        }
+    }
+
     #[test]
     fn bounded_display_polling() {
         assert_eq!(refresh_period(0).unwrap(), refresh_period(60).unwrap());

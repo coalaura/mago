@@ -33,6 +33,21 @@ pub(super) fn monitor(name: &str) -> bool {
         )
 }
 
+fn agent_file(path: &[u8]) -> &'static str {
+    if let Some(label) = file_class(path) {
+        return label;
+    }
+    match path.rsplit(|&x| x == b'/').next().unwrap_or_default() {
+        b"Language Chooser" | b"LanguageChooser" => "chooser",
+        b"recoveryos_lockout_service" => "lockout",
+        b"fsck_apfs" | b"mount_apfs" | b"apfs.util" => "apfs",
+        _ if path.starts_with(b"/Volumes/") => "volume",
+        _ if path.starts_with(b"/dev/disk") || path.starts_with(b"/dev/rdisk") => "disk",
+        _ if path.ends_with(b".plist") => "plist",
+        _ => "other",
+    }
+}
+
 fn file_class(path: &[u8]) -> Option<&'static str> {
     Some(match path {
         b"/Library/Keychains/System.keychain" => "system_keychain",
@@ -145,6 +160,14 @@ impl Session {
         live: &Mmu,
         f: &Frame,
     ) -> Option<&'static str> {
+        if c.op == "open" && c.space.startup_hint() == "recoveryos_agent" {
+            let at = usize::from(matches!(c.selector, 463 | 464));
+            return Some(
+                cstring(ram, &diagnostic_mmu(live), f.x[at])
+                    .as_deref()
+                    .map_or("unreadable", agent_file),
+            );
+        }
         if c.op == "open" && c.space.startup_hint() == "syslogd" {
             let at = matches!(c.selector, 463 | 464);
             let addr = f.x[usize::from(at)];

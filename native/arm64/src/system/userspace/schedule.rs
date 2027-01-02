@@ -57,8 +57,51 @@ struct Phase {
     eoi: Lines,
 }
 
+// First observed EL0 destination following one or more acknowledgments.
+// Coalesced acknowledgments and time in the kernel are counted separately.
+// A return to a task cannot tell us which thread was runnable at the IRQ.
+#[derive(Default)]
+struct Delivery {
+    pending: Option<Instant>,
+    coalesced: u64,
+    window: u64,
+    recovery: u64,
+    other: u64,
+    peak_us: u128,
+    previous_user: Option<u64>,
+    between: u64,
+    samples: u64,
+}
+impl Delivery {
+    fn ack(&mut self, user: u64) {
+        if self.pending.is_some() {
+            self.coalesced += 1;
+        } else {
+            self.pending = Some(Instant::now());
+        }
+        if let Some(last) = self.previous_user.replace(user) {
+            self.between += user.saturating_sub(last);
+            self.samples += 1;
+        }
+    }
+    fn resume(&mut self, name: &str) {
+        if let Some(t) = self.pending.take() {
+            self.peak_us = self.peak_us.max(t.elapsed().as_micros());
+            match name {
+                "WindowServer" => self.window += 1,
+                "syslogd" | "configd" | "recoveryos_agent" | "recoveryosd" | "Language Chooser"
+                | "LanguageChooser" => self.recovery += 1,
+                _ => self.other += 1,
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::system) struct Scheduler {
+    gfx: Delivery,
+    timer_delivery: Delivery,
+    prior_clock: Option<[u64; 5]>,
     kernel_switches: u64,
     timer_events: u64,
     late_1ms: u64,
@@ -101,6 +144,10 @@ impl Scheduler {
             return;
         }
         let i = self.scanout as usize;
+        if self.gfx.pending.is_some() || self.timer_delivery.pending.is_some() {
+            self.gfx.resume(s.startup_hint());
+            self.timer_delivery.resume(s.startup_hint());
+        }
         let phase = &mut self.phase[i];
         if phase.previous != 0 && phase.previous != s.id {
             phase.switches += 1;
@@ -181,6 +228,13 @@ impl Scheduler {
         {
             self.ack_peak_us = self.ack_peak_us.max(t.elapsed().as_micros() as u64);
         }
+        if self.scanout {
+            match id {
+                49 => self.gfx.ack(self.phase[1].user),
+                27 => self.timer_delivery.ack(self.phase[1].user),
+                _ => {}
+            }
+        }
         self.phase[self.scanout as usize].ack.count(id);
     }
     pub(in crate::system) fn eoi(&mut self, id: u32) {
@@ -211,7 +265,7 @@ impl Scheduler {
     // Align the deltas with the five-second EL0 samples. Count equality
     // only where the preview already compared every byte. Never infer
     // duplication from the number of draws, or suppress guest interrupts.
-    pub(in crate::system) fn display(&mut self, totals: [u64; 4]) {
+    pub(in crate::system) fn display(&mut self, totals: [u64; 4], guest_ticks: u64) {
         if !self.scanout {
             return;
         }
@@ -219,6 +273,14 @@ impl Scheduler {
         let ack = self.phase[1].ack;
         let draws = pvg::runtime::capture_trace::progress()[1];
         let now = Instant::now();
+        let clock = [
+            guest_ticks,
+            self.phase[1].user,
+            self.timer_events,
+            self.late_1ms,
+            self.kernel_switches,
+        ];
+        let prior = self.prior_clock.replace(clock);
         let current = [
             painted,
             compared,
@@ -239,6 +301,16 @@ impl Scheduler {
                 draws,
             ] = std::array::from_fn(|i| current[i].saturating_sub(previous[i]));
             let ms = now.duration_since(then).as_millis();
+            if let Some(last) = prior
+                && ms != 0
+            {
+                let [ticks, user, deadlines, late, switches] =
+                    std::array::from_fn(|i| clock[i].saturating_sub(last[i]));
+                let guest_us = ticks / (crate::system::HZ / 1_000_000);
+                eprintln!(
+                    "VMApple | TSS62 clock host_ms={ms} guest_us={guest_us} service_us={service_us} user={user} gfx_irq={gfx_irq} deadlines={deadlines} late={late} switches={switches}"
+                );
+            }
             if ms != 0 {
                 eprintln!(
                     "VMApple | TSS61 display ms={ms} painted={painted} compared={compared} identical={identical} service_us={service_us} gfx_irq={gfx_irq} surface_irq={surface_irq} draws={draws}"
@@ -260,6 +332,19 @@ impl Scheduler {
             self.peak_late_us,
             self.ack_peak_us
         );
+        if self.scanout {
+            let graphics = &self.gfx;
+            let timer = &self.timer_delivery;
+            let mean = graphics.between.checked_div(graphics.samples).unwrap_or(0);
+            eprintln!(
+                "VMApple | TSS62 delivery gfx_ws={} gfx_focus={} gfx_other={} gfx_batch={} gfx_peak_us={} user_per_gfx={mean}",
+                graphics.window, graphics.recovery, graphics.other, graphics.coalesced, graphics.peak_us
+            );
+            eprintln!(
+                "VMApple | TSS62 timer timer_ws={} timer_focus={} timer_other={} timer_batch={} timer_peak_us={}",
+                timer.window, timer.recovery, timer.other, timer.coalesced, timer.peak_us
+            );
+        }
         let (mut window, mut network, mut chain) = (0u64, 0u64, 0u64);
         let mut focus = [0u64; 2];
         for (&id, task) in &self.processes {
@@ -374,6 +459,28 @@ mod tests {
         t.scanout(1);
         t.deadline(27, 24);
         assert_eq!((t.timer_events, t.peak_late_us, t.late_1ms), (1, 1, 0));
+    }
+
+    #[test]
+    fn irq_batches_have_one_next_user_destination() {
+        let mut d = Delivery::default();
+        d.ack(100);
+        d.ack(100);
+        d.resume("WindowServer");
+        d.resume("configd");
+        d.ack(140);
+        d.resume("recoveryos_agent");
+        assert_eq!(
+            (
+                d.coalesced,
+                d.window,
+                d.recovery,
+                d.other,
+                d.between,
+                d.samples
+            ),
+            (1, 1, 1, 0, 40, 2)
+        );
     }
 
     #[test]

@@ -36,6 +36,14 @@ pub(super) struct Pressure {
     write_at: Option<Instant>,
     lost_sends: u64,
     agent_entries: u64,
+    agent_headers: u64,
+    agent_local: u64,
+    agent_unreadable: u64,
+    agent_eof: u64,
+    agent_opens: u64,
+    agent_open_errors: u64,
+    chooser_roundtrips: u64,
+    window_requests: BTreeMap<u64, u64>,
     agent_calls: u64,
     agent_returns: u64,
     agent_mach: u64,
@@ -125,7 +133,12 @@ pub(super) fn log_send(c: &Call) -> bool {
 }
 
 impl Pressure {
+    pub(super) fn retire_thread(&mut self, key: Key) {
+        self.gaps.remove(&key);
+    }
+
     pub(super) fn forget(&mut self, seq: u64) {
+        self.window_requests.remove(&seq);
         self.stages.remove(&seq);
         let before = self.in_kernel.len();
         self.in_kernel.retain(|_, (_, s, _)| *s != seq);
@@ -158,6 +171,11 @@ impl Session {
         p.in_kernel.retain(|_, (id, _, _)| *id != space);
         p.gaps.retain(|(id, _), _| *id != space);
         p.servers.retain(|(id, _), _| *id != space);
+        p.window_requests.retain(|seq, _| {
+            self.pending
+                .values()
+                .any(|c| c.seq == *seq && c.space.id != space)
+        });
         p.stages.retain(|seq, _| {
             self.pending
                 .values()
@@ -233,7 +251,12 @@ impl Session {
             // The receive can already be waiting when the chooser sends.
             c.probe.watch_window = true;
         }
-        if recv != 0 && matches!(image, "securityd" | "security" | "syslogd") {
+        if recv != 0
+            && (matches!(
+                image,
+                "securityd" | "security" | "syslogd" | "recoveryos_agent"
+            ) || progress::chooser(image))
+        {
             c.probe.buffer = receive_buffer(f, ram, m);
         }
         if log_send(c) {
@@ -391,6 +414,71 @@ impl Session {
                 self.now
             );
         }
+        if image == "recoveryos_agent"
+            && c.op == "read"
+            && c.length == 1
+            && error == 0
+            && rc == 0
+            && self.endpoint_name(c.endpoint) == "systemkeychaincheck.socket"
+        {
+            self.pressure.agent_eof += 1;
+            eprintln!(
+                "VMApple | tss62_agent_eof seq={} thread={} ms={} at={}",
+                c.seq,
+                c.thread,
+                c.age_ms(),
+                self.now
+            );
+        }
+        if image == "recoveryos_agent" && c.op == "open" {
+            let p = &mut self.pressure;
+            p.agent_opens += 1;
+            p.agent_open_errors += u64::from(error != 0);
+            if p.agent_opens <= 128
+                || c.file_class != Some("other")
+                || c.age_ms() >= 1000
+                || sampled(p.agent_opens)
+            {
+                eprintln!(
+                    "VMApple | tss62_open seq={} thread={} class={} error={error} ms={} at={}",
+                    c.seq,
+                    c.thread,
+                    c.file_class.unwrap_or("unknown"),
+                    c.age_ms(),
+                    self.now
+                );
+            }
+        }
+        if image == "recoveryos_agent" || progress::chooser(image) {
+            let p = &mut self.pressure;
+            let server = p.window_requests.remove(&c.seq);
+            if c.mach.1 != 0 && error == 0 {
+                if let Some((id, _, local)) = header(c.probe.buffer, ram, m) {
+                    let matched = local == c.mach.1 && c.mach.0 != 0;
+                    if image == "recoveryos_agent" {
+                        p.agent_headers += 1;
+                        p.agent_local += u64::from(matched);
+                    } else if server.is_some() && matched {
+                        p.chooser_roundtrips += 1;
+                    }
+                    // Mach names are task-local. A checked receive can be a
+                    // notification rather than an RPC reply, even for XPC.
+                    if server.is_some() || c.mach.0 != 0 || c.age_ms() >= 1000 {
+                        eprintln!(
+                            "VMApple | tss62_receive seq={} thread={} image={image} request={} received={id} local_match={matched} ws_candidate={} ms={} at={}",
+                            c.seq,
+                            c.thread,
+                            c.mach.2,
+                            server.unwrap_or(0),
+                            c.age_ms(),
+                            self.now
+                        );
+                    }
+                } else if image == "recoveryos_agent" {
+                    p.agent_unreadable += 1;
+                }
+            }
+        }
         if image == "recoveryos_agent" {
             let p = &mut self.pressure;
             p.agent_returns += 1;
@@ -414,6 +502,19 @@ impl Session {
             && let Some((id, _, _)) = header(c.probe.buffer, ram, m)
             && id != 0
         {
+            if id != 118 && self.pressure.window_requests.len() < LIMIT {
+                let mut overlaps = self
+                    .pending
+                    .values()
+                    .filter(|q| q.mach.0 != 0 && q.mach.2 == id);
+                if let Some(q) = overlaps.next()
+                    && overlaps.next().is_none()
+                    && (progress::chooser(q.space.startup_hint())
+                        || q.space.startup_hint() == "recoveryos_agent")
+                {
+                    self.pressure.window_requests.insert(q.seq, c.seq);
+                }
+            }
             self.progress.window(id, c.seq, &self.pending, self.now);
             let mut candidates = self.pending.values().filter(|q| {
                 q.space.startup_hint() == "recoveryos_agent" && q.mach.0 != 0 && q.mach.2 == id
@@ -556,6 +657,16 @@ impl Session {
             age(p.receive_at),
             u8::from(p.write_at.is_some()),
             age(p.write_at)
+        );
+        eprintln!(
+            "VMApple | TSS62 ipc headers={} local_matches={} unreadable={} agent_eof={} opens={} open_errors={} chooser_roundtrips={}",
+            p.agent_headers,
+            p.agent_local,
+            p.agent_unreadable,
+            p.agent_eof,
+            p.agent_opens,
+            p.agent_open_errors,
+            p.chooser_roundtrips
         );
         eprintln!(
             "VMApple | TSS59 agent entries={} calls={} returns={} errors={} mach={} ws_candidates={} logs={} exits={}",
@@ -922,6 +1033,50 @@ mod tests {
             end(&mut t, d, f, &r, 0);
             assert_eq!(t.pressure.eof, count);
         }
+    }
+
+    #[test]
+    fn agent_uses_kernel_identity_for_tls_change_and_retires_terminations() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let m = Mmu::default();
+        let mut t = Session::default();
+        let s = task(5, "recoveryos_agent");
+        let mut f = mach(500, 12, 56);
+        f.tpidr_el1 = 888;
+        f.tpidrro_el0 = 32;
+        t.progress.entry(s, &f, 0);
+        t.resume_irq(s, &f);
+        t.call(s, &f, &r, &m, -47);
+        let prior = t.pending[&(5, 32)].thread;
+        assert!(prior > LIMIT);
+        msg(&r, 600, 56, 0);
+        f.tpidrro_el0 = 64;
+        f.pc += 4;
+        f.x[0] = 0;
+        t.returned(s, &f, &r, &m);
+        assert!(t.pending.is_empty() && t.live_calls.is_empty());
+        assert_eq!((t.pressure.agent_headers, t.pressure.agent_local), (1, 1));
+        f.x[0] = 4;
+        t.call(s, &f, &r, &m, 368);
+        f.tpidrro_el0 = 65;
+        t.call(s, &f, &r, &m, 361);
+        assert!(t.pending.is_empty() && t.live_calls.is_empty());
+        t.resume_irq(s, &f);
+        t.call(s, &f, &r, &m, 75);
+        assert_ne!(t.pending[&(5, 65)].thread, prior);
+        t.report(true);
+    }
+
+    #[test]
+    fn agent_mismatched_header_is_not_a_local_reply() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let s = task(7, "recoveryos_agent");
+        let mut t = Session::default();
+        let f = mach(80, 81, 82);
+        t.call(s, &f, &r, &Mmu::default(), -47);
+        msg(&r, 180, 83, 0);
+        end(&mut t, s, f, &r, 0);
+        assert_eq!((t.pressure.agent_headers, t.pressure.agent_local), (1, 0));
     }
 
     #[test]

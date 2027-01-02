@@ -73,7 +73,7 @@ func reimsLogName(workerSHA string) string {
 		return "tss49-reims-pvg-fail.log"
 	}
 
-	return "tss61-reims-pvg-fail.log"
+	return "tss62-reims-pvg-fail.log"
 }
 
 func verifiedWorker(supervisor, expected string) (string, error) {

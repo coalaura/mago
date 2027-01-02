@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss61-reims-pvg-fail.log" {
+	if name != "tss62-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -533,6 +533,16 @@ func TestRecoveryProbeReport(t *testing.T) {
 	)
 
 	rows := []string{
+		"TSS62 budget hz=1 deferred=1 replaced=1 flushed=1 fallback=1 pending=1 epochs=1 painted=1",
+		"TSS62 clock host_ms=1 guest_us=1 service_us=1 user=1 gfx_irq=1 deadlines=1 late=1 switches=1",
+		"TSS62 delivery gfx_ws=1 gfx_focus=1 gfx_other=1 gfx_batch=1 gfx_peak_us=1 user_per_gfx=1",
+		"TSS62 timer timer_ws=1 timer_focus=1 timer_other=1 timer_batch=1 timer_peak_us=1",
+		"TSS62 interface config_en=1 set_flags=1 set_up=1 set_addr=1 errors=1 slow=1",
+		"TSS62 ipc headers=1 local_matches=1 unreadable=1 agent_eof=1 opens=1 open_errors=1 chooser_roundtrips=1",
+		"TSS62 chooser first_candidate=1 later_draws=1 later_presents=1",
+		"TSS62 waits terminated=1 parked=1 tls_changes=1 event_slow=1 other_slow=1 unmatched=1",
+		"TSS62 agent calls=1 main=1 returns=1 slow=1 pending=1 max_pending_ms=1",
+		"TSS62 launch attempts=1 returns=1 failures=1 children=1 chooser_requests=1 apfs_entries=1 lockout_entries=1",
 		"TSS61 receiver threads=1 rearmed=1 pending=1 gap_ms=1 max_rearm_ms=1",
 		"TSS61 writer threads=1 fd_events=1 unknown_writes=1 pending_ms=1",
 		"TSS61 waits slow=1 undispatched=1 oldest_ms=1 since_dispatch_ms=1 unmatched=1",
@@ -553,6 +563,8 @@ func TestRecoveryProbeReport(t *testing.T) {
 		b.observe([]byte("VMApple | " + row + " PRIVATE"))
 	}
 
+	b.observe([]byte("VMApple | TSS62 budget hz=99 deferred=PRIVATE"))
+	b.observe([]byte("VMApple | tss62_receive image=PRIVATE"))
 	b.observe([]byte("VMApple | TSS61 receiver threads=99 rearmed=PRIVATE"))
 	b.observe([]byte("VMApple | tss61_fd fd=5 backing=PRIVATE"))
 	b.observe([]byte("VMApple | TSS60 chooser entries=99 main_calls=PRIVATE"))
@@ -575,8 +587,12 @@ func TestRecoveryProbeReport(t *testing.T) {
 	b.checkpoints(&out)
 	b.diagnostics.report(&out)
 
-	if strings.Contains(out.String(), "TSS61") || strings.Contains(out.String(), "TSS60") || strings.Contains(out.String(), "TSS59") || strings.Contains(out.String(), "agent entered=") {
-		t.Fatal(out.String())
+	privateMarkers := []string{"TSS62", "TSS61", "TSS60", "TSS59", "agent entered="}
+
+	for _, private := range privateMarkers {
+		if strings.Contains(out.String(), private) {
+			t.Fatal(out.String())
+		}
 	}
 }
 

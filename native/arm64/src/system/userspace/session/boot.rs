@@ -39,6 +39,12 @@ pub(super) struct Boot {
     en_errors: u64,
     en_flags: u64,
     active: u64,
+    en_set: u64,
+    en_set_up: u64,
+    en_addr: u64,
+    en_failed: u64,
+    config_en: u64,
+    en_slow: u64,
     en_up: u64,
     net_events: u64,
     socket_events: u64,
@@ -737,6 +743,10 @@ impl Session {
             t.sec_errors
         );
         eprintln!(
+            "VMApple | TSS62 interface config_en={} set_flags={} set_up={} set_addr={} errors={} slow={}",
+            t.config_en, t.en_set, t.en_set_up, t.en_addr, t.en_failed, t.en_slow
+        );
+        eprintln!(
             "VMApple | TSS56 interface media={} unsupported={} en_media={} en_unsupported={} en_flags={} en_up={} en_active={}",
             t.media, t.media_errors, t.en_media, t.en_errors, t.en_flags, t.en_up, t.active
         );
@@ -821,6 +831,14 @@ impl Session {
         let t = &mut self.boot;
         t.media += u64::from(media);
         t.media_errors += u64::from(media && error == 102);
+        if en {
+            t.config_en += u64::from(c.space.startup_hint() == "configd");
+            t.en_set += u64::from(command == 0x80206910);
+            t.en_set_up += u64::from(command == 0x80206910 && flags >= 0 && flags & 1 != 0);
+            t.en_addr += u64::from(matches!(command, 0x8040691a | 0x8020690c) && error == 0);
+            t.en_failed += u64::from(error != 0);
+            t.en_slow += u64::from(c.age_ms() >= 1000);
+        }
         t.en_media += u64::from(en && media);
         t.en_errors += u64::from(en && media && error == 102);
         t.en_flags += u64::from(en && command == 0xc0206911 && flags >= 0);

@@ -9,6 +9,16 @@ import (
 )
 
 const (
+	budget62Format          = "TSS62 budget hz=%d deferred=%d replaced=%d flushed=%d fallback=%d pending=%d epochs=%d painted=%d"
+	clock62Format           = "TSS62 clock host_ms=%d guest_us=%d service_us=%d user=%d gfx_irq=%d deadlines=%d late=%d switches=%d"
+	delivery62Format        = "TSS62 delivery gfx_ws=%d gfx_focus=%d gfx_other=%d gfx_batch=%d gfx_peak_us=%d user_per_gfx=%d"
+	timer62Format           = "TSS62 timer timer_ws=%d timer_focus=%d timer_other=%d timer_batch=%d timer_peak_us=%d"
+	interface62Format       = "TSS62 interface config_en=%d set_flags=%d set_up=%d set_addr=%d errors=%d slow=%d"
+	ipc62Format             = "TSS62 ipc headers=%d local_matches=%d unreadable=%d agent_eof=%d opens=%d open_errors=%d chooser_roundtrips=%d"
+	chooser62Format         = "TSS62 chooser first_candidate=%d later_draws=%d later_presents=%d"
+	waits62Format           = "TSS62 waits terminated=%d parked=%d tls_changes=%d event_slow=%d other_slow=%d unmatched=%d"
+	agent62Format           = "TSS62 agent calls=%d main=%d returns=%d slow=%d pending=%d max_pending_ms=%d"
+	launch62Format          = "TSS62 launch attempts=%d returns=%d failures=%d children=%d chooser_requests=%d apfs_entries=%d lockout_entries=%d"
 	receiver61Format        = "TSS61 receiver threads=%d rearmed=%d pending=%d gap_ms=%d max_rearm_ms=%d"
 	writer61Format          = "TSS61 writer threads=%d fd_events=%d unknown_writes=%d pending_ms=%d"
 	waits61Format           = "TSS61 waits slow=%d undispatched=%d oldest_ms=%d since_dispatch_ms=%d unmatched=%d"
@@ -86,7 +96,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [60]string
+	snapshots                                           [70]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -376,6 +386,26 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS62 budget ")):
+		d.numeric(line, 60, budget62Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS62 clock ")):
+		d.numeric(line, 61, clock62Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS62 delivery ")):
+		d.numeric(line, 62, delivery62Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS62 timer ")):
+		d.numeric(line, 63, timer62Format, 5)
+	case bytes.HasPrefix(line, []byte("TSS62 interface ")):
+		d.numeric(line, 64, interface62Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS62 ipc ")):
+		d.numeric(line, 65, ipc62Format, 7)
+	case bytes.HasPrefix(line, []byte("TSS62 chooser ")):
+		d.numeric(line, 66, chooser62Format, 3)
+	case bytes.HasPrefix(line, []byte("TSS62 waits ")):
+		d.numeric(line, 67, waits62Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS62 agent ")):
+		d.numeric(line, 68, agent62Format, 6)
+	case bytes.HasPrefix(line, []byte("TSS62 launch ")):
+		d.numeric(line, 69, launch62Format, 7)
 	case bytes.HasPrefix(line, []byte("TSS61 receiver ")):
 		d.numeric(line, 55, receiver61Format, 5)
 	case bytes.HasPrefix(line, []byte("TSS61 writer ")):

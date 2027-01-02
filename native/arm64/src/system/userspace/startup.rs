@@ -141,6 +141,13 @@ pub(super) struct Startup {
     now: u64,
     seq: u64,
     lines: u64,
+    agent_launches: u64,
+    agent_results: u64,
+    agent_failures: u64,
+    agent_children: u64,
+    chooser_requests: u64,
+    lockout_entries: u64,
+    apfs_entries: u64,
     ws_requested: u64,
     ws_setexec: u64,
     ws_errors: u64,
@@ -187,6 +194,15 @@ impl Startup {
         } else {
             Some(true)
         };
+        if space.startup_hint() == "recoveryos_agent" {
+            self.agent_launches += 1;
+            self.chooser_requests +=
+                u64::from(matches!(name, "Language Chooser" | "LanguageChooser"));
+            eprintln!(
+                "VMApple | tss62_agent_launch seq={} space={} target={name} spawn={spawn} at={}",
+                self.seq, space.id, self.now
+            );
+        }
         if name == "WindowServer" {
             self.ws_requested += 1;
             if self.window_requests.len() < LIMIT {
@@ -280,6 +296,20 @@ impl Startup {
 
     pub(super) fn entry(&mut self, s: AddressSpace) {
         let name = s.startup_hint();
+        if matches!(
+            name,
+            "apfs.util" | "mount_apfs" | "fsck_apfs" | "recoveryos_lockout_service"
+        ) {
+            if name == "recoveryos_lockout_service" {
+                self.lockout_entries += 1;
+            } else {
+                self.apfs_entries += 1;
+            }
+            eprintln!(
+                "VMApple | tss62_dependency space={} image={name} at={}",
+                s.id, self.now
+            );
+        }
         if recovery(name) {
             self.recovery_entries += 1;
         }
@@ -365,6 +395,15 @@ impl Startup {
                         }
                     }
                 }
+            }
+            if s.startup_hint() == "recoveryos_agent" {
+                self.agent_results += 1;
+                self.agent_failures += u64::from(err != 0);
+                self.agent_children += u64::from(child != 0);
+                eprintln!(
+                    "VMApple | tss62_agent_result seq={} space={} target={} child={child} error={err} at={}",
+                    a.seq, s.id, a.target, self.now
+                );
             }
             if err != 0 {
                 self.ws_errors += u64::from(a.target == "WindowServer");
@@ -482,6 +521,19 @@ impl Startup {
                 self.now
             );
         }
+    }
+
+    pub(super) fn milestones(&self) {
+        eprintln!(
+            "VMApple | TSS62 launch attempts={} returns={} failures={} children={} chooser_requests={} apfs_entries={} lockout_entries={}",
+            self.agent_launches,
+            self.agent_results,
+            self.agent_failures,
+            self.agent_children,
+            self.chooser_requests,
+            self.apfs_entries,
+            self.lockout_entries
+        );
     }
 
     pub(super) fn finish(&self) {

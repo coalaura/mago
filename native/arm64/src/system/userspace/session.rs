@@ -85,6 +85,9 @@ pub(super) struct Session {
     jobs: BTreeMap<u64, usize>,
     images: BTreeMap<u64, usize>,
     threads: BTreeMap<Key, usize>,
+    // A focused kernel thread can change its userspace TLS during a call.
+    // Index only live calls and never reuse a prior thread's observation.
+    live_calls: BTreeMap<u64, Key>,
     pending: BTreeMap<Key, Call>,
     fds: BTreeMap<(u64, i32), Descriptor>,
     now: u64,
@@ -329,6 +332,8 @@ impl Session {
             && !seq.is_power_of_two()
             && !check::helper(target)
             && !matches!(target, "securityd" | "recoveryosd")
+            && s.startup_hint() != "recoveryos_agent"
+            && !progress::chooser(target)
         {
             return;
         }
@@ -377,6 +382,7 @@ impl Session {
         self.jobs.remove(&s.id);
         self.images.remove(&s.id);
         self.fds.retain(|(id, _), _| *id != s.id);
+        self.live_calls.retain(|_, key| key.0 != s.id);
         self.pending.retain(|(id, _), _| *id != s.id);
     }
 
@@ -436,6 +442,15 @@ impl Session {
         self.token(path)
     }
 
+    fn supersede(&mut self, key: Key) {
+        if let Some(missed) = self.pending.remove(&key) {
+            self.live_calls.remove(&missed.observation.token());
+            self.progress.missed(&missed);
+            self.pressure.forget(missed.seq);
+            self.lost += 1;
+        }
+    }
+
     pub(super) fn call(
         &mut self,
         s: AddressSpace,
@@ -469,12 +484,25 @@ impl Session {
         let key = (s.id, f.tpidrro_el0);
         // Another SVC on this thread invalidates a missed return, including
         // signal delivery and restarted syscalls. Do not invent a wait.
-        if !self.pending.is_empty()
-            && let Some(missed) = self.pending.remove(&key)
-        {
-            self.progress.missed(&missed);
-            self.pressure.forget(missed.seq);
-            self.lost += 1;
+        if !self.pending.is_empty() {
+            if progress::focused(name)
+                && f.tpidr_el1 != 0
+                && let Some(old) = self.live_calls.remove(&f.tpidr_el1)
+                && old != key
+            {
+                self.progress.stale_tls();
+                self.supersede(old);
+            }
+            self.supersede(key);
+        }
+        // bsdthread_terminate normally never returns. Count the request,
+        // retire its ordinal and let any later execution get a new identity.
+        if n == 361 {
+            if progress::focused(name) {
+                self.progress.terminate(s, f.tpidr_el1);
+                self.pressure.retire_thread(key);
+            }
+            return;
         }
         // Platform fast traps do not participate in this IPC chain.
         if n == i32::MIN {
@@ -612,6 +640,7 @@ impl Session {
             self.mach <= 8 || self.mach.is_power_of_two()
         };
         let arg = match op {
+            "other" if n == 368 => f.x[0] as u32 as u64,
             "wait4" => f.x[1],
             "socketpair" => f.x[3],
             "socket" => f.x[0] as u32 as u64,
@@ -663,6 +692,9 @@ impl Session {
             }
             c.log("begin", self.now);
         }
+        if c.observation.token() != 0 {
+            self.live_calls.insert(c.observation.token(), key);
+        }
         self.pending.insert(key, c);
     }
 
@@ -689,7 +721,16 @@ impl Session {
         if self.pending.is_empty() {
             return;
         }
-        let key = (s.id, f.tpidrro_el0);
+        let tls_key = (s.id, f.tpidrro_el0);
+        let key = if progress::focused(s.startup_hint()) && f.tpidr_el1 != 0 {
+            self.live_calls
+                .get(&f.tpidr_el1)
+                .copied()
+                .filter(|k| k.0 == s.id)
+                .unwrap_or(tls_key)
+        } else {
+            tls_key
+        };
         let Some(c) = self.pending.get(&key) else {
             return;
         };
@@ -697,6 +738,10 @@ impl Session {
             return;
         }
         let c = self.pending.remove(&key).unwrap();
+        self.live_calls.remove(&c.observation.token());
+        if key != tls_key {
+            self.progress.stale_tls();
+        }
         let rc = f.x[0] as i32;
         let error = if c.op == "mach_msg2" {
             rc as u32

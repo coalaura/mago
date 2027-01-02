@@ -15,7 +15,12 @@ pub(super) fn focused(image: &str) -> bool {
     chooser(image)
         || matches!(
             image,
-            "syslogd" | "security" | "configd" | "systemkeychain" | "recoveryosd"
+            "syslogd"
+                | "security"
+                | "configd"
+                | "systemkeychain"
+                | "recoveryosd"
+                | "recoveryos_agent"
         )
 }
 
@@ -80,6 +85,14 @@ pub(super) struct Progress {
     missed_calls: u64,
     reacquired: u64,
     peak_rearm_ms: u128,
+    agent_events: u64,
+    agent_main: u64,
+    agent_returns: u64,
+    agent_slow: u64,
+    terminations: u64,
+    parks: u64,
+    tls_changes: u64,
+    first_window: Option<(u64, u64, u64)>,
     unknown_writes: u64,
 }
 
@@ -89,6 +102,14 @@ fn graphics() -> [u64; 8] {
 
 impl Progress {
     pub(super) fn entry(&mut self, s: AddressSpace, f: &Frame, now: u64) {
+        if s.startup_hint() == "recoveryos_agent" && self.main.len() < MAX_FOCUS {
+            self.main.insert(s.id, f.tpidr_el1);
+            eprintln!(
+                "VMApple | tss62_agent_entry space={} token_known={} at={now}",
+                s.id,
+                f.tpidr_el1 != 0
+            );
+        }
         if chooser(s.startup_hint()) {
             self.entries += 1;
             if self.main.len() < MAX_FOCUS {
@@ -105,6 +126,23 @@ impl Progress {
 
     pub(super) fn watching(&self) -> bool {
         !self.main.is_empty()
+    }
+
+    pub(super) fn terminate(&mut self, s: AddressSpace, token: u64) {
+        self.terminations += 1;
+        if token == 0 {
+            return;
+        }
+        if self.threads.get(&token).is_some_and(|t| t.space == s.id) {
+            self.threads.remove(&token);
+        }
+        if self.main.get(&s.id) == Some(&token) {
+            self.main.remove(&s.id);
+        }
+    }
+
+    pub(super) fn stale_tls(&mut self) {
+        self.tls_changes += 1;
     }
 
     pub(super) fn retire(&mut self, space: u64) {
@@ -225,6 +263,18 @@ impl Progress {
             } else {
                 return;
             }
+        } else if image == "recoveryos_agent" {
+            self.agent_main += u64::from(main);
+            (
+                if main {
+                    "agent_main"
+                } else if token != 0 {
+                    "agent_worker"
+                } else {
+                    "agent_unknown"
+                },
+                &mut self.agent_events,
+            )
         } else if chooser(image) {
             self.main_calls += u64::from(main);
             if main && log {
@@ -263,6 +313,10 @@ impl Progress {
             t.last_return = c.seq;
         }
         match c.observation.kind {
+            "agent_main" | "agent_worker" | "agent_unknown" => {
+                self.agent_returns += 1;
+                self.agent_slow += u64::from(c.age_ms() >= 1000);
+            }
             "receive" => self.rx_returns += 1,
             "write" => self.write_returns += 1,
             "main_log" => self.log_returns += 1,
@@ -316,6 +370,10 @@ impl Progress {
         if !chooser(q.space.startup_hint()) || matches.next().is_some() {
             return;
         }
+        if self.first_window.is_none() {
+            let [_, draws, presents, ..] = graphics();
+            self.first_window = Some((q.seq, draws, presents));
+        }
         self.candidates += 1;
         if sample(self.candidates) || self.candidates <= 128 {
             let [maps, draws, presents, mid, ..] = graphics();
@@ -327,7 +385,15 @@ impl Progress {
     }
 
     pub(super) fn report(&self, pending: &BTreeMap<Key, Call>, now: u64, finish: bool) {
-        self.report_workers(pending, finish);
+        let [_, draws, presents, ..] = graphics();
+        let (seq, more_draws, more_presents) =
+            self.first_window.map_or((0, 0, 0), |(seq, d, p)| {
+                (seq, draws.saturating_sub(d), presents.saturating_sub(p))
+            });
+        eprintln!(
+            "VMApple | TSS62 chooser first_candidate={seq} later_draws={more_draws} later_presents={more_presents}"
+        );
+        self.report_workers(pending, finish, now);
         let mut logs = 0;
         let mut writes = 0;
         let mut receives = 0;
@@ -389,6 +455,9 @@ impl Progress {
 }
 
 impl Observation {
+    pub(super) fn token(&self) -> u64 {
+        self.token
+    }
     pub(super) fn matches(&self, frame: &Frame) -> bool {
         self.token == 0 || self.token == frame.tpidr_el1
     }
@@ -396,14 +465,30 @@ impl Observation {
 
 // These are observed syscall boundaries. Even a very long interval with
 // zero redispatches cannot establish the kernel's run-queue state.
+// XNU workqueue_syscalls.h. Only the return operations park a worker.
+fn parked(c: &Call) -> bool {
+    c.selector == 368 && matches!(c.arg, 0x004 | 0x040 | 0x100)
+}
+
+fn event_wait(c: &Call) -> bool {
+    parked(c)
+        || c.selector == 410
+        || (c.selector == -47 && c.mach.0 == 0 && c.mach.1 != 0)
+        || matches!(c.op, "kevent" | "kevent_id" | "select" | "poll")
+}
+
 fn wait_kind(c: &Call) -> &'static str {
     match c.selector {
         -47 if c.mach.2 == 118 && c.probe.send_only => "send118",
         -47 if c.mach.1 != 0 => "mach_receive",
+        75 => "madvise",
+        202 => "sysctl",
+        410 => "signal",
         301 => "mutex",
         305 => "condition",
         306 | 307 => "rwlock",
         334 => "semaphore",
+        368 if parked(c) => "worker_return",
         368 => "workqueue",
         515 | 544 => "ulock",
         _ => c.op,
@@ -417,6 +502,10 @@ fn descriptor_label(label: &'static str) -> &'static str {
 impl Progress {
     pub(super) fn missed(&mut self, c: &Call) {
         if focused(c.space.startup_hint()) {
+            if parked(c) {
+                self.parks += 1;
+                return;
+            }
             self.missed_calls += 1;
             if sample(self.missed_calls) || c.age_ms() >= 1000 {
                 eprintln!(
@@ -463,7 +552,8 @@ impl Progress {
         t.next_seq = 0;
     }
 
-    fn report_workers(&self, pending: &BTreeMap<Key, Call>, finish: bool) {
+    fn report_workers(&self, pending: &BTreeMap<Key, Call>, finish: bool, now: u64) {
+        let (mut events, mut other, mut agent_pending, mut agent_max) = (0u64, 0u64, 0u64, 0u128);
         let mut receivers = 0;
         let mut writers = 0;
         let mut not_rearmed = 0;
@@ -506,6 +596,14 @@ impl Progress {
         }
         for c in pending.values().filter(|c| focused(c.space.startup_hint())) {
             let age = c.age_ms();
+            let agent = c.space.startup_hint() == "recoveryos_agent";
+            if agent {
+                agent_pending += 1;
+                agent_max = agent_max.max(age);
+                if finish || age >= 1000 {
+                    self.detail(c, "pending", now, 0, 0);
+                }
+            }
             if c.observation.kind == "write" {
                 longest_write = longest_write.max(age);
             }
@@ -527,6 +625,11 @@ impl Progress {
                 .filter(|_| switches > 0)
                 .map_or(0, |v| v.elapsed().as_millis());
             if age >= 1000 {
+                if event_wait(c) {
+                    events += 1;
+                } else {
+                    other += 1;
+                }
                 calls += 1;
                 oldest = oldest.max(age);
                 undispatched += u64::from(t.is_some() && switches == 0);
@@ -556,6 +659,14 @@ impl Progress {
                 );
             }
         }
+        eprintln!(
+            "VMApple | TSS62 waits terminated={} parked={} tls_changes={} event_slow={events} other_slow={other} unmatched={}",
+            self.terminations, self.parks, self.tls_changes, self.missed_calls
+        );
+        eprintln!(
+            "VMApple | TSS62 agent calls={} main={} returns={} slow={} pending={agent_pending} max_pending_ms={agent_max}",
+            self.agent_events, self.agent_main, self.agent_returns, self.agent_slow
+        );
         eprintln!(
             "VMApple | TSS61 receiver threads={receivers} rearmed={} pending={not_rearmed} gap_ms={gap} max_rearm_ms={}",
             self.reacquired, self.peak_rearm_ms
