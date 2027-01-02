@@ -45,6 +45,28 @@ fn file_class(path: &[u8]) -> Option<&'static str> {
     })
 }
 
+// Record a fixed path category at open, never the path or its contents.
+// These are names supplied to open, not resolved vnodes.
+fn log_backing(path: &[u8]) -> &'static str {
+    let path = if path.starts_with(b"/private/") {
+        &path[b"/private".len()..]
+    } else {
+        path
+    };
+    match path {
+        b"/var/log/asl/StoreData" => "asl_store_data",
+        b"/var/log/system.log" => "system_log",
+        b"/dev/console" => "console",
+        b"/dev/null" => "null",
+        _ if path.starts_with(b"/var/log/asl/") => "asl",
+        _ if path.starts_with(b"/var/log/") => "log",
+        _ if path.starts_with(b"/var/run/") => "run",
+        _ if path.starts_with(b"/dev/") => "device",
+        _ if path.starts_with(b"/") => "other",
+        _ => "relative",
+    }
+}
+
 fn severity(raw: i32) -> &'static str {
     match raw {
         -25294 => "no_such_keychain",
@@ -123,6 +145,15 @@ impl Session {
         live: &Mmu,
         f: &Frame,
     ) -> Option<&'static str> {
+        if c.op == "open" && c.space.startup_hint() == "syslogd" {
+            let at = matches!(c.selector, 463 | 464);
+            let addr = f.x[usize::from(at)];
+            return Some(
+                cstring(ram, &diagnostic_mmu(live), addr)
+                    .as_deref()
+                    .map_or("unreadable", log_backing),
+            );
+        }
         if !matches!(
             c.space.startup_hint(),
             "security"

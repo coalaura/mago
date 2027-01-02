@@ -80,7 +80,7 @@ func TestVerifiedWorker(t *testing.T) {
 
 func TestReimsLogName(t *testing.T) {
 	name := reimsLogName("")
-	if name != "tss60-reims-pvg-fail.log" {
+	if name != "tss61-reims-pvg-fail.log" {
 		t.Fatal(name)
 	}
 
@@ -533,6 +533,11 @@ func TestRecoveryProbeReport(t *testing.T) {
 	)
 
 	rows := []string{
+		"TSS61 receiver threads=1 rearmed=1 pending=1 gap_ms=1 max_rearm_ms=1",
+		"TSS61 writer threads=1 fd_events=1 unknown_writes=1 pending_ms=1",
+		"TSS61 waits slow=1 undispatched=1 oldest_ms=1 since_dispatch_ms=1 unmatched=1",
+		"TSS61 chain children=1 lists=1 list_ok=1 list_failed=1 waits=1 security118=1 oldest_ms=1 socket_ms=1",
+		"TSS61 display ms=1 painted=1 compared=1 identical=1 service_us=1 gfx_irq=1 surface_irq=1 draws=1",
 		"TSS60 renderer maps=1 draws=1 presents=1 pipe20_ok=1 pipe20_failed=1 mrt_fetch_ok=1 mrt_fetch_failed=1",
 		"TSS60 chooser entries=1 main_calls=1 log118=1 log_returns=1 log_pending=1 waits=1 wait_returns=1 ws_candidates=1",
 		"TSS60 syslog rx=1 rx_returns=1 rx_pending=1 writes=1 write_returns=1 write_pending=1",
@@ -548,6 +553,8 @@ func TestRecoveryProbeReport(t *testing.T) {
 		b.observe([]byte("VMApple | " + row + " PRIVATE"))
 	}
 
+	b.observe([]byte("VMApple | TSS61 receiver threads=99 rearmed=PRIVATE"))
+	b.observe([]byte("VMApple | tss61_fd fd=5 backing=PRIVATE"))
 	b.observe([]byte("VMApple | TSS60 chooser entries=99 main_calls=PRIVATE"))
 	b.observe([]byte("VMApple | TSS59 agent entries=99 calls=PRIVATE"))
 	b.diagnostics.report(&out)
@@ -568,7 +575,7 @@ func TestRecoveryProbeReport(t *testing.T) {
 	b.checkpoints(&out)
 	b.diagnostics.report(&out)
 
-	if strings.Contains(out.String(), "TSS60") || strings.Contains(out.String(), "TSS59") || strings.Contains(out.String(), "agent entered=") {
+	if strings.Contains(out.String(), "TSS61") || strings.Contains(out.String(), "TSS60") || strings.Contains(out.String(), "TSS59") || strings.Contains(out.String(), "agent entered=") {
 		t.Fatal(out.String())
 	}
 }

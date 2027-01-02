@@ -12,6 +12,9 @@ type Key = (u64, u64);
 #[derive(Clone, Copy, Default)]
 struct Descriptor {
     object: u64,
+    // Trace-local origin, never an address or kernel object ID. Dup keeps both.
+    origin: u64,
+    backing: &'static str,
     kind: &'static str,
     endpoint: usize,
 }
@@ -469,6 +472,7 @@ impl Session {
         if !self.pending.is_empty()
             && let Some(missed) = self.pending.remove(&key)
         {
+            self.progress.missed(&missed);
             self.pressure.forget(missed.seq);
             self.lost += 1;
         }
@@ -476,11 +480,16 @@ impl Session {
         if n == i32::MIN {
             return;
         }
+        let descendant = self.chain_root(s).is_some();
         let op = if matches!(n, 92 | 406) && matches!(f.x[1] as i32, 0 | 67) {
             "dup"
         } else if let Some(op) = operation(n) {
             op
-        } else if check::monitor(name) || progress::chooser(name) || name == "recoveryos_agent" {
+        } else if descendant
+            || check::monitor(name)
+            || progress::chooser(name)
+            || name == "recoveryos_agent"
+        {
             // Preserve a blocked selector without its argument registers.
             "other"
         } else {
@@ -490,8 +499,11 @@ impl Session {
         // Observe send-only 118 across all tasks, even without an image
         // label. Never resolve a service from a cross-task port number.
         let candidate = n == -47 && f.x[1] & 3 == 1 && f.x[3] as u32 != 0 && (f.x[4] >> 32) == 118;
-        let target =
-            candidate || boot::focus_image(name) || check::monitor(name) || progress::chooser(name);
+        let target = descendant
+            || candidate
+            || boot::focus_image(name)
+            || check::monitor(name)
+            || progress::chooser(name);
         let tracked = matches!(
             op,
             "read"
@@ -661,6 +673,9 @@ impl Session {
         if desc.object == 0 {
             self.objects += 1;
             desc.object = self.objects;
+            if desc.origin == 0 {
+                desc.origin = self.seq;
+            }
         }
         if self.fds.len() < LIMIT || self.fds.contains_key(&(id, fd)) {
             self.fds.insert((id, fd), desc);
@@ -714,7 +729,16 @@ impl Session {
                 "socketpair" => "socketpair",
                 _ => "unknown",
             };
-            let mut fresh = Descriptor { kind, ..d };
+            let mut fresh = Descriptor {
+                kind,
+                origin: c.seq,
+                backing: if c.op == "open" {
+                    c.file_class.unwrap_or("unclassified")
+                } else {
+                    kind
+                },
+                ..d
+            };
             match c.op {
                 "connect" | "bind" => {
                     // A close and reuse in another thread invalidates the association.
@@ -748,6 +772,7 @@ impl Session {
                 "makefd" => {
                     out_fd = rc;
                     fresh.kind = "import";
+                    fresh.backing = "import";
                 }
                 "accept" => {
                     out_fd = rc;
@@ -792,7 +817,13 @@ impl Session {
                     self.install(s.id, second, fresh);
                 }
                 object = fresh.object;
+                if s.startup_hint() == "syslogd" {
+                    self.progress.descriptor(&c, out_fd, second, fresh);
+                }
             }
+        }
+        if c.op == "close" && error == 0 && s.startup_hint() == "syslogd" {
+            self.progress.descriptor(&c, c.fd, -1, c.desc);
         }
         self.progress.returned(&c, self.now, rc, error);
         self.end_probe(&c, ram, live, rc, error);

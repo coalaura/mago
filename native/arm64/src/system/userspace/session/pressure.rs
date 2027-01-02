@@ -7,7 +7,7 @@ use std::{cell::Cell, time::Instant};
 #[derive(Default, Clone, Copy)]
 pub(super) struct Probe {
     buffer: Option<(u64, u32)>,
-    send_only: bool,
+    pub(super) send_only: bool,
     kernel: u64,
     watch_window: bool,
     send_timeout: Option<u32>,
@@ -120,7 +120,7 @@ fn header(buf: Option<(u64, u32)>, ram: &GuestMemory, live: &Mmu) -> Option<(u32
         .then(|| (word(&b, 20), word(&b, 8), word(&b, 12)))
 }
 
-fn log_send(c: &Call) -> bool {
+pub(super) fn log_send(c: &Call) -> bool {
     c.probe.send_only && c.mach.2 == 118 && c.mach.0 != 0
 }
 
@@ -318,6 +318,7 @@ impl Session {
         let mut hint = None;
         match image {
             "syslogd" if id == 118 => {
+                self.progress.received(c);
                 p.received += 1;
                 p.receive_at = Some(Instant::now());
                 if !sampled(p.received) {
@@ -910,6 +911,7 @@ mod tests {
                 object: 42,
                 kind: "unix",
                 endpoint: 7,
+                ..Default::default()
             },
         );
         for count in [0, 1] {

@@ -231,7 +231,7 @@ def build(platform, arm64_only=False):
         report_licenses(summary, platform, selection, env)
 
 
-def package(platform, release_tag):
+def package(platform, release_tag, arm64_only=False):
     compiler = "x86_64-w64-mingw32-gcc" if platform == "windows" else "gcc"
     env = dict(os.environ, GOOS=platform, GOARCH="amd64", CGO_ENABLED="1", CC=compiler)
 
@@ -244,7 +244,18 @@ def package(platform, release_tag):
 
     suffix = ".exe" if platform == "windows" else ""
     name = f"mago-{platform}-amd64{suffix}"
+    # Retain the native symbol map from the very same external link. Go's
+    # stripped Windows binary alone cannot resolve a fault inside Rust.
+    link_map = None
+    if platform == "windows" and arm64_only:
+        (ROOT / "dist").mkdir(exist_ok=True)
+        link_map = Path("dist") / Path(name).with_suffix(".map")
+        (ROOT / link_map).unlink(missing_ok=True)
+        flags += f" -extldflags=-Wl,-Map,{link_map}"
+
     command("go", "build", "-buildvcs=false", "-mod=readonly", "-trimpath", "-tags=openvmm", f"-ldflags={flags}", "-o", ROOT / "dist" / name, ".", env=env)
+    if link_map and not (ROOT / link_map).stat().st_size:
+        raise RuntimeError("empty Windows linker map")
 
 
 if __name__ == "__main__":
@@ -261,4 +272,4 @@ if __name__ == "__main__":
     command(sys.executable, "tools/pack.py", "--check" if bundle.exists() else "--download")
     prepare()
     build(args.platform, args.arm64_only)
-    package(args.platform, args.release_tag)
+    package(args.platform, args.release_tag, args.arm64_only)

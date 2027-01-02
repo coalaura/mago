@@ -7,6 +7,15 @@ use std::time::Instant;
 pub(super) struct Boot {
     listeners: BTreeMap<usize, (u64, i32)>,
     parents: BTreeMap<u32, (u64, u32, u64)>,
+    // PID -> systemkeychain address-space ID. Carry membership through
+    // fork, shell intermediaries and exec, even without an image label.
+    family: BTreeMap<u32, u64>,
+    descendants: u64,
+    spawns: BTreeSet<u64>,
+    list_requests: u64,
+    list_pids: BTreeMap<u32, u64>,
+    list_ok: u64,
+    list_failed: u64,
     focus: usize,
     connects: u64,
     accepts: u64,
@@ -294,6 +303,20 @@ impl Session {
             action = script;
         }
         self.check_launch(seq, target, action);
+        if target == "security" && action == "list-keychains" {
+            self.boot.list_requests += 1;
+            // Exec preserves the PID. For spawn, associate only after a
+            // successful parent return names the child and matching sequence.
+            if f.x[16] as i32 == SYS_POSIX_SPAWN {
+                if self.boot.spawns.len() < LIMIT {
+                    self.boot.spawns.insert(seq);
+                }
+            } else if let Some(pid) = s.pid
+                && self.boot.list_pids.len() < LIMIT
+            {
+                self.boot.list_pids.insert(pid, seq);
+            }
+        }
         let label = self.job_label(job);
         eprintln!(
             "VMApple | tss56_launch seq={seq} space={} caller_pid={} job={job} service={label} system_image={binary} action={action} at={}",
@@ -307,6 +330,27 @@ impl Session {
     pub(in super::super) fn parent(&mut self, s: AddressSpace, pid: u32, seq: u64) {
         if !(1..=99999).contains(&pid) {
             return;
+        }
+        let root = self.chain_root(s);
+        // A new child must never inherit an old occupant's ancestry.
+        self.boot.family.remove(&pid);
+        self.boot.list_pids.remove(&pid);
+        if self.boot.spawns.remove(&seq) && self.boot.list_pids.len() < LIMIT {
+            self.boot.list_pids.insert(pid, seq);
+        }
+        if let Some(root) = root
+            && self.boot.family.len() < LIMIT
+        {
+            self.boot.family.insert(pid, root);
+            self.boot.descendants += 1;
+            if sampled(self.boot.descendants, 128) {
+                eprintln!(
+                    "VMApple | tss61_child root={root} parent={} parent_space={} child={pid} spawn={seq} at={}",
+                    s.pid.unwrap_or(0),
+                    s.id,
+                    self.now
+                );
+            }
         }
         if self.boot.parents.len() < LIMIT || self.boot.parents.contains_key(&pid) {
             self.boot
@@ -346,7 +390,28 @@ impl Session {
         let started = self.boot.security_start.remove(&s.id);
         if let Some(code) = status {
             if let Some(pid) = s.pid {
+                let root = self.chain_root(s);
+                self.boot.family.remove(&pid);
                 self.boot.parents.remove(&pid);
+                let list = self
+                    .boot
+                    .list_pids
+                    .remove(&pid)
+                    .filter(|_| s.startup_hint() == "security");
+                if list.is_some() {
+                    self.boot.list_ok += u64::from(code == 0);
+                    self.boot.list_failed += u64::from(code != 0);
+                }
+                if root.is_some() || list.is_some() {
+                    eprintln!(
+                        "VMApple | tss61_child_exit root={} pid={pid} space={} image={} list_seq={} code={code} at={}",
+                        root.unwrap_or(0),
+                        s.id,
+                        s.startup_hint(),
+                        list.unwrap_or(0),
+                        self.now
+                    );
+                }
             }
             if s.startup_hint() == "security" {
                 self.boot.sec_exits += 1;
@@ -486,6 +551,8 @@ impl Session {
                         fd,
                         Descriptor {
                             kind: "import",
+                            backing: "import",
+                            origin: c.seq,
                             ..Default::default()
                         },
                     )
@@ -605,6 +672,7 @@ impl Session {
 
     pub(super) fn report_boot(&self, finish: bool) {
         self.report_check();
+        self.report_chain(finish);
         let t = &self.boot;
         let mut pending = 0;
         let mut cli = 0;
@@ -774,6 +842,63 @@ impl Session {
     }
 }
 
+impl Session {
+    pub(super) fn chain_root(&self, s: AddressSpace) -> Option<u64> {
+        s.pid
+            .and_then(|pid| self.boot.family.get(&pid).copied())
+            .or_else(|| (s.startup_hint() == "systemkeychain").then_some(s.id))
+    }
+
+    fn report_chain(&self, finish: bool) {
+        let mut waits = 0;
+        let mut sends = 0;
+        let mut oldest = 0;
+        let mut read_ms = 0;
+        for c in self.pending.values() {
+            let age = c.age_ms();
+            let root = self.chain_root(c.space);
+            let image = c.space.startup_hint();
+            let socket = image == "recoveryosd"
+                && c.op == "read"
+                && c.length == 1
+                && self.endpoint_name(c.endpoint) == "systemkeychaincheck.socket";
+            if !socket && root.is_none() && image != "security" {
+                continue;
+            }
+            if socket {
+                read_ms = read_ms.max(age);
+            }
+            waits += u64::from(root.is_some() && c.op == "wait4");
+            if image == "security" && pressure::log_send(c) {
+                sends += 1;
+                oldest = oldest.max(age);
+            }
+            if finish || age >= 1000 {
+                let pid = c.space.pid.unwrap_or(0);
+                let parent = self.boot.parents.get(&pid).map_or(0, |p| p.1);
+                let target = if c.op == "wait4" { c.meta[0] as i32 } else { 0 };
+                let list = self.boot.list_pids.get(&pid).copied().unwrap_or(0);
+                eprintln!(
+                    "VMApple | tss61_chain root={} parent={parent} pid={pid} space={} image={image} list_seq={list} seq={} op={} selector={} target={target} object={} msg={} ms={age} at={}",
+                    root.unwrap_or(0),
+                    c.space.id,
+                    c.seq,
+                    c.op,
+                    c.selector,
+                    c.desc.object,
+                    c.mach.2,
+                    self.now
+                );
+            }
+        }
+        let b = &self.boot;
+        eprintln!(
+            "VMApple | TSS61 chain children={} lists={} list_ok={} list_failed={} waits={waits} security118={sends} oldest_ms={oldest} socket_ms={read_ms}",
+            b.descendants, b.list_requests, b.list_ok, b.list_failed
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,6 +1048,59 @@ mod tests {
         );
         assert!(!t.boot.parents.contains_key(&161));
         assert!(!t.boot.security_start.contains_key(&161));
+    }
+
+    #[test]
+    fn log_backing_follows_successful_dup_and_is_cleared_on_reuse() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let mut t = Session::default();
+        let s = space(141, "syslogd");
+        r.write_at(128, b"/private/var/log/asl/StoreData\0")
+            .unwrap();
+        call(&mut t, &r, s, 398, [BASE + 128, 0, 0], 5);
+        let store = t.fds[&(141, 5)];
+        assert_eq!(store.backing, "asl_store_data");
+        assert_ne!(store.origin, 0);
+        call(&mut t, &r, s, 41, [5, 0, 0], 9);
+        call(&mut t, &r, s, 6, [5, 0, 0], -9);
+        assert_eq!(t.fds[&(141, 5)].object, store.object);
+        call(&mut t, &r, s, 6, [5, 0, 0], 0);
+        assert!(!t.fds.contains_key(&(141, 5)));
+        r.write_at(128, b"/Users/test/private-file\0").unwrap();
+        call(&mut t, &r, s, 464, [3, BASE + 128, 0], 5);
+        assert_eq!(t.fds[&(141, 5)].backing, "other");
+        assert_ne!(t.fds[&(141, 5)].object, store.object);
+        assert_eq!(t.fds[&(141, 9)].origin, store.origin);
+        assert_eq!(t.fds[&(141, 9)].backing, "asl_store_data");
+    }
+
+    #[test]
+    fn helper_chain_survives_exec_but_not_pid_reuse() {
+        let r = GuestMemory::allocate(PAGE as usize);
+        let mut t = Session::default();
+        t.parent(space(121, "systemkeychain"), 122, 170);
+        t.parent(space(122, "bash"), 160, 0);
+        t.parent(space(160, "unknown"), 161, 0);
+        let mut child = space(161, "unknown");
+        assert_eq!(t.chain_root(child), Some(121));
+        let mut f = Frame::default();
+        f.x[1] = BASE;
+        r.write_at(8, &(BASE + 128).to_le_bytes()).unwrap();
+        r.write_at(128, b"list-keychains\0").unwrap();
+        t.launch_event(child, &f, &r, &Mmu::default(), "security", None, 0, 219);
+        t.retire(child, "image_changed");
+        child.id = 282;
+        child.startup_image = Some("security");
+        assert_eq!(t.chain_root(child), Some(121));
+        assert_eq!(t.boot.list_pids[&161], 219);
+        t.call(child, &f, &r, &Mmu::default(), SYS_EXIT);
+        assert_eq!((t.boot.list_ok, t.boot.list_failed), (1, 0));
+        t.parent(space(1, "launchd"), 161, 0);
+        assert!(t.chain_root(child).is_none());
+        t.leaving(child, Some(9));
+        assert_eq!(t.boot.list_failed, 0);
+        t.parent(space(1, "launchd"), 160, 0);
+        assert!(t.chain_root(space(160, "unknown")).is_none());
     }
 
     #[test]

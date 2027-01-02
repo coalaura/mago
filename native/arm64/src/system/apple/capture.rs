@@ -199,7 +199,8 @@ pub(super) struct Capture {
     efi: Option<Video>,
     preview_dirty: bool,
     heartbeat: Instant,
-    identical: u64,
+    pub(super) compared: u64,
+    pub(super) identical: u64,
     skipped: u64,
     conversions: u64,
     compare_us: u64,
@@ -230,6 +231,7 @@ impl Capture {
             presented: None,
             preview_dirty: true,
             heartbeat: Instant::now(),
+            compared: 0,
             identical: 0,
             skipped: 0,
             conversions: 0,
@@ -359,6 +361,7 @@ impl Capture {
             // The scanout has already been consumed. Compare the full frame,
             // including cursor motion, only if this can save a conversion.
             let start = Instant::now();
+            self.compared += 1;
             let same = self.presented.as_ref().is_some_and(|(_, old)| *old == bgra);
             self.compare_us += start.elapsed().as_micros() as u64;
             if same {
@@ -1012,7 +1015,10 @@ mod tests {
         tick(&mut c);
         assert_eq!(c.present(2, 1, first.clone()), first);
         tick(&mut c);
-        assert_eq!((c.identical, c.skipped, c.conversions), (1, 1, 1));
+        assert_eq!(
+            (c.compared, c.identical, c.skipped, c.conversions),
+            (1, 1, 1, 1)
+        );
         c.present(2, 1, moved);
         tick(&mut c);
         assert_eq!(c.dropped, 1);

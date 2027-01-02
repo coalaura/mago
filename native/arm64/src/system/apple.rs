@@ -342,6 +342,19 @@ impl Devices {
         self.platform.pvg.as_ref().is_some_and(|p| p.scans != 0)
     }
 
+    pub(super) fn display_totals(&self) -> [u64; 4] {
+        let (compared, identical) = self
+            .capture
+            .as_ref()
+            .map_or((0, 0), |c| (c.compared, c.identical));
+        let (painted, service_us) = self
+            .platform
+            .pvg
+            .as_ref()
+            .map_or((0, 0), |p| (p.scans, p.service_us()));
+        [painted, compared, identical, service_us]
+    }
+
     pub(super) fn net_report(&self) {
         if let Some(bus) = &self.platform.bus {
             bus.report_net();

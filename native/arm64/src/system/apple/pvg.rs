@@ -845,6 +845,11 @@ impl Display {
             self.failed += 1;
         }
     }
+
+    pub(super) fn service_us(&self) -> u64 {
+        self.out.service_us
+    }
+
     fn report_display(&self) {
         let o = &self.out;
         eprintln!(

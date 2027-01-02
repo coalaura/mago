@@ -9,6 +9,11 @@ import (
 )
 
 const (
+	receiver61Format        = "TSS61 receiver threads=%d rearmed=%d pending=%d gap_ms=%d max_rearm_ms=%d"
+	writer61Format          = "TSS61 writer threads=%d fd_events=%d unknown_writes=%d pending_ms=%d"
+	waits61Format           = "TSS61 waits slow=%d undispatched=%d oldest_ms=%d since_dispatch_ms=%d unmatched=%d"
+	chain61Format           = "TSS61 chain children=%d lists=%d list_ok=%d list_failed=%d waits=%d security118=%d oldest_ms=%d socket_ms=%d"
+	display61Format         = "TSS61 display ms=%d painted=%d compared=%d identical=%d service_us=%d gfx_irq=%d surface_irq=%d draws=%d"
 	renderer60Format        = "TSS60 renderer maps=%d draws=%d presents=%d pipe20_ok=%d pipe20_failed=%d mrt_fetch_ok=%d mrt_fetch_failed=%d"
 	chooser60Format         = "TSS60 chooser entries=%d main_calls=%d log118=%d log_returns=%d log_pending=%d waits=%d wait_returns=%d ws_candidates=%d"
 	syslog60Format          = "TSS60 syslog rx=%d rx_returns=%d rx_pending=%d writes=%d write_returns=%d write_pending=%d"
@@ -81,7 +86,7 @@ type guestDiagnostics struct {
 
 	splitSeen                                           bool
 	syn, established, connected, helloFlows, replyFlows uint64
-	snapshots                                           [55]string
+	snapshots                                           [60]string
 	endpoint                                            bool
 	questions, nameHints                                uint64
 	trial                                               string
@@ -371,6 +376,16 @@ func (d *guestDiagnostics) observe(line []byte) {
 		}
 	case bytes.HasPrefix(line, []byte("TCP flow ")):
 		d.numeric(line, 17, flowFormat, 5)
+	case bytes.HasPrefix(line, []byte("TSS61 receiver ")):
+		d.numeric(line, 55, receiver61Format, 5)
+	case bytes.HasPrefix(line, []byte("TSS61 writer ")):
+		d.numeric(line, 56, writer61Format, 4)
+	case bytes.HasPrefix(line, []byte("TSS61 waits ")):
+		d.numeric(line, 57, waits61Format, 5)
+	case bytes.HasPrefix(line, []byte("TSS61 chain ")):
+		d.numeric(line, 58, chain61Format, 8)
+	case bytes.HasPrefix(line, []byte("TSS61 display ")):
+		d.numeric(line, 59, display61Format, 8)
 	case bytes.HasPrefix(line, []byte("TSS60 renderer ")):
 		d.numeric(line, 50, renderer60Format, 7)
 	case bytes.HasPrefix(line, []byte("TSS60 chooser ")):

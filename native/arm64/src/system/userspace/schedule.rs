@@ -72,6 +72,7 @@ pub(in crate::system) struct Scheduler {
     switched: Option<Instant>,
     missing: u64,
     focus: [u64; 2],
+    last_display: Option<(Instant, [u64; 7])>,
     last_summary: Option<(Instant, u64, u64, u64, u64)>,
 }
 
@@ -205,6 +206,45 @@ impl Scheduler {
             "VMApple | tss57_handoff instructions={at} pre_el0={} pre_svc={} pre_exec={}",
             self.phase[0].user, self.phase[0].services, self.phase[0].new_exec
         );
+    }
+
+    // Align the deltas with the five-second EL0 samples. Count equality
+    // only where the preview already compared every byte. Never infer
+    // duplication from the number of draws, or suppress guest interrupts.
+    pub(in crate::system) fn display(&mut self, totals: [u64; 4]) {
+        if !self.scanout {
+            return;
+        }
+        let [painted, compared, identical, service_us] = totals;
+        let ack = self.phase[1].ack;
+        let draws = pvg::runtime::capture_trace::progress()[1];
+        let now = Instant::now();
+        let current = [
+            painted,
+            compared,
+            identical,
+            service_us,
+            ack.gfx,
+            ack.surface,
+            draws,
+        ];
+        if let Some((then, previous)) = self.last_display.replace((now, current)) {
+            let [
+                painted,
+                compared,
+                identical,
+                service_us,
+                gfx_irq,
+                surface_irq,
+                draws,
+            ] = std::array::from_fn(|i| current[i].saturating_sub(previous[i]));
+            let ms = now.duration_since(then).as_millis();
+            if ms != 0 {
+                eprintln!(
+                    "VMApple | TSS61 display ms={ms} painted={painted} compared={compared} identical={identical} service_us={service_us} gfx_irq={gfx_irq} surface_irq={surface_irq} draws={draws}"
+                );
+            }
+        }
     }
 
     pub(in crate::system) fn report(&mut self, at: u64, finish: bool) {
